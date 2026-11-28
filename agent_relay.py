@@ -1713,6 +1713,25 @@ class AgentRelay:
                             reply += f"\nЗапуск: {dispatch['state']} · Work #{dispatch['work_id']} · {dispatch['work_status'] or '-'}\nВетка: {dispatch['branch']}"
                         else:
                             reply += '\nЗапуск: ещё не зарезервирован.'
+                        turns = mission.get('worker_turns', [])
+                        if turns:
+                            reply += '\nУчёт исполнителя: ' + turns[-1]['state']
+                        result = mission.get('work_result')
+                        if result:
+                            reply += '\nРезультат миссии: ' + result['work_status'] + ' · ' + result['evidence_level']
+                            if result['remote_verified']:
+                                reply += '\nSHA: ' + result['commit_sha']
+                            evidence = result.get('result') or {}
+                            execution = evidence.get('execution')
+                            if execution:
+                                reply += f"\nЛокальные тесты: {execution['status']} · {execution['tests_run']} · exit={execution['exit_code']}"
+                            ci = evidence.get('ci')
+                            if ci:
+                                reply += '\nCI: ' + ci['status']
+                            reply += '\nАртефактов: ' + str(len(evidence.get('artifacts', [])))
+                            reply += '\nДостижение цели ещё не оценено.'
+                        elif dispatch:
+                            reply += '\nРезультат миссии: ожидает привязки свидетельств.'
                     else:
                         reply += '\nДопуск диагностический, запуск не разрешён.'
             elif verb == 'revoke':
@@ -1727,7 +1746,7 @@ class AgentRelay:
         except (OSError, sqlite3.Error, ValueError) as exc:
             LOG.warning('NA-07.3 mission state unavailable (%s)', type(exc).__name__)
             reply = 'Состояние миссии недоступно. Автоматического повтора нет.'
-        self.api.call('sendMessage', {'chat_id': self.config.chat_id, 'text': reply,
+        self.api.call('sendMessage', {'chat_id': self.config.chat_id, 'text': reply[:3900],
                                      'reply_parameters': {'message_id': message['message_id'],
                                                           'allow_sending_without_reply': True}})
         return True
@@ -2231,6 +2250,11 @@ class AgentRelay:
                         work_id, ('developer' if delegation == 'direct' else 'coordinator')
                         if round_no == 1 else 'revision')
                 stage = 'developer'
+                if mission_id is not None:
+                    started = self.control.admit(generation, lambda: self.missions.begin_worker_turn(
+                        mission_id, work_id, self._mission_policy(generation)))
+                    if not started:
+                        return
                 report = self._background.run(
                     work_id=work_id, project=project, repo=repo, task=task,
                     previous_sha=previous_sha, permitted=permitted,
@@ -2239,6 +2263,8 @@ class AgentRelay:
                         'delegation': delegation} if branch else {}),
                     on_phase=(lambda phase: self.progress.update(work_id, phase))
                              if self.progress is not None else None)
+                if mission_id is not None and report is not None:
+                    self.missions.record_worker_return(mission_id)
                 if report is None or not permitted():
                     return
                 verified = False  # Never carry verification across a new report.
@@ -3059,6 +3085,16 @@ class AgentRelay:
                 finally:
                     self._native_worker_lock.release()
 
+    def _collect_mission_results(self) -> None:
+        if self.missions is None or self.work is None:
+            return
+        try:
+            count = self.missions.collect_results(self.work.feedback_snapshot)
+            if count:
+                LOG.info('NA-07.5.3 · mission results bound=%s (no continuation)', count)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            LOG.warning('NA-07.5.3 result binding deferred (%s)', type(exc).__name__)
+
     def _observe_work_events(self) -> None:
         # No cognition or dispatch in NA-07.2. A journal failure must not
         # delay Telegram control commands or change a completed work status.
@@ -3137,6 +3173,7 @@ class AgentRelay:
         while not self._shutdown.is_set():
             try:
                 self._observe_work_events()
+                self._collect_mission_results()
                 if self.missions is not None:
                     try:
                         self.missions.latest(self._mission_policy())

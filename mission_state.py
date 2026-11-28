@@ -15,6 +15,7 @@ from typing import Mapping
 
 from agent_events import EventJournal
 from mission_admission import AdmissionFacts, evaluate_admission
+from mission_results import bind_result
 
 
 class MissionRejected(ValueError):
@@ -95,6 +96,17 @@ class MissionStore:
                 mission_id TEXT PRIMARY KEY, branch TEXT NOT NULL UNIQUE,
                 proposal_sha256 TEXT NOT NULL, work_id INTEGER,
                 state TEXT NOT NULL, work_status TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_results (
+                mission_id TEXT PRIMARY KEY, event_id TEXT NOT NULL UNIQUE, body TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_result_cursor (
+                slot INTEGER PRIMARY KEY CHECK(slot=1), last_seq INTEGER NOT NULL)""")
+            db.execute("INSERT OR IGNORE INTO mission_result_cursor VALUES (1,0)")
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_worker_turns (
+                mission_id TEXT NOT NULL, turn_no INTEGER NOT NULL, state TEXT NOT NULL,
+                PRIMARY KEY(mission_id,turn_no))""")
+            # Earlier one-shot dispatches charged one turn, but did not record invocation.
+            db.execute("""INSERT OR IGNORE INTO mission_worker_turns
+                          SELECT mission_id,1,'legacy_reserved' FROM mission_dispatch""")
 
     @staticmethod
     def _row(row):
@@ -209,8 +221,86 @@ class MissionStore:
                 branch, digest, work_id, state, work_status = dispatch
                 mission["dispatch"] = dict(branch=branch, proposal_sha256=digest,
                                            work_id=work_id, state=state, work_status=work_status)
-                mission["used_tasks"] = mission["used_worker_turns"] = 1
+                mission["used_tasks"] = 1
+                turns = db.execute("""SELECT turn_no,state FROM mission_worker_turns
+                                      WHERE mission_id=? ORDER BY turn_no""",
+                                   (mission["mission_id"],)).fetchall()
+                mission["worker_turns"] = [{"turn_no": n, "state": state} for n,state in turns]
+                mission["used_worker_turns"] = len(turns)
+            result = db.execute("SELECT body FROM mission_results WHERE mission_id=?",
+                                (mission["mission_id"],)).fetchone()
+            if result:
+                mission["work_result"] = json.loads(result[0])
         return mission
+
+    def collect_results(self, snapshot_for, *, limit: int = 100) -> int:
+        """Bounded independent consumer; no work lock held inside SQLite transaction.
+
+        Snapshot lookup happens outside the journal transaction (WorkState writes
+        take the work lock before opening the journal). Cursor CAS makes a retry
+        safe and avoids lock inversion. Old incomplete events stay audit-only.
+        """
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Invalid result batch size")
+        with closing(self.journal._connect()) as db:
+            self.journal._check_identity(db)
+            cursor = db.execute("SELECT last_seq FROM mission_result_cursor WHERE slot=1").fetchone()[0]
+        events = self.journal.read(after=cursor, limit=limit)
+        if not events:
+            return 0
+        snapshots = {}
+        for event in events:
+            p = event["payload"]
+            if (p.get("mission_id") and p["status"] not in ("queued","running")
+                    and "mission_evidence" not in p):
+                snapshots[event["event_id"]] = snapshot_for(event["work_id"])
+        count = 0
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            if db.execute("SELECT last_seq FROM mission_result_cursor WHERE slot=1").fetchone()[0] != cursor:
+                return 0
+            for event in events:
+                self.journal.validate(event)
+                mid = event["payload"].get("mission_id")
+                if not isinstance(mid, str):
+                    continue
+                row = db.execute("""SELECT m.grant_body,d.branch,d.proposal_sha256,d.work_id
+                    FROM missions m JOIN mission_dispatch d ON d.mission_id=m.mission_id
+                    WHERE m.mission_id=?""", (mid,)).fetchone()
+                if row is None:
+                    continue
+                body, branch, digest, work_id = row
+                grant = json.loads(body)
+                dispatch = dict(branch=branch,proposal_sha256=digest,work_id=work_id)
+                result = bind_result(event, grant, dispatch, snapshots.get(event["event_id"]))
+                if result is None:
+                    continue
+                count += db.execute("""INSERT OR IGNORE INTO mission_results VALUES (?,?,?)""",
+                    (mid,event["event_id"],json.dumps(result,ensure_ascii=False,sort_keys=True))).rowcount
+            db.execute("UPDATE mission_result_cursor SET last_seq=? WHERE slot=1",
+                       (events[-1]["seq"],))
+        return count
+
+    def begin_worker_turn(self, mission_id: str, work_id: int, policy: MissionPolicy) -> bool:
+        """Spend the existing first reservation once; not proof of remote submission."""
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            self._refresh(db, policy, int(self.clock()))
+            live = db.execute("""SELECT 1 FROM missions m JOIN mission_dispatch d
+                ON m.mission_id=d.mission_id WHERE m.mission_id=? AND m.status='active'
+                AND d.work_id=? AND d.state='bound'""", (mission_id,work_id)).fetchone()
+            if not policy.execution_enabled or not live:
+                return False
+            return db.execute("""UPDATE mission_worker_turns SET state='invocation_started'
+                WHERE mission_id=? AND turn_no=1 AND state='reserved'""", (mission_id,)).rowcount == 1
+
+    def record_worker_return(self, mission_id: str):
+        with closing(self.journal._connect()) as db, db:
+            self.journal._check_identity(db)
+            db.execute("""UPDATE mission_worker_turns SET state='report_returned'
+                WHERE mission_id=? AND turn_no=1 AND state='invocation_started'""", (mission_id,))
 
     def reserve_dispatch(self, policy: MissionPolicy, facts: AdmissionFacts) -> dict | None:
         """Fresh live check; persist one non-replayable claim before WorkState."""
@@ -234,6 +324,7 @@ class MissionStore:
             db.execute("""INSERT INTO mission_dispatch(mission_id,branch,proposal_sha256,state)
                           VALUES (?, ?, ?, 'reserved')""",
                        (mission["mission_id"], branch, admission["proposal_sha256"]))
+            db.execute("INSERT INTO mission_worker_turns VALUES (?,1,'reserved')", (mission["mission_id"],))
             return self._with_cognition(db, mission)
 
     def bind_dispatch(self, mission_id: str, branch: str, work_id: int) -> bool:

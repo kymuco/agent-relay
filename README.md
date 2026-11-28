@@ -1299,3 +1299,32 @@ later phases and result acceptance; they cannot recall a remote call already
 submitted. Status reports the reserved budget and branch/work identity. No
 merge or peer delegation. Full result reconciliation, worker budgets beyond
 one reservation, and subsequent cognition are future stages.
+
+### NA-07.5.3 — Mission Result & Budget Binding
+
+No new settings or commands. A separate bounded consumer scans the durable
+Host event journal and attaches terminal evidence only to the exact mission,
+work ID, project, repository and reserved branch. It saves the result and
+cursor in one SQLite transaction. It never calls CWA or dispatches a worker.
+Results remain historical observations even for expired/revoked grants;
+they cannot revive permission. Existing missions with exact retained WorkState
+snapshots can be recovered without replay. If the snapshot was already lost
+or conflicts, only matching terminal event facts are stored (event_only);
+missing tests/artifacts are not invented. Unbound claims cannot be guessed.
+
+New mission terminal events include bounded normalized WorkState result
+evidence in the same durable outbox as the event, surviving history rotation.
+This includes worker report and artifact metadata; keep the journal private.
+Ordinary work events are unchanged. The result distinguishes verified SHA
+from reported claims and carries exact local/CI evidence when available.
+No result certifies goal achievement or current branch head.
+
+A durable worker-turn ledger preserves the one reservation already charged
+by each dispatch. Earlier claims are migrated as legacy_reserved, not
+invented invocation evidence. New first reservations move to
+invocation_started immediately before invoking the existing Developer pipeline,
+then report_returned if it returns a parsed report. Failed/ambiguous calls
+are not refunded or replayed. These are Host milestones, not measured token
+consumption or proof of remote submission. Existing one-task/one-turn ceiling,
+disabled repair, and no continuation remain unchanged. /mission status
+displays result provenance, SHA, test summary and artifact count.

@@ -377,7 +377,13 @@ class WorkState:
         pending = list(self._event_outbox)
         if (self.event_journal is not None and state != self._event_state
                 and state[0] > 0 and state[1] in STATUS_EVENTS):
-            pending.append(transition_event(self.event_journal.agent_id, self.record))
+            event = transition_event(self.event_journal.agent_id, self.record)
+            if self.record.get("mission_id") and state[1] in TERMINAL:
+                # Mission evidence survives history rotation and interrupted delivery.
+                item = snapshot(self.record)
+                event["payload"]["mission_evidence"] = {
+                    "result": item.get("result"), "pending_count": item["pending_count"]}
+            pending.append(event)
         saved = dict(self.record)
         if pending:
             saved["event_outbox"] = pending
