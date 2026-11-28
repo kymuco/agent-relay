@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Mapping
 
 from agent_events import EventJournal
+from mission_admission import AdmissionFacts, evaluate_admission
 
 
 class MissionRejected(ValueError):
@@ -87,6 +88,8 @@ class MissionStore:
                 mission_id TEXT PRIMARY KEY, state TEXT NOT NULL,
                 claimed_at INTEGER, ended_at INTEGER, decision_body TEXT,
                 reason TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_admission (
+                mission_id TEXT PRIMARY KEY, body TEXT NOT NULL)""")
 
     @staticmethod
     def _row(row):
@@ -120,8 +123,11 @@ class MissionStore:
                        (status, now, reason, mission_id))
 
     def create(self, request: MissionRequest, *, owner_user_id: int, message_id: int,
-               policy: MissionPolicy, arm_cognition: bool = False) -> dict:
+               policy: MissionPolicy, arm_cognition: bool = False,
+               admission_preview: bool = False) -> dict:
         request.validate()
+        if admission_preview and not arm_cognition:
+            raise MissionRejected("preview_requires_cognition")
         if (type(owner_user_id) is not int or owner_user_id not in policy.owners
                 or type(message_id) is not int or message_id <= 0):
             raise MissionRejected("owner_not_allowed")
@@ -151,6 +157,7 @@ class MissionStore:
                 "max_worker_turns": request.max_worker_turns,
                 "scope": "isolated_branches_only", "merge_allowed": False,
                 "peer_delegation_allowed": False,
+                "admission_preview": admission_preview is True,
             }
             body = json.dumps(grant, ensure_ascii=False, sort_keys=True)
             db.execute("""INSERT INTO missions(mission_id, chat_id, message_id, grant_body, status)
@@ -181,7 +188,30 @@ class MissionStore:
                 mission["used_decisions"] = int(claimed is not None)
                 mission["cognition"] = {"state": state, "reason": reason,
                                         "decision": json.loads(body) if body else None}
+            admission = db.execute("SELECT body FROM mission_admission WHERE mission_id=?",
+                                   (mission["mission_id"],)).fetchone()
+            if admission:
+                mission["admission"] = json.loads(admission[0])
         return mission
+
+    def preview_admission(self, policy: MissionPolicy, facts: AdmissionFacts) -> dict | None:
+        """Observe once for an explicitly armed new mission; never reserve work."""
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            self._refresh(db, policy, int(self.clock()))
+            row = db.execute("""SELECT m.grant_body, m.status, m.ended_at, m.end_reason
+                FROM missions m JOIN mission_cognition c ON c.mission_id=m.mission_id
+                LEFT JOIN mission_admission a ON a.mission_id=m.mission_id
+                WHERE m.status='active' AND c.state='observed' AND a.mission_id IS NULL""").fetchone()
+            mission = self._with_cognition(db, self._row(row))
+            if mission is None or mission.get("admission_preview") is not True:
+                return None
+            result = evaluate_admission(mission, mission["cognition"]["decision"], facts)
+            if result is not None:
+                db.execute("INSERT INTO mission_admission VALUES (?, ?)",
+                           (mission["mission_id"], json.dumps(result, sort_keys=True, ensure_ascii=False)))
+            return result
 
     def recover_cognition(self, *, enabled: bool):
         """Only call at exclusive Host startup. Never replay a reserved turn."""

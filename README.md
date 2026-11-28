@@ -1247,3 +1247,25 @@ for external writes. Existing developer, coordinator and main chat remain
 separate. Multi-step missions, mission-bound work events, automatic execution
 and result integration are later stages. The persistent mission conversation
 may contain earlier mission context; the current grant is authoritative.
+
+### NA-07.5.1 — Autonomous task admission preview
+
+No new environment settings. With NA-07.4 cognition enabled and the existing
+Native Agency execute configuration, an authorized mission owner may create a
+NEW diagnostic mission using the explicit command:
+
+    /mission@ragnacobot start-admission demo 60 10 3 12 | Implement CLI | tests pass
+
+Normal start and pre-upgrade missions never arm admission. The initial
+cognition proposal is checked against the live immutable mission, configured
+project/repository, generation, expiry, budget, supported github.develop
+capability and executor availability. The preview uses direct delegation
+to minimize worker turns. Busy executors defer observation; once observed,
+the result is immutable audit data in mission_admission, with a deterministic
+digest bound to the mission and task. Status reports eligible_preview, deny
+or ignore. No tasks or worker turns are spent; no executor, native dispatch
+claim, synthetic human message, branch creation, extra CWA call or GitHub
+write is introduced. Eligibility at one instant is not a reservation, semantic
+proof of scope or permission to execute later. Revocation/expiry invalidate
+the grant, even if an old diagnostic record remains visible. Future execution
+requires a fresh explicit grant and live admission, not replay of this audit.

@@ -25,6 +25,7 @@ from agent_events import EventJournal
 from decision_scheduler import DecisionScheduler
 from mission_state import MissionStore, MissionPolicy, MissionRejected, parse_request as parse_mission_request
 from mission_cognition import MissionCognition
+from mission_admission import AdmissionFacts
 from local_codex import (WorkState, parse_projects, parse_work_command,
                          parse_orchestrator_decision, work_prompt)
 from github_work import (BackgroundDeveloper, ChatRegistry, parse_repositories,
@@ -1650,17 +1651,24 @@ class AgentRelay:
         try:
             if self.missions is None:
                 reply = 'Миссии отключены.'
-            elif verb == 'start':
+            elif verb in ('start', 'start-admission'):
+                preview = verb == 'start-admission'
+                if preview and (self.config.action_mode != 'execute' or self.config.mission_cognition_enabled is not True
+                                or self.mission_cognition is None):
+                    raise MissionRejected('preview_requires_native_execute_and_cognition')
                 request = parse_mission_request(argument)
                 generation = self.control.generation() if expected_generation is None else expected_generation
                 policy = self._mission_policy(generation)
                 mission = self.control.admit(generation, lambda: self.missions.create(
                     request, owner_user_id=sender['id'], message_id=message['message_id'], policy=policy,
-                    arm_cognition=self.config.mission_cognition_enabled is True))
+                    arm_cognition=self.config.mission_cognition_enabled is True,
+                    admission_preview=preview))
                 reply = ('Миссия не создана: ассистент остановлен или поколение изменилось.' if mission is None else
                          'Миссия сохранена: ' + mission['mission_id'] + '\nПроект: ' + mission['project'] +
                          ('\nПервый когнитивный ход ожидает запуска; исполнение отключено.'
                           if mission.get('cognition') else '\nРежим наблюдения: модель и исполнители не запущены.'))
+                if mission and preview:
+                    reply += '\nNA-07.5.1: предварительная проверка допуска, без исполнения.'
             elif verb == 'status' and not argument:
                 mission = self.missions.latest(self._mission_policy())
                 reply = ('Миссий пока нет.' if mission is None else
@@ -1678,13 +1686,18 @@ class AgentRelay:
                             reply += '\nПредлагаемая задача: ' + decision['task']
                     elif cognition.get('reason'):
                         reply += '\nПричина: ' + cognition['reason']
+                if mission and mission.get('admission_preview'):
+                    admission = mission.get('admission')
+                    reply += ('\nПроверка допуска: ' + admission['outcome'] + ' · ' + admission['reason']
+                              if admission else '\nПроверка допуска: ожидает решения или свободного исполнителя.')
+                    reply += '\nДопуск диагностический, запуск не разрешён.'
             elif verb == 'revoke':
                 changed = self.missions.revoke(argument.strip(), owner_user_id=sender['id'],
                                                policy=self._mission_policy())
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission (тот же формат) · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -2918,6 +2931,27 @@ class AgentRelay:
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
             LOG.warning('NA-07.4 cognition admission deferred or interrupted (%s)', type(exc).__name__)
 
+    def _tick_mission_admission(self) -> None:
+        if (self.missions is None or self.mission_cognition is None
+                or self._shutdown.is_set() or self.control.paused):
+            return
+        generation = self.control.generation()
+        def observe():
+            facts = AdmissionFacts(
+                runtime_ready=(self.config.action_mode == 'execute'
+                               and self.config.work_executor == 'github'
+                               and self.action_claims is not None and self._background is not None),
+                worker_busy=self._native_worker_lock.locked(),
+                work=self.work.admission_snapshot() if self.work is not None else None)
+            return self.missions.preview_admission(self._mission_policy(generation), facts)
+        try:
+            result = self.control.admit(generation, observe)
+            if result:
+                LOG.info('NA-07.5.1 admission preview · %s · %s (no execution)',
+                         result['outcome'], result['reason'])
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            LOG.warning('NA-07.5.1 preview deferred (%s)', type(exc).__name__)
+
     def _observe_work_events(self) -> None:
         # No cognition or dispatch in NA-07.2. A journal failure must not
         # delay Telegram control commands or change a completed work status.
@@ -3002,6 +3036,7 @@ class AgentRelay:
                     except (OSError, sqlite3.Error, ValueError) as exc:
                         LOG.warning('NA-07.3 refresh deferred (%s)', type(exc).__name__)
                 self._tick_mission_cognition()
+                self._tick_mission_admission()
                 updates = self.api.call('getUpdates', {
                     'offset': self.cursor.offset,
                     'timeout': 30,
