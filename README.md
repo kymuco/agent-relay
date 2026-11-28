@@ -1489,3 +1489,27 @@ ticket; remote head can change again. Identical previous task text is
 rejected, not a semantic duplicate detector. No retry on failed preview or
 after interrupted claim. No second Developer, tests, branch writes, repairs
 or finish are executed. No new settings.
+
+### NA-07.6.3.3 — Sequential Developer Dispatch (second task only)
+
+    /mission@ragnacobot continue-execute <mission_id>
+
+Original owner only; requires a still-active base-pinned integration mission
+and exact eligible continuation preview. This is a new explicit amendment
+for exactly one additional task, not a retroactive grant or generic permission.
+The original grant, first result, review and preview remain unchanged.
+Host reserves task 2 and worker turn 2 atomically, binds a fresh Work ID,
+rechecks the remote branch at the pinned predecessor immediately before
+Developer, and instructs Developer to continue that existing branch with
+one nonempty direct child. No new branch, merge, rebase or force push.
+Host independently checks branch/SHA and sole parent/tree; the prior
+admitted verification route and preset must be preserved. Prior required
+repository artifacts are carried forward where metadata permits. Previous
+result is supplied as DATA ONLY, not authority. Local tests remain configured
+Host actions. A terminal result is bound independently from task 1 and only
+verified lineage advances the historical integration checkpoint. Failed
+preflight or ambiguous calls are never replayed. Ready unclaimed permission
+can survive restart, but reserved/bound work is interrupted. No task 3,
+new cognitive review, auto repair or formal mission finish yet. No new
+settings. Remote checks are not atomic locks, prompt restrictions are not
+a sandbox, and Git lineage does not prove semantic correctness.

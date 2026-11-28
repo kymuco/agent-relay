@@ -135,6 +135,13 @@ class MissionStore:
                 owner_user_id INTEGER NOT NULL, checkpoint_body TEXT NOT NULL,
                 mode TEXT NOT NULL, state TEXT NOT NULL, claimed_at INTEGER, ended_at INTEGER,
                 decision_body TEXT, result_body TEXT, UNIQUE(chat_id,message_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_second_task (
+                mission_id TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                owner_user_id INTEGER NOT NULL, proposal_sha256 TEXT NOT NULL,
+                branch TEXT NOT NULL, base_sha TEXT NOT NULL, task TEXT NOT NULL,
+                state TEXT NOT NULL, reserved_at INTEGER, work_id INTEGER UNIQUE,
+                work_status TEXT, event_id TEXT UNIQUE, result_body TEXT,
+                UNIQUE(chat_id,message_id))""")
             # Earlier one-shot dispatches charged one turn, but did not record invocation.
             db.execute("""INSERT OR IGNORE INTO mission_worker_turns
                           SELECT mission_id,1,'legacy_reserved' FROM mission_dispatch""")
@@ -205,6 +212,8 @@ class MissionStore:
                     or db.execute("SELECT 1 FROM mission_cognition_recovery WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()
                     or db.execute("SELECT 1 FROM mission_continuation_preview WHERE chat_id=? AND message_id=?",
+                                  (policy.chat_id,message_id)).fetchone()
+                    or db.execute("SELECT 1 FROM mission_second_task WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()):
                 raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM missions WHERE status='active'").fetchone():
@@ -336,7 +345,110 @@ class MissionStore:
                     mode=mode,state=state,decision=json.loads(decision) if decision else None,
                     result=json.loads(result) if result else None)
                 mission["used_decisions"] += int(mode == "replan" and claimed is not None)
+            second = db.execute("""SELECT message_id,proposal_sha256,branch,base_sha,task,state,
+                reserved_at,work_id,work_status,event_id,result_body FROM mission_second_task WHERE mission_id=?""",
+                (mission["mission_id"],)).fetchone()
+            if second:
+                msg,digest,branch,base,task,state,reserved,wid,status,event,body = second
+                mission["second_task"] = dict(message_id=msg,proposal_sha256=digest,branch=branch,
+                    base_sha=base,task=task,state=state,work_id=wid,work_status=status,
+                    event_id=event,result=json.loads(body) if body else None)
+                mission["used_tasks"] += int(reserved is not None)
         return mission
+
+    @staticmethod
+    def _second_candidate(mission, facts):
+        if not mission or not remaining(mission):
+            return None
+        attempt = mission.get("continuation_preview") or {}
+        old = attempt.get("result") or {}
+        if attempt.get("state") != "observed" or old.get("outcome") != "eligible_preview":
+            return None
+        checked = evaluate_continuation(mission,attempt,attempt.get("decision"),facts,
+                                         remote_matches=True,checked_at=0)
+        if (checked["outcome"] != "eligible_preview"
+                or checked["proposal_sha256"] != old.get("proposal_sha256")
+                or any(checked[k] != old.get(k) for k in ("branch","base_sha","event_id","decision"))):
+            return None
+        return checked
+
+    def arm_second_task(self, mission_id: str, *, owner_user_id: int,
+                        message_id: int, policy: MissionPolicy) -> bool:
+        """Explicit amendment for exactly the stored preview; never revive a grant."""
+        if (type(owner_user_id) is not int or owner_user_id not in policy.owners
+                or type(message_id) is not int or message_id <= 0
+                or not isinstance(mission_id,str) or not re.fullmatch(r"[0-9a-f]{32}",mission_id)):
+            raise MissionRejected("invalid_second_task_source")
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            self._refresh(db,policy,int(self.clock()))
+            mission = self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=? AND status='active'",
+                (mission_id,)).fetchone()))
+            candidate = self._second_candidate(mission,AdmissionFacts(True,False,{"status":"idle"}))
+            if (not policy.execution_enabled or not candidate or mission["owner_user_id"] != owner_user_id
+                    or mission.get("second_task")):
+                return False
+            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task"):
+                if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
+                              (policy.chat_id,message_id)).fetchone():
+                    return False
+            return db.execute("""INSERT OR IGNORE INTO mission_second_task
+                (mission_id,chat_id,message_id,owner_user_id,proposal_sha256,branch,base_sha,task,state)
+                VALUES (?,?,?,?,?,?,?,?,'ready')""",(mission_id,policy.chat_id,message_id,owner_user_id,
+                    candidate["proposal_sha256"],candidate["branch"],candidate["base_sha"],
+                    candidate["decision"]["task"])).rowcount == 1
+
+    def reserve_second_task(self, policy: MissionPolicy, facts: AdmissionFacts) -> dict | None:
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now = int(self.clock())
+            self._refresh(db,policy,now)
+            mission = self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
+            task = (mission or {}).get("second_task") or {}
+            if not policy.execution_enabled or task.get("state") != "ready":
+                return None
+            if facts.worker_busy or not facts.work or facts.work.get("status") in ("queued","running"):
+                return None
+            candidate = self._second_candidate(mission,facts)
+            if (not candidate or any(candidate[k] != task[k] for k in ("proposal_sha256","branch","base_sha"))
+                    or candidate["decision"]["task"] != task["task"]):
+                db.execute("UPDATE mission_second_task SET state='discarded' WHERE mission_id=? AND state='ready'",
+                           (mission["mission_id"],))
+                return None
+            mid = mission["mission_id"]
+            db.execute("UPDATE mission_second_task SET state='reserved',reserved_at=? WHERE mission_id=? AND state='ready'",
+                       (now,mid))
+            db.execute("INSERT INTO mission_worker_turns VALUES (?,2,'reserved')",(mid,))
+            return self._with_cognition(db,mission)
+
+    def bind_second_task(self, mission_id: str, branch: str, work_id: int) -> bool:
+        if type(work_id) is not int or work_id <= 0:
+            raise ValueError("invalid work identity")
+        with closing(self.journal._connect()) as db, db:
+            self.journal._check_identity(db)
+            return db.execute("""UPDATE mission_second_task SET state='bound',work_id=?
+                WHERE mission_id=? AND branch=? AND state='reserved'
+                AND NOT EXISTS(SELECT 1 FROM mission_dispatch WHERE work_id=?)""",
+                (work_id,mission_id,branch,work_id)).rowcount == 1
+
+    def finish_second_task(self, mission_id: str, *, work_status=None):
+        with closing(self.journal._connect()) as db, db:
+            self.journal._check_identity(db)
+            db.execute("""UPDATE mission_second_task SET state=?,work_status=?
+                WHERE mission_id=? AND state IN ('reserved','bound')""",
+                ("returned" if work_status in ("completed","needs_review","failed","stopped","interrupted")
+                 else "interrupted",work_status,mission_id))
+
+    def recover_second_tasks(self, *, enabled: bool):
+        with closing(self.journal._connect()) as db, db:
+            self.journal._check_identity(db)
+            db.execute("UPDATE mission_second_task SET state='interrupted' WHERE state IN ('reserved','bound')")
+            if not enabled:
+                db.execute("UPDATE mission_second_task SET state='discarded' WHERE state='ready'")
 
     def arm_continuation_preview(self, mission_id: str, *, owner_user_id: int,
                                  message_id: int, policy: MissionPolicy) -> bool:
@@ -356,7 +468,7 @@ class MissionStore:
             if (not cp or not policy.execution_enabled or mission["owner_user_id"] != owner_user_id
                     or not remaining(mission,replan=cp["review_action"] == "escalate")):
                 return False
-            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview"):
+            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task"):
                 if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                               (policy.chat_id,message_id)).fetchone():
                     return False
@@ -477,7 +589,19 @@ class MissionStore:
                 WHERE m.mission_id=? AND m.status='active' AND d.work_id=?
                 AND d.branch=? AND d.state='bound' AND t.state='report_returned'""",
                 (mission_id,work_id,branch)).fetchone()
-            if not policy.execution_enabled or not row:
+            if not policy.execution_enabled:
+                return False
+            if not row:
+                row = db.execute("""SELECT m.grant_body,t.base_sha,l.tree_sha FROM missions m
+                    JOIN mission_second_task t ON t.mission_id=m.mission_id
+                    JOIN mission_integration i ON i.mission_id=m.mission_id
+                    JOIN mission_lineage l ON l.mission_id=m.mission_id AND l.work_id=i.work_id
+                    JOIN mission_worker_turns w ON w.mission_id=m.mission_id AND w.turn_no=2
+                    WHERE m.mission_id=? AND m.status='active' AND t.work_id=? AND t.branch=?
+                    AND t.state='bound' AND w.state='report_returned'
+                    AND i.head_sha=t.base_sha AND l.commit_sha=t.base_sha AND i.branch=t.branch""",
+                    (mission_id,work_id,branch)).fetchone()
+            if not row:
                 return False
             grant,base,base_tree = json.loads(row[0]),row[1],row[2]
             if (grant.get("base_required") is not True or grant.get("integration_branch") != branch
@@ -514,7 +638,7 @@ class MissionStore:
                     or review.get("event_id") != mission["work_result"]["event_id"]
                     or mission["used_decisions"] >= mission["max_decisions"]):
                 return False
-            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview"):
+            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task"):
                 if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                               (policy.chat_id,message_id)).fetchone():
                     return False
@@ -635,6 +759,8 @@ class MissionStore:
                     or db.execute("SELECT 1 FROM mission_cognition_recovery WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()
                     or db.execute("SELECT 1 FROM mission_continuation_preview WHERE chat_id=? AND message_id=?",
+                                  (policy.chat_id,message_id)).fetchone()
+                    or db.execute("SELECT 1 FROM mission_second_task WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()):
                 return False
             return db.execute("""INSERT OR IGNORE INTO mission_reviews
@@ -734,6 +860,10 @@ class MissionStore:
                 if row is None:
                     continue
                 body, branch, digest, work_id = row
+                second = db.execute("""SELECT branch,proposal_sha256,work_id,base_sha FROM mission_second_task
+                    WHERE mission_id=? AND work_id=?""",(mid,event["work_id"])).fetchone()
+                if second:
+                    branch,digest,work_id,second_base = second
                 grant = json.loads(body)
                 dispatch = dict(branch=branch,proposal_sha256=digest,work_id=work_id)
                 result = bind_result(event, grant, dispatch, snapshots.get(event["event_id"]))
@@ -749,6 +879,22 @@ class MissionStore:
                     if lineage_ok:
                         result["lineage"] = dict(parent_sha=proof[0],commit_sha=proof[1],
                                                  tree_sha=proof[2],verified_at=proof[3])
+                if second:
+                    inserted = db.execute("""UPDATE mission_second_task SET event_id=?,result_body=?
+                        WHERE mission_id=? AND work_id=? AND event_id IS NULL""",
+                        (event["event_id"],json.dumps(result,ensure_ascii=False,sort_keys=True),mid,work_id)).rowcount
+                    count += inserted
+                    if inserted:
+                        if lineage_ok and result["work_status"] in ("completed","needs_review"):
+                            state = "observed_head" if result["work_status"] == "completed" else "needs_review"
+                            db.execute("""UPDATE mission_integration SET head_sha=?,event_id=?,work_id=?,state=?,observed_at=?
+                                WHERE mission_id=? AND branch=? AND head_sha=?""",
+                                (result["commit_sha"],event["event_id"],work_id,state,result["observed_at"],mid,branch,second_base))
+                        else:
+                            # Retain historical last verified SHA; never assert current remote head.
+                            db.execute("""UPDATE mission_integration SET state='unverified'
+                                WHERE mission_id=? AND branch=? AND head_sha=?""",(mid,branch,second_base))
+                    continue
                 inserted = db.execute("""INSERT OR IGNORE INTO mission_results VALUES (?,?,?)""",
                     (mid,event["event_id"],json.dumps(result,ensure_ascii=False,sort_keys=True))).rowcount
                 count += inserted
@@ -785,8 +931,17 @@ class MissionStore:
             live = db.execute("""SELECT m.grant_body FROM missions m JOIN mission_dispatch d
                 ON m.mission_id=d.mission_id WHERE m.mission_id=? AND m.status='active'
                 AND d.work_id=? AND d.state='bound'""", (mission_id,work_id)).fetchone()
-            if not policy.execution_enabled or not live:
+            if not policy.execution_enabled:
                 return False
+            if not live:
+                second = db.execute("""SELECT 1 FROM missions m JOIN mission_second_task t ON t.mission_id=m.mission_id
+                    JOIN mission_integration i ON i.mission_id=m.mission_id
+                    WHERE m.mission_id=? AND m.status='active' AND t.work_id=? AND t.state='bound'
+                    AND i.head_sha=t.base_sha AND i.branch=t.branch""",(mission_id,work_id)).fetchone()
+                if not second:
+                    return False
+                return db.execute("""UPDATE mission_worker_turns SET state='invocation_started'
+                    WHERE mission_id=? AND turn_no=2 AND state='reserved'""",(mission_id,)).rowcount == 1
             if json.loads(live[0]).get("base_required") is True and not db.execute(
                     "SELECT 1 FROM mission_base WHERE mission_id=? AND work_id=?",
                     (mission_id,work_id)).fetchone():
@@ -794,11 +949,11 @@ class MissionStore:
             return db.execute("""UPDATE mission_worker_turns SET state='invocation_started'
                 WHERE mission_id=? AND turn_no=1 AND state='reserved'""", (mission_id,)).rowcount == 1
 
-    def record_worker_return(self, mission_id: str):
+    def record_worker_return(self, mission_id: str, *, second: bool = False):
         with closing(self.journal._connect()) as db, db:
             self.journal._check_identity(db)
             db.execute("""UPDATE mission_worker_turns SET state='report_returned'
-                WHERE mission_id=? AND turn_no=1 AND state='invocation_started'""", (mission_id,))
+                WHERE mission_id=? AND turn_no=? AND state='invocation_started'""", (mission_id,2 if second else 1))
 
     def reserve_dispatch(self, policy: MissionPolicy, facts: AdmissionFacts) -> dict | None:
         """Fresh live check; persist one non-replayable claim before WorkState."""

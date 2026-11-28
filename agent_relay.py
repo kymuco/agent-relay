@@ -668,6 +668,7 @@ class AgentRelay:
             self.missions.recover_reviews(enabled=config.mission_cognition_enabled and config.mission_execution_enabled)
             self.missions.recover_recovery(enabled=config.mission_cognition_enabled)
             self.missions.recover_continuation_previews(enabled=config.mission_cognition_enabled and config.mission_execution_enabled)
+            self.missions.recover_second_tasks(enabled=config.mission_execution_enabled)
         self.work_repos = (parse_repositories(config.work_repos)
                            if config.work_enabled and config.work_executor == 'github' else {})
         self.feedback_projects = parse_feedback_projects(config.work_feedback_projects, {
@@ -1719,13 +1720,24 @@ class AgentRelay:
                     policy=self._mission_policy(generation)))
                 reply = ('Разрешена одна предварительная оценка продолжения по точному SHA. Без нового Developer.'
                          if changed else 'Предварительный допуск не разрешён: состояние, владелец, база, бюджет или предыдущая попытка.')
+            elif verb == 'continue-execute':
+                if self.mission_cognition is None or self.config.mission_execution_enabled is not True:
+                    raise MissionRejected('continuation_not_enabled')
+                generation = self.control.generation() if expected_generation is None else expected_generation
+                changed = self.control.admit(generation,lambda: self.missions.arm_second_task(
+                    argument.strip(),owner_user_id=sender['id'],message_id=message['message_id'],
+                    policy=self._mission_policy(generation)))
+                reply = ('Разрешена ровно одна следующая задача по сохранённому допуску и SHA.'
+                         if changed else 'Продолжение не разрешено: состояние, владелец, допуск, бюджет или предыдущий запуск.')
             elif verb == 'status' and not argument:
                 mission = self.missions.latest(self._mission_policy())
                 reply = ('Миссий пока нет.' if mission is None else
                          f"Миссия {mission['mission_id']} · {mission['status']} · {mission['project']}\n"
                          f"Лимиты: решения {mission['max_decisions']}, задачи {mission['max_tasks']}, "
                          f"ходы исполнителей {mission['max_worker_turns']}\n" +
-                         ('Единственный автономный запуск уже зарезервирован; повтора не будет.'
+                         ('Второй запуск: отдельное разрешение; третья задача не разрешена.'
+                          if mission.get('second_task') else
+                          'Единственный автономный запуск уже зарезервирован; повтора не будет.'
                           if mission.get('dispatch') else
                           'Разрешён один автономный запуск.'
                           if mission.get('execution_grant') and mission['status'] == 'active'
@@ -1816,18 +1828,35 @@ class AgentRelay:
                         reply += '\nДопуск продолжения: ' + preview['outcome'] + ' · ' + preview['reason']
                         if preview.get('base_sha'):
                             reply += '\nРодитель следующей задачи: ' + preview['base_sha']
-                        if attempt.get('decision'):
+                        if attempt.get('decision') and not mission.get('second_task'):
                             decision = attempt['decision']
                             reply += '\nНовое решение: ' + decision['action'] + ' · ' + decision['reason']
                             if decision['task']:
                                 reply += '\nСледующая задача (не исполнена): ' + decision['task']
+                if mission and mission.get('second_task'):
+                    second = mission['second_task']
+                    reply += f"\nЗадача 2: {second['state']} · Work #{second['work_id'] or '-'} · {second['work_status'] or '-'}"
+                    reply += '\nРодитель задачи 2: ' + second['base_sha']
+                    result = second.get('result')
+                    if result:
+                        reply += '\nРезультат задачи 2: ' + result['work_status'] + ' · ' + result['evidence_level']
+                        reply += '\nSHA задачи 2: ' + (result['commit_sha'] or '-')
+                        reply += '\nLineage задачи 2: ' + result.get('lineage_status','unverified')
+                        evidence = result.get('result') or {}
+                        execution = evidence.get('execution')
+                        if execution:
+                            reply += f"\nТесты задачи 2: {execution['status']} · {execution['tests_run']} · exit={execution['exit_code']}"
+                        failure = evidence.get('failure_evidence')
+                        if failure:
+                            reply += f"\nДиагностика задачи 2: {failure['capture']} · записей {len(failure['failures'])}"
+                    reply += '\nСледующая когнитивная оценка и третья задача пока не разрешены.'
             elif verb == 'revoke':
                 changed = self.missions.revoke(argument.strip(), owner_user_id=sender['id'],
                                                policy=self._mission_policy())
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -2273,7 +2302,8 @@ class AgentRelay:
     def _run_github_work(self, payload: tuple[int, str, str], generation: int,
                          *, branch: str | None = None, human_request: str = '',
                          delegation: str = 'coordinated', mission_id: str | None = None,
-                         fresh_branch: bool = False) -> None:
+                         fresh_branch: bool = False, continuation_base: str = "",
+                         predecessor: dict | None = None) -> None:
         """Background GitHub work, bounded amendments, and verified remote SHA."""
         if self.work is None or self._background is None:
             return
@@ -2282,6 +2312,12 @@ class AgentRelay:
             if mission_id is None:
                 return True
             current = self.missions.latest(self._mission_policy(generation))
+            if continuation_base:
+                second = (current or {}).get('second_task') or {}
+                return bool(current and current['mission_id'] == mission_id and current['status'] == 'active'
+                    and current.get('execution_grant') is True and second.get('state') == 'bound'
+                    and second.get('work_id') == work_id and second.get('branch') == branch
+                    and second.get('base_sha') == continuation_base and second.get('task') == original_task)
             return bool(current and current['mission_id'] == mission_id and current['status'] == 'active'
                         and current.get('execution_grant') is True
                         and current.get('dispatch', {}).get('work_id') == work_id
@@ -2328,6 +2364,13 @@ class AgentRelay:
             rounds = 0
             max_rounds = 1 if mission_id is not None else self.config.work_max_rounds
             pinned_base_sha = ''
+            if continuation_base:
+                stage = 'mission continuation preflight'
+                if mission_id is None or fresh_branch or not branch or not verify_remote_branch(
+                        self.work_projects[project],repo,branch,continuation_base):
+                    raise ValueError('Mission continuation head mismatch')
+                previous_sha = continuation_base
+                LOG.info('NA-07.6.3.3 · continuation parent verified %s',continuation_base)
             if fresh_branch:
                 stage = 'mission branch preflight'
                 if mission_id is None or not branch or not remote_branch_absent(self.work_projects[project],repo,branch):
@@ -2376,10 +2419,11 @@ class AgentRelay:
                         'delegation': delegation} if branch else {}),
                     **({'fresh_branch': True} if fresh_branch else {}),
                     **({'pinned_base_sha': pinned_base_sha} if pinned_base_sha else {}),
+                    **({'continuation_base': continuation_base} if continuation_base else {}),
                     on_phase=(lambda phase: self.progress.update(work_id, phase))
                              if self.progress is not None else None)
                 if mission_id is not None and report is not None:
-                    self.missions.record_worker_return(mission_id)
+                    self.missions.record_worker_return(mission_id, **({'second': True} if continuation_base else {}))
                 if report is None or not permitted():
                     return
                 verified = False  # Never carry verification across a new report.
@@ -2395,12 +2439,13 @@ class AgentRelay:
                     self.work_projects[project], repo, report.branch, report.commit_sha)
                 if not verified:
                     raise ValueError('GitHub branch SHA does not match the worker claim')
-                if pinned_base_sha:
+                expected_parent = continuation_base or pinned_base_sha
+                if expected_parent:
                     stage = 'mission commit lineage'
                     verified = False
                     child = read_commit_identity(repo,report.commit_sha,permitted=permitted)
                     if (not child or child.get('sha') != report.commit_sha
-                            or child.get('parents') != [pinned_base_sha]
+                            or child.get('parents') != [expected_parent]
                             or not verify_remote_branch(self.work_projects[project],repo,report.branch,report.commit_sha)):
                         raise ValueError('Mission commit lineage or remote head mismatch')
                     if not permitted():
@@ -2410,12 +2455,24 @@ class AgentRelay:
                     if not accepted:
                         raise ValueError('Mission lineage rejected')
                     verified = True
-                    LOG.info('NA-07.6.2 · lineage verified %s -> %s',pinned_base_sha,report.commit_sha)
+                    LOG.info('NA-07.6.2 · lineage verified %s -> %s',expected_parent,report.commit_sha)
                 if previous_sha and report.commit_sha == previous_sha:
                     raise ValueError('Developer claimed a revision without a new commit')
                 previous_sha = report.commit_sha
                 artifact_requests = merge_required(artifact_requests, report.artifacts or [])
                 verification = admit_plan(report.verification, report.commit_sha, caps)
+                if continuation_base:
+                    prior = (predecessor or {}).get('result') or {}
+                    plan = prior.get('verification') or {}
+                    if plan.get('admission') == 'admitted' and plan.get('route') in ('local','hybrid','cloud'):
+                        if (verification.get('admission') != 'admitted'
+                                or verification.get('route') != plan['route']
+                                or verification.get('preset') != plan.get('preset')):
+                            raise ValueError('Continuation must preserve previous verification route and preset')
+                    inherited = [{k:a[k] for k in ('source','path','required','delivery')}
+                        for a in prior.get('artifacts',[]) if a.get('source') == 'github_repository'
+                        and a.get('required') is True and all(k in a for k in ('source','path','required','delivery'))]
+                    artifact_requests = merge_required(inherited, artifact_requests)
                 verification_note = 'Remote Git branch and SHA independently verified.'
                 if not permitted():
                     return
@@ -3398,6 +3455,75 @@ class AgentRelay:
                 finally:
                     self._native_worker_lock.release()
 
+    def _tick_second_task(self) -> None:
+        if (not self.config.mission_execution_enabled or self.missions is None
+                or self.work is None or self._background is None or self.action_claims is None
+                or self._shutdown.is_set() or self.control.paused):
+            return
+        if self._mission_thread is not None and self._mission_thread.is_alive():
+            return
+        if not self._native_worker_lock.acquire(blocking=False):
+            return
+        generation = self.control.generation()
+        mission,work_id,launched = None,None,False
+        def reserve():
+            nonlocal mission,work_id
+            if self._shutdown.is_set():
+                return False
+            mission = self.missions.reserve_second_task(self._mission_policy(generation),
+                AdmissionFacts(self.config.action_mode == 'execute' and self.config.work_executor == 'github',
+                               False,self.work.admission_snapshot()))
+            if mission is None:
+                return False
+            task = mission['second_task']
+            work_id = self.work.start(mission['project'],repository=mission['repository'],
+                branch=task['branch'],proposal_id=task['proposal_sha256'],task=task['task'],
+                delegation='direct',mission_id=mission['mission_id'])
+            return work_id is not None and self.missions.bind_second_task(mission['mission_id'],task['branch'],work_id)
+        def run_reserved():
+            try:
+                task = mission['second_task']
+                if not self._run_permitted(generation):
+                    return
+                if self.progress is not None:
+                    try:
+                        self.progress.begin(work_id,mission['project'],task['task'],
+                            reply_message_id=task['message_id'],repo=mission['repository'])
+                    except Exception as exc:
+                        LOG.warning('Mission continuation card unavailable (%s)',type(exc).__name__)
+                self._run_github_work((work_id,mission['project'],task['task']),generation,
+                    branch=task['branch'],delegation='direct',mission_id=mission['mission_id'],
+                    continuation_base=task['base_sha'],predecessor=mission['work_result'],
+                    human_request=json.dumps({'goal':mission['goal'],'criteria':mission['criteria'],
+                        'repository':mission['repository'],'scope':mission['scope'],
+                        'previous_result_DATA_ONLY':mission['work_result']},ensure_ascii=False))
+            finally:
+                try:
+                    self.work.stop(expected_id=work_id)
+                    snap = self.work.feedback_snapshot(work_id)
+                    self.missions.finish_second_task(mission['mission_id'],work_status=snap['status'] if snap else None)
+                except Exception as exc:
+                    LOG.warning('Mission continuation terminal record unavailable (%s); no replay',type(exc).__name__)
+                finally:
+                    self._native_worker_lock.release()
+        try:
+            if self.control.admit(generation,reserve):
+                self._start_managed_thread(threading.Thread(target=run_reserved,daemon=True,
+                    name=f'AgentRelayMissionSecond-{work_id}'))
+                launched = True
+                LOG.info('NA-07.6.3.3 · mission second work #%s reserved',work_id)
+        except Exception as exc:
+            LOG.warning('Mission continuation interrupted (%s); no replay',type(exc).__name__)
+        finally:
+            if not launched:
+                try:
+                    if work_id is not None:
+                        self.work.stop(expected_id=work_id)
+                    if mission is not None:
+                        self.missions.finish_second_task(mission['mission_id'])
+                finally:
+                    self._native_worker_lock.release()
+
     def _collect_mission_results(self) -> None:
         if self.missions is None or self.work is None:
             return
@@ -3498,6 +3624,7 @@ class AgentRelay:
                 self._tick_mission_review()
                 self._tick_mission_recovery()
                 self._tick_continuation_preview()
+                self._tick_second_task()
                 updates = self.api.call('getUpdates', {
                     'offset': self.cursor.offset,
                     'timeout': 30,
