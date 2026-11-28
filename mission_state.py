@@ -110,6 +110,11 @@ class MissionStore:
                 state TEXT NOT NULL, event_id TEXT, claimed_at INTEGER,
                 ended_at INTEGER, decision_body TEXT, reason TEXT,
                 UNIQUE(chat_id,message_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_integration (
+                mission_id TEXT PRIMARY KEY, repository TEXT NOT NULL,
+                branch TEXT NOT NULL UNIQUE, head_sha TEXT,
+                event_id TEXT UNIQUE, work_id INTEGER, state TEXT NOT NULL,
+                observed_at TEXT)""")
             # Earlier one-shot dispatches charged one turn, but did not record invocation.
             db.execute("""INSERT OR IGNORE INTO mission_worker_turns
                           SELECT mission_id,1,'legacy_reserved' FROM mission_dispatch""")
@@ -150,8 +155,10 @@ class MissionStore:
     def create(self, request: MissionRequest, *, owner_user_id: int, message_id: int,
                policy: MissionPolicy, arm_cognition: bool = False,
                admission_preview: bool = False, execution_grant: bool = False,
-               arm_review: bool = False) -> dict:
+               arm_review: bool = False, integration: bool = False) -> dict:
         request.validate()
+        if integration and not arm_review:
+            raise MissionRejected("integration_requires_review_and_execution")
         if arm_review and (not execution_grant or request.max_decisions < 2):
             raise MissionRejected("review_requires_execution_and_two_decisions")
         if execution_grant and (not policy.execution_enabled or not admission_preview):
@@ -192,6 +199,9 @@ class MissionStore:
                 "admission_preview": admission_preview is True,
                 "execution_grant": execution_grant is True,
             }
+            if integration:
+                grant["integration_branch"] = ("agentrelay/" + self.journal.agent_id
+                                                + "/mission-" + grant["mission_id"])
             body = json.dumps(grant, ensure_ascii=False, sort_keys=True)
             db.execute("""INSERT INTO missions(mission_id, chat_id, message_id, grant_body, status)
                           VALUES (?, ?, ?, ?, 'active')""",
@@ -199,6 +209,10 @@ class MissionStore:
             if arm_cognition:
                 db.execute("INSERT INTO mission_cognition(mission_id,state) VALUES (?, 'ready')",
                            (grant["mission_id"],))
+            if integration:
+                db.execute("""INSERT INTO mission_integration(mission_id,repository,branch,state)
+                              VALUES (?,?,?,'planned')""",
+                           (grant["mission_id"],repository,grant["integration_branch"]))
             if arm_review:
                 db.execute("""INSERT INTO mission_reviews(mission_id,chat_id,owner_user_id,message_id,state)
                               VALUES (?,?,?,?,'ready')""",
@@ -254,6 +268,14 @@ class MissionStore:
                 mission["review"] = dict(state=state,event_id=event_id,reason=reason,
                                          decision=json.loads(body) if body else None)
                 mission["used_decisions"] += int(claimed is not None)
+            integration = db.execute("""SELECT repository,branch,head_sha,event_id,work_id,state,observed_at
+                                        FROM mission_integration WHERE mission_id=?""",
+                                     (mission["mission_id"],)).fetchone()
+            if integration:
+                repo,branch,sha,event_id,work_id,state,stamp = integration
+                mission["integration"] = dict(repository=repo,branch=branch,head_sha=sha,
+                    event_id=event_id,work_id=work_id,state=state,observed_at=stamp,
+                    initial_base_sha=None, continuation_enabled=False)
         return mission
 
     @staticmethod
@@ -391,8 +413,27 @@ class MissionStore:
                 result = bind_result(event, grant, dispatch, snapshots.get(event["event_id"]))
                 if result is None:
                     continue
-                count += db.execute("""INSERT OR IGNORE INTO mission_results VALUES (?,?,?)""",
+                inserted = db.execute("""INSERT OR IGNORE INTO mission_results VALUES (?,?,?)""",
                     (mid,event["event_id"],json.dumps(result,ensure_ascii=False,sort_keys=True))).rowcount
+                count += inserted
+                if inserted and grant.get("integration_branch") == branch:
+                    # A recorded checkpoint is historical evidence, never a current remote head
+                    # or a grant to issue another write. Failed verification cannot advance it.
+                    sha = result.get("commit_sha")
+                    verified = (result.get("remote_verified") is True
+                                and isinstance(sha,str) and re.fullmatch(r"[0-9a-f]{40}",sha))
+                    status = result["work_status"]
+                    if verified and status == "completed":
+                        state = "observed_head"
+                    elif verified:
+                        state = "needs_review"
+                    else:
+                        state = "unverified"
+                    db.execute("""UPDATE mission_integration SET head_sha=?,event_id=?,work_id=?,
+                          state=?,observed_at=? WHERE mission_id=? AND repository=? AND branch=?
+                          AND state='reserved'""",
+                          (sha if verified else None,event["event_id"],work_id,state,
+                           result["observed_at"],mid,grant["repository"],branch))
             db.execute("UPDATE mission_result_cursor SET last_seq=? WHERE slot=1",
                        (events[-1]["seq"],))
         return count
@@ -435,7 +476,14 @@ class MissionStore:
             admission = evaluate_admission(mission, mission["cognition"]["decision"], facts)
             if admission is None or admission["outcome"] != "eligible_preview":
                 return None
-            branch = "agentrelay/" + self.journal.agent_id + "/" + uuid.uuid4().hex
+            branch = mission.get("integration_branch")
+            if branch is not None:
+                if db.execute("""UPDATE mission_integration SET state='reserved'
+                    WHERE mission_id=? AND repository=? AND branch=? AND state='planned'""",
+                    (mission["mission_id"],mission["repository"],branch)).rowcount != 1:
+                    return None
+            else:
+                branch = "agentrelay/" + self.journal.agent_id + "/" + uuid.uuid4().hex
             db.execute("""INSERT INTO mission_dispatch(mission_id,branch,proposal_sha256,state)
                           VALUES (?, ?, ?, 'reserved')""",
                        (mission["mission_id"], branch, admission["proposal_sha256"]))

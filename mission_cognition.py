@@ -29,6 +29,8 @@ def mission_prompt(mission: dict, agent_name: str) -> str:
         "max_decisions", "max_tasks", "max_worker_turns", "used_decisions")}
     context.update(agent_name=agent_name, event="mission.created",
                    verified_mission_results=[], execution_enabled=False)
+    if mission.get("integration"):
+        context["integration"] = mission["integration"]
     return (
         "[AgentRelay / NA-07.4 autonomous mission observation]\n"
         "You are the named agent's mission planning lane, not the Telegram chat or Developer. "
@@ -55,6 +57,8 @@ def review_prompt(mission: dict, agent_name: str) -> str:
                    remaining={kind: mission["max_"+kind]-mission["used_"+kind]
                               for kind in ("decisions","tasks","worker_turns")},
                    execution_enabled=False)
+    if mission.get("integration"):
+        context["integration"] = mission["integration"]
     return (
         "[AgentRelay / NA-07.5.4 post-result observation]\n"
         "Evaluate ONLY this mission against its criteria using the supplied Host evidence. "

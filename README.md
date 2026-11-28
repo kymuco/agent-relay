@@ -1362,3 +1362,36 @@ late results; remote calls already submitted cannot be recalled. Status
 shows the review state and decision, while the original full decision
 remains stored. This closes one feedback observation loop, not a multi-task
 execution loop. Future integration and goal evaluation remain separate.
+
+### NA-07.6.1 — Mission Integration Branch (first checkpoint)
+
+No new settings. The existing cognition and execution opt-ins apply. A new
+explicit owner command starts one task and one automatic result review with
+a mission-specific branch:
+
+    /mission@ragnacobot start-integrate demo 60 10 3 12 | Implement CLI | tests pass
+
+A mission ID deterministically names its branch under agentrelay/<agent>/mission-<id>.
+The immutable grant and integration record are created together. Host reserves
+that exact branch before dispatch, checks its absence with a read-only
+ls-remote and matching origin, and instructs the existing Developer to refuse
+an already existing branch. Host does not create or push any ref itself.
+The absence check is not an atomic remote reservation; the connector and
+remote permissions are still the write boundary. An ambiguous attempt is
+never replayed. No old mission or branch is adopted automatically.
+
+The first Developer writes directly to the mission integration branch (no
+separate scratch branch or merge is needed in this pilot). Terminal evidence
+and the historical integration checkpoint are bound in the same SQLite
+transaction, with exact mission/work/repo/branch identity. An observed_head
+is a completed Host work record with a verified SHA; needs_review may retain
+a verified SHA that requires attention; unverified has no verified head.
+A planned/reserved branch is not proof that a remote ref exists. After a
+crash, consult the dispatch status too; no claim is replayed. Historical
+checkpoint does not assert current branch head, passing tests or completion
+of the whole goal. Status and read-only cognition show the recorded checkpoint.
+
+Initial base pinning and parent/ancestry validation are NA-07.6.2. No further
+writes, automatic repairs, integration of additional tasks, default-branch
+merge or goal completion are enabled by this command. Existing modes remain
+unchanged and a new mission is required to opt in.

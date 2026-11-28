@@ -29,7 +29,7 @@ from mission_admission import AdmissionFacts
 from local_codex import (WorkState, parse_projects, parse_work_command,
                          parse_orchestrator_decision, work_prompt)
 from github_work import (BackgroundDeveloper, ChatRegistry, parse_repositories,
-                         verify_remote_branch, checkout_verified_commit)
+                         verify_remote_branch, checkout_verified_commit, remote_branch_absent)
 from natural_work import route_natural_work
 from action_bridge import (ObservationJournal, action_prompt, new_turn_token,
                            parse_action_response)
@@ -1658,9 +1658,10 @@ class AgentRelay:
         try:
             if self.missions is None:
                 reply = 'Миссии отключены.'
-            elif verb in ('start', 'start-admission', 'start-execute', 'start-execute-review'):
-                review = verb == 'start-execute-review'
-                execute = verb in ('start-execute', 'start-execute-review')
+            elif verb in ('start', 'start-admission', 'start-execute', 'start-execute-review', 'start-integrate'):
+                integrate = verb == 'start-integrate'
+                review = verb == 'start-execute-review' or integrate
+                execute = verb in ('start-execute', 'start-execute-review') or integrate
                 preview = verb == 'start-admission' or execute
                 if execute and self.config.mission_execution_enabled is not True:
                     raise MissionRejected('execution_not_enabled')
@@ -1673,7 +1674,8 @@ class AgentRelay:
                 mission = self.control.admit(generation, lambda: self.missions.create(
                     request, owner_user_id=sender['id'], message_id=message['message_id'], policy=policy,
                     arm_cognition=self.config.mission_cognition_enabled is True,
-                    admission_preview=preview, execution_grant=execute, arm_review=review))
+                    admission_preview=preview, execution_grant=execute, arm_review=review,
+                    integration=integrate))
                 reply = ('Миссия не создана: ассистент остановлен или поколение изменилось.' if mission is None else
                          'Миссия сохранена: ' + mission['mission_id'] + '\nПроект: ' + mission['project'] +
                          ('\nПервый когнитивный ход ожидает запуска.'
@@ -1682,6 +1684,8 @@ class AgentRelay:
                     reply += '\nNA-07.5.2: разрешён максимум один автономный запуск Developer.'
                     if review:
                         reply += '\nNA-07.5.4: разрешена одна автоматическая оценка результата без нового исполнения.'
+                    if integrate:
+                        reply += '\nВетка миссии (запланирована): ' + mission['integration']['branch']
                 elif mission and preview:
                     reply += '\nNA-07.5.1: предварительная проверка допуска, без исполнения.'
             elif verb == 'review':
@@ -1749,6 +1753,12 @@ class AgentRelay:
                             reply += '\nРезультат миссии: ожидает привязки свидетельств.'
                     else:
                         reply += '\nДопуск диагностический, запуск не разрешён.'
+                if mission and mission.get('integration'):
+                    integration = mission['integration']
+                    reply += f"\nIntegration Branch: {integration['branch']} · {integration['state']}"
+                    if integration['head_sha']:
+                        reply += '\nПоследний наблюдавшийся SHA: ' + integration['head_sha']
+                    reply += '\nБазовый коммит не закреплён; последующая запись пока не разрешена.'
                 if mission and mission.get('review'):
                     review = mission['review']
                     reply += '\nПовторная оценка: ' + review['state']
@@ -1765,7 +1775,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review (тот же формат) · review <mission_id> · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate (тот же формат) · review <mission_id> · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -2210,7 +2220,8 @@ class AgentRelay:
 
     def _run_github_work(self, payload: tuple[int, str, str], generation: int,
                          *, branch: str | None = None, human_request: str = '',
-                         delegation: str = 'coordinated', mission_id: str | None = None) -> None:
+                         delegation: str = 'coordinated', mission_id: str | None = None,
+                         fresh_branch: bool = False) -> None:
         """Background GitHub work, bounded amendments, and verified remote SHA."""
         if self.work is None or self._background is None:
             return
@@ -2222,7 +2233,9 @@ class AgentRelay:
             return bool(current and current['mission_id'] == mission_id and current['status'] == 'active'
                         and current.get('execution_grant') is True
                         and current.get('dispatch', {}).get('work_id') == work_id
-                        and current['dispatch']['state'] == 'bound')
+                        and current['dispatch']['state'] == 'bound'
+                        and (not current.get('integration_branch')
+                             or (fresh_branch and branch == current['integration_branch'])))
         permitted = lambda: self._run_permitted(generation) and self.work.active(work_id) and mission_live()
         if not permitted():
             return
@@ -2261,6 +2274,11 @@ class AgentRelay:
             failure_output = []
             rounds = 0
             max_rounds = 1 if mission_id is not None else self.config.work_max_rounds
+            if fresh_branch:
+                stage = 'mission branch preflight'
+                if mission_id is None or not branch or not remote_branch_absent(self.work_projects[project],repo,branch):
+                    raise ValueError('Integration branch already exists or invalid scope')
+                LOG.info('NA-07.6.1 · mission integration branch absent at preflight')
             for round_no in range(1, max_rounds + 1):
                 if not permitted():
                     return
@@ -2286,6 +2304,7 @@ class AgentRelay:
                     verification_capabilities=caps,
                     **({'branch': branch, 'human_request': human_request,
                         'delegation': delegation} if branch else {}),
+                    **({'fresh_branch': True} if fresh_branch else {}),
                     on_phase=(lambda phase: self.progress.update(work_id, phase))
                              if self.progress is not None else None)
                 if mission_id is not None and report is not None:
@@ -3126,7 +3145,8 @@ class AgentRelay:
                     generation, branch=mission['dispatch']['branch'], delegation='direct',
                     human_request=json.dumps({'goal': mission['goal'], 'criteria': mission['criteria'],
                         'repository': mission['repository'], 'scope': mission['scope']}, ensure_ascii=False),
-                    mission_id=mission['mission_id'])
+                    mission_id=mission['mission_id'],
+                    **({'fresh_branch': True} if mission.get('integration_branch') else {}))
             finally:
                 try:
                     self.work.stop(expected_id=work_id)
