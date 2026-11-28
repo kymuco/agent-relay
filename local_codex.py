@@ -394,7 +394,8 @@ class WorkState:
 
     def start(self, project: str, *, branch: str | None = None,
               proposal_id: str | None = None, repository: str = "",
-              task: str = "", delegation: str = "coordinated") -> int | None:
+              task: str = "", delegation: str = "coordinated",
+              mission_id: str | None = None) -> int | None:
         with self._lock:
             if self.record["status"] in self.ACTIVE:
                 return None
@@ -409,6 +410,8 @@ class WorkState:
                            "history": history[-HISTORY_LIMIT:]}
             if branch is not None:
                 self.record.update(branch=branch, proposal_id=proposal_id, delegation=delegation)
+            if mission_id is not None:
+                self.record["mission_id"] = mission_id
             self._write()
             return self.record["id"]
 
@@ -429,6 +432,7 @@ class WorkState:
             return False
         with self._lock:
             if (self._cancel.is_set() or self.record["status"] not in self.ACTIVE
+                    or self.record.get("mission_id") is not None
                     or (expected_id is not None and self.record["id"] != expected_id)):
                 return False
             pending = self.record.setdefault("pending_amendments", [])

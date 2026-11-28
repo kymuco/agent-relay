@@ -1269,3 +1269,33 @@ write is introduced. Eligibility at one instant is not a reservation, semantic
 proof of scope or permission to execute later. Revocation/expiry invalidate
 the grant, even if an old diagnostic record remains visible. Future execution
 requires a fresh explicit grant and live admission, not replay of this audit.
+
+### NA-07.5.2 — Developer Dispatch (single task pilot)
+
+Set MISSION_EXECUTION=on only alongside the existing mission cognition and
+Native Agency execute configuration. Use a NEW explicit owner command:
+
+    /mission@ragnacobot start-execute demo 60 10 3 12 | Implement CLI | tests pass
+
+Old start/start-admission missions cannot dispatch. One task and one Developer
+turn are conservatively charged at durable reservation, even if the launch
+fails. The Host re-evaluates the live grant and capability, holds the same
+native worker lock and control generation lock as ordinary work, persists a
+unique dispatch claim, then reserves WorkState and binds the exact work ID.
+The mission ID is persisted in WorkState and lifecycle events. A crash between
+stores can lose a launch, never automatically replay it. Startup marks
+unfinished claims interrupted. WorkState remains the source of result evidence;
+dispatch metadata is not mission completion proof. No automatic next task.
+
+Reuse the existing direct GitHub Developer and verification pipeline. For
+this pilot, only one Developer round, no automatic repair, Coordinator or
+Codex diagnostics, and no amendments to mission work. Existing configured
+CI/local verification and artifacts remain available; local tests execute
+trusted repository code with the operator's OS permissions, not in a sandbox.
+The original goal/criteria remain the human scope ceiling; proposal text and
+native connector permissions are not a technical semantic sandbox. Restrict
+Developer credentials to the intended repositories. Stop/revoke/expiry fence
+later phases and result acceptance; they cannot recall a remote call already
+submitted. Status reports the reserved budget and branch/work identity. No
+merge or peer delegation. Full result reconciliation, worker budgets beyond
+one reservation, and subsequent cognition are future stages.

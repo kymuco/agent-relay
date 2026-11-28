@@ -84,6 +84,8 @@ def snapshot(record: Mapping[str, Any]) -> dict[str, Any]:
         "pending_count": (len(pending) if isinstance(pending, list)
                           else record.get("pending_count", 0)),
     }
+    if isinstance(record.get("mission_id"), str):
+        out["mission_id"] = record["mission_id"]
     if isinstance(result, dict):
         out["result"] = result_record(result, out["pending_count"])
         if not out["repository"]:

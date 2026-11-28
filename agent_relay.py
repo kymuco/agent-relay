@@ -188,6 +188,7 @@ class Config:
     mission_allowed_user_ids: frozenset[int] = frozenset()
     mission_cognition_enabled: bool = False
     mission_cognition_ack: bool = False
+    mission_execution_enabled: bool = False
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -363,6 +364,7 @@ class Config:
                                                  'MISSION_ALLOWED_USER_IDS'),
             mission_cognition_enabled=os.getenv('MISSION_COGNITION', 'off').strip().lower() == 'on',
             mission_cognition_ack=os.getenv('MISSION_COGNITION_READ_ONLY_ACK', 'off').strip().lower() == 'on',
+            mission_execution_enabled=os.getenv('MISSION_EXECUTION', 'off').strip().lower() == 'on',
         ))
 
 
@@ -587,6 +589,8 @@ class AgentRelay:
                 or mission_client is None or any(mission_client is other for other in
                     (client, coordinator_client, developer_client, image_client))):
             raise ValueError('Mission cognition requires explicit read-only acknowledgement, owners and independent CWA client')
+        if config.mission_execution_enabled and (not config.mission_cognition_enabled or config.action_mode != 'execute'):
+            raise ValueError('Mission execution requires enabled mission cognition and Native Agency execute')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -658,6 +662,7 @@ class AgentRelay:
         self._mission_thread = None
         if self.missions is not None:
             self.missions.recover_cognition(enabled=config.mission_cognition_enabled)
+            self.missions.recover_dispatch()
         self.work_repos = (parse_repositories(config.work_repos)
                            if config.work_enabled and config.work_executor == 'github' else {})
         self.feedback_projects = parse_feedback_projects(config.work_feedback_projects, {
@@ -1627,7 +1632,8 @@ class AgentRelay:
         projects = {alias: repo for alias, repo in self.work_repos.items()
                     if alias in self.work_projects and alias in self.config.action_auto_projects}
         return MissionPolicy(self.config.mission_allowed_user_ids, projects,
-                             self.config.chat_id, self.control.generation() if generation is None else generation)
+                             self.config.chat_id, self.control.generation() if generation is None else generation,
+                             execution_enabled=self.config.mission_execution_enabled is True)
 
     def _handle_mission_command(self, message: dict[str, Any], *, expected_generation: int | None = None) -> bool:
         """Owner-only local grant management, never a model or work dispatch."""
@@ -1651,8 +1657,11 @@ class AgentRelay:
         try:
             if self.missions is None:
                 reply = 'Миссии отключены.'
-            elif verb in ('start', 'start-admission'):
-                preview = verb == 'start-admission'
+            elif verb in ('start', 'start-admission', 'start-execute'):
+                execute = verb == 'start-execute'
+                preview = verb in ('start-admission', 'start-execute')
+                if execute and self.config.mission_execution_enabled is not True:
+                    raise MissionRejected('execution_not_enabled')
                 if preview and (self.config.action_mode != 'execute' or self.config.mission_cognition_enabled is not True
                                 or self.mission_cognition is None):
                     raise MissionRejected('preview_requires_native_execute_and_cognition')
@@ -1662,12 +1671,14 @@ class AgentRelay:
                 mission = self.control.admit(generation, lambda: self.missions.create(
                     request, owner_user_id=sender['id'], message_id=message['message_id'], policy=policy,
                     arm_cognition=self.config.mission_cognition_enabled is True,
-                    admission_preview=preview))
+                    admission_preview=preview, execution_grant=execute))
                 reply = ('Миссия не создана: ассистент остановлен или поколение изменилось.' if mission is None else
                          'Миссия сохранена: ' + mission['mission_id'] + '\nПроект: ' + mission['project'] +
-                         ('\nПервый когнитивный ход ожидает запуска; исполнение отключено.'
+                         ('\nПервый когнитивный ход ожидает запуска.'
                           if mission.get('cognition') else '\nРежим наблюдения: модель и исполнители не запущены.'))
-                if mission and preview:
+                if mission and execute:
+                    reply += '\nNA-07.5.2: разрешён максимум один автономный запуск Developer.'
+                elif mission and preview:
                     reply += '\nNA-07.5.1: предварительная проверка допуска, без исполнения.'
             elif verb == 'status' and not argument:
                 mission = self.missions.latest(self._mission_policy())
@@ -1675,13 +1686,15 @@ class AgentRelay:
                          f"Миссия {mission['mission_id']} · {mission['status']} · {mission['project']}\n"
                          f"Лимиты: решения {mission['max_decisions']}, задачи {mission['max_tasks']}, "
                          f"ходы исполнителей {mission['max_worker_turns']}\n"
-                         'Автономное исполнение отключено.')
+                         ('Разрешён один автономный запуск.' if mission.get('execution_grant') and mission['status'] == 'active'
+                          else 'Автономное исполнение отключено.'))
                 if mission and mission.get('cognition'):
                     cognition = mission['cognition']
                     reply += f"\nКогнитивные ходы: {mission['used_decisions']}/{mission['max_decisions']} · {cognition['state']}"
                     decision = cognition.get('decision')
                     if decision:
-                        reply += f"\nРешение (не исполнено): {decision['action']}\n{decision['reason']}"
+                        label = 'Решение планировщика' if mission.get('execution_grant') else 'Решение (не исполнено)'
+                        reply += f"\n{label}: {decision['action']}\n{decision['reason']}"
                         if decision['task']:
                             reply += '\nПредлагаемая задача: ' + decision['task']
                     elif cognition.get('reason'):
@@ -1690,14 +1703,22 @@ class AgentRelay:
                     admission = mission.get('admission')
                     reply += ('\nПроверка допуска: ' + admission['outcome'] + ' · ' + admission['reason']
                               if admission else '\nПроверка допуска: ожидает решения или свободного исполнителя.')
-                    reply += '\nДопуск диагностический, запуск не разрешён.'
+                    if mission.get('execution_grant'):
+                        dispatch = mission.get('dispatch')
+                        reply += f"\nРезерв бюджета: задачи {mission['used_tasks']}/{mission['max_tasks']}, исполнители {mission['used_worker_turns']}/{mission['max_worker_turns']}"
+                        if dispatch:
+                            reply += f"\nЗапуск: {dispatch['state']} · Work #{dispatch['work_id']} · {dispatch['work_status'] or '-'}\nВетка: {dispatch['branch']}"
+                        else:
+                            reply += '\nЗапуск: ещё не зарезервирован.'
+                    else:
+                        reply += '\nДопуск диагностический, запуск не разрешён.'
             elif verb == 'revoke':
                 changed = self.missions.revoke(argument.strip(), owner_user_id=sender['id'],
                                                policy=self._mission_policy())
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission (тот же формат) · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute (тот же формат) · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -2142,12 +2163,20 @@ class AgentRelay:
 
     def _run_github_work(self, payload: tuple[int, str, str], generation: int,
                          *, branch: str | None = None, human_request: str = '',
-                         delegation: str = 'coordinated') -> None:
+                         delegation: str = 'coordinated', mission_id: str | None = None) -> None:
         """Background GitHub work, bounded amendments, and verified remote SHA."""
         if self.work is None or self._background is None:
             return
         work_id, project, original_task = payload
-        permitted = lambda: self._run_permitted(generation) and self.work.active(work_id)
+        def mission_live():
+            if mission_id is None:
+                return True
+            current = self.missions.latest(self._mission_policy(generation))
+            return bool(current and current['mission_id'] == mission_id and current['status'] == 'active'
+                        and current.get('execution_grant') is True
+                        and current.get('dispatch', {}).get('work_id') == work_id
+                        and current['dispatch']['state'] == 'bound')
+        permitted = lambda: self._run_permitted(generation) and self.work.active(work_id) and mission_live()
         if not permitted():
             return
         repo = self.work_repos[project]
@@ -2161,7 +2190,10 @@ class AgentRelay:
             LOG.info('GitHub-задача #%s · delegation=%s', work_id, delegation)
             task = original_task
             authorized_amendments = []
-            feedback_enabled = project in self.feedback_projects
+            feedback_enabled = mission_id is None and project in self.feedback_projects
+            caps = self._verification_capabilities(project)
+            if mission_id is not None:
+                caps = {**caps, 'autonomous_feedback': False, 'diagnostics_enabled': False}
             artifact_requests = []
             local_outputs = {}
             artifacts = []
@@ -2181,7 +2213,8 @@ class AgentRelay:
             verification = None
             failure_output = []
             rounds = 0
-            for round_no in range(1, self.config.work_max_rounds + 1):
+            max_rounds = 1 if mission_id is not None else self.config.work_max_rounds
+            for round_no in range(1, max_rounds + 1):
                 if not permitted():
                     return
                 rounds = round_no
@@ -2198,7 +2231,7 @@ class AgentRelay:
                 report = self._background.run(
                     work_id=work_id, project=project, repo=repo, task=task,
                     previous_sha=previous_sha, permitted=permitted,
-                    verification_capabilities=self._verification_capabilities(project),
+                    verification_capabilities=caps,
                     **({'branch': branch, 'human_request': human_request,
                         'delegation': delegation} if branch else {}),
                     on_phase=(lambda phase: self.progress.update(work_id, phase))
@@ -2222,8 +2255,7 @@ class AgentRelay:
                     raise ValueError('Developer claimed a revision without a new commit')
                 previous_sha = report.commit_sha
                 artifact_requests = merge_required(artifact_requests, report.artifacts or [])
-                verification = admit_plan(report.verification, report.commit_sha,
-                                          self._verification_capabilities(project))
+                verification = admit_plan(report.verification, report.commit_sha, caps)
                 verification_note = 'Remote Git branch and SHA independently verified.'
                 if not permitted():
                     return
@@ -2236,7 +2268,7 @@ class AgentRelay:
                 # Capture explicit human amendments only AFTER one worker step.
                 # The final permitted round leaves late changes pending, and
                 # atomic WorkState.finalize flags those as needs_review.
-                if round_no < self.config.work_max_rounds:
+                if round_no < max_rounds:
                     amendments = self.work.take_amendments(work_id)
                     if amendments:
                         authorized_amendments.extend(amendments)
@@ -2334,7 +2366,7 @@ class AgentRelay:
                              work_id, execution['status'], preset, execution['exit_code'], execution['tests_run'])
                     if not self.work.checkpoint_result(work_id, current_evidence()):
                         return
-                if project in self.diagnostic_projects and should_diagnose(execution):
+                if mission_id is None and project in self.diagnostic_projects and should_diagnose(execution):
                     stage = 'Codex diagnostics'
                     if self.progress is not None:
                         self.progress.update(work_id, 'diagnostics')
@@ -2549,7 +2581,7 @@ class AgentRelay:
             evidence = json.loads(review_data)
             evidence['coordinator_summary'] = message
             status = self.control.admit(generation, lambda: self.work.finalize(
-                work_id, target_status, rounds, title, result=evidence))
+                work_id, target_status, rounds, title, result=evidence) if mission_live() else None)
             if status is None:
                 return
             final_snapshot = self.work.feedback_snapshot(work_id)
@@ -2952,6 +2984,78 @@ class AgentRelay:
         except (OSError, sqlite3.Error, ValueError) as exc:
             LOG.warning('NA-07.5.1 preview deferred (%s)', type(exc).__name__)
 
+    def _tick_mission_dispatch(self) -> None:
+        if (not self.config.mission_execution_enabled or self.missions is None
+                or self.work is None or self._background is None or self.action_claims is None
+                or self._shutdown.is_set() or self.control.paused):
+            return
+        if not self._native_worker_lock.acquire(blocking=False):
+            return
+        generation = self.control.generation()
+        mission = None
+        work_id = None
+        launched = False
+        def reserve():
+            nonlocal mission, work_id
+            if self._shutdown.is_set():
+                return False
+            mission = self.missions.reserve_dispatch(self._mission_policy(generation),
+                AdmissionFacts(True, False, self.work.admission_snapshot()))
+            if mission is None:
+                return False
+            dispatch = mission['dispatch']
+            task = mission['cognition']['decision']['task']
+            work_id = self.work.start(mission['project'], repository=mission['repository'],
+                branch=dispatch['branch'], proposal_id=dispatch['proposal_sha256'],
+                task=task, delegation='direct', mission_id=mission['mission_id'])
+            return work_id is not None and self.missions.bind_dispatch(
+                mission['mission_id'], dispatch['branch'], work_id)
+        def run_reserved():
+            try:
+                current = self.missions.latest(self._mission_policy(generation))
+                if (not self._run_permitted(generation) or not current
+                        or current['mission_id'] != mission['mission_id'] or current['status'] != 'active'):
+                    return
+                if self.progress is not None:
+                    try:
+                        self.progress.begin(work_id, mission['project'], mission['cognition']['decision']['task'],
+                                            reply_message_id=mission['message_id'],
+                                            repo=mission['repository'])
+                    except Exception as exc:
+                        LOG.warning('Mission work card unavailable (%s)', type(exc).__name__)
+                self._run_github_work((work_id, mission['project'], mission['cognition']['decision']['task']),
+                    generation, branch=mission['dispatch']['branch'], delegation='direct',
+                    human_request=json.dumps({'goal': mission['goal'], 'criteria': mission['criteria'],
+                        'repository': mission['repository'], 'scope': mission['scope']}, ensure_ascii=False),
+                    mission_id=mission['mission_id'])
+            finally:
+                try:
+                    self.work.stop(expected_id=work_id)
+                    snapshot = self.work.feedback_snapshot(work_id)
+                    self.missions.finish_dispatch(mission['mission_id'],
+                        work_status=snapshot['status'] if snapshot else None)
+                except Exception as exc:
+                    LOG.warning('Mission dispatch final record unavailable (%s); no replay', type(exc).__name__)
+                finally:
+                    self._native_worker_lock.release()
+        try:
+            if self.control.admit(generation, reserve):
+                self._start_managed_thread(threading.Thread(target=run_reserved, daemon=True,
+                    name=f'AgentRelayMissionWork-{work_id}'))
+                launched = True
+                LOG.info('NA-07.5.2 mission work #%s reserved (one developer turn)', work_id)
+        except Exception as exc:
+            LOG.warning('Mission dispatch interrupted (%s); no replay', type(exc).__name__)
+        finally:
+            if not launched:
+                try:
+                    if work_id is not None:
+                        self.work.stop(expected_id=work_id)
+                    if mission is not None:
+                        self.missions.finish_dispatch(mission['mission_id'])
+                finally:
+                    self._native_worker_lock.release()
+
     def _observe_work_events(self) -> None:
         # No cognition or dispatch in NA-07.2. A journal failure must not
         # delay Telegram control commands or change a completed work status.
@@ -3037,6 +3141,7 @@ class AgentRelay:
                         LOG.warning('NA-07.3 refresh deferred (%s)', type(exc).__name__)
                 self._tick_mission_cognition()
                 self._tick_mission_admission()
+                self._tick_mission_dispatch()
                 updates = self.api.call('getUpdates', {
                     'offset': self.cursor.offset,
                     'timeout': 30,

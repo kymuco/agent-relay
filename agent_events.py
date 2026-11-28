@@ -28,6 +28,8 @@ def transition_event(agent_id: str, record: Mapping[str, Any]) -> dict:
     payload = {"project": record["project"], "status": status,
                "stage": record["stage"], "repository": record.get("repository", ""),
                "branch": record.get("branch", ""), "remote_verified": False}
+    if isinstance(record.get("mission_id"), str):
+        payload["mission_id"] = record["mission_id"]
     result = record.get("result")
     if isinstance(result, dict) and status not in ("queued", "running"):
         sha = result.get("commit_sha")

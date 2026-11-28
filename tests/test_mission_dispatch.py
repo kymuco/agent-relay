@@ -1,0 +1,100 @@
+"""NA-07.5.2 offline durable one-shot dispatch and scope checks."""
+import tempfile
+import unittest
+from pathlib import Path
+from dataclasses import replace
+from unittest.mock import Mock
+from agent_events import EventJournal
+from agent_control import ControlState
+from mission_state import MissionStore, MissionPolicy, parse_request
+from mission_admission import AdmissionFacts
+from local_codex import WorkState
+from agent_relay import AgentRelay
+
+
+class DispatchTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.journal = EventJournal(self.root / "events.sqlite3", "bot-5")
+        self.store = MissionStore(self.journal, clock=lambda: 10000)
+        self.policy = MissionPolicy(frozenset({10}), {"demo": "owner/repo"}, -123, 0, True)
+        self.request = parse_request("demo 60 10 3 12 | CLI | tests pass")
+        self.facts = AdmissionFacts(True, False, {"id": 0, "status": "idle"})
+
+    def prepare(self, execute=True):
+        m = self.store.create(self.request, owner_user_id=10, message_id=1,
+                              policy=self.policy, arm_cognition=True, admission_preview=True,
+                              execution_grant=execute)
+        self.store.claim_cognition(self.policy)
+        self.store.finish_cognition(m["mission_id"], self.policy, decision={
+            "action": "propose_task", "reason": "First", "task": "Implement CLI"})
+        return m
+
+    def test_reserve_bind_budget_and_no_replay(self):
+        m = self.prepare()
+        r = self.store.reserve_dispatch(self.policy, self.facts)
+        self.assertEqual(r["used_tasks"], 1)
+        self.assertEqual(r["used_worker_turns"], 1)
+        self.assertIsNone(self.store.reserve_dispatch(self.policy, self.facts))
+        branch = r["dispatch"]["branch"]
+        self.assertTrue(self.store.bind_dispatch(m["mission_id"], branch, 42))
+        self.assertFalse(self.store.bind_dispatch(m["mission_id"], branch, 43))
+        self.store.finish_dispatch(m["mission_id"], work_status="completed")
+        self.assertEqual(self.store.latest(self.policy)["dispatch"]["work_id"], 42)
+        self.assertIsNone(self.store.reserve_dispatch(self.policy, self.facts))
+
+    def test_preview_never_executes(self):
+        self.prepare(False)
+        self.assertIsNone(self.store.reserve_dispatch(self.policy, self.facts))
+
+    def test_busy_then_reserve(self):
+        self.prepare()
+        self.assertIsNone(self.store.reserve_dispatch(self.policy, replace(self.facts, worker_busy=True)))
+        self.assertIsNotNone(self.store.reserve_dispatch(self.policy, self.facts))
+
+    def test_disabled_generation_and_revoke(self):
+        m = self.prepare()
+        self.assertIsNone(self.store.reserve_dispatch(replace(self.policy, execution_enabled=False), self.facts))
+        self.store.revoke(m["mission_id"], owner_user_id=10, policy=self.policy)
+        self.assertIsNone(self.store.reserve_dispatch(self.policy, self.facts))
+
+    def test_restart_claim_is_not_replayed(self):
+        self.prepare()
+        self.store.reserve_dispatch(self.policy, self.facts)
+        restarted = MissionStore(self.journal, clock=lambda: 10000)
+        restarted.recover_dispatch()
+        self.assertEqual(restarted.latest(self.policy)["dispatch"]["state"], "interrupted")
+        self.assertIsNone(restarted.reserve_dispatch(self.policy, self.facts))
+
+    def test_work_identity_and_no_amendment(self):
+        w = WorkState(str(self.root / "work.json"), event_journal=self.journal)
+        work_id = w.start("demo", repository="owner/repo", branch="branch",
+                          mission_id="mission-test")
+        self.assertFalse(w.add_amendment("extra", expected_id=work_id))
+        self.assertEqual(w.feedback_snapshot(work_id)["mission_id"], "mission-test")
+        self.assertEqual(self.journal.read()[0]["payload"]["mission_id"], "mission-test")
+
+    def test_host_dispatch_once(self):
+        self.prepare()
+        host = Mock()
+        host.config.mission_execution_enabled = True
+        host.control = ControlState(str(self.root / "control.json"))
+        host._shutdown.is_set.return_value = False
+        host._run_permitted.return_value = True
+        host._mission_policy.return_value = self.policy
+        host.missions = self.store
+        host.work = WorkState(str(self.root / "work.json"), event_journal=self.journal)
+        host.progress = None
+        import threading
+        host._native_worker_lock = threading.Lock()
+        host._start_managed_thread.side_effect = lambda t: (t.start(), t.join(5))
+        def complete(payload, generation, **kw):
+            host.work.finalize(payload[0], "completed", 1, "done")
+        host._run_github_work.side_effect = complete
+        AgentRelay._tick_mission_dispatch(host)
+        AgentRelay._tick_mission_dispatch(host)
+        self.assertEqual(host._run_github_work.call_count, 1)
+        self.assertEqual(host._run_github_work.call_args.kwargs["delegation"], "direct")
+        self.assertEqual(self.store.latest(self.policy)["dispatch"]["work_status"], "completed")
