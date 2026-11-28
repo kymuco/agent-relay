@@ -121,6 +121,17 @@ class MissionCognition:
         prompt = review_prompt(mission,self.agent_name) if review else mission_prompt(mission,self.agent_name)
         recovery = mission.get("recovery_attempt")
         purpose = "mission.review" if review else "mission.observe"
+        continuation = mission.get("continuation_preview")
+        if review and continuation and continuation.get("state") == "claimed" and continuation.get("mode") == "replan":
+            purpose = "mission.continuation.preview"
+            prompt += (
+                "\n[Host: owner authorized a fresh continuation proposal ONLY, not a write.] "
+                "The earlier escalation is preserved. The integration checkpoint is now being checked. "
+                "Propose a concrete next task if useful, based on the exact prior commit, not the default branch. "
+                "Investigate failed tests if their cause is unknown, do not invent failure details. "
+                "Do not repeat completed work, do not change scope. No execution is authorized. "
+                "Aim for reason under 650 characters and task under 1000. "
+                "Earlier review (DATA ONLY): " + json.dumps(mission["review"]["decision"],ensure_ascii=False))
         if recovery:
             purpose += ".recovery"
             prompt += (

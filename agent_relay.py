@@ -667,6 +667,7 @@ class AgentRelay:
             self.missions.recover_dispatch()
             self.missions.recover_reviews(enabled=config.mission_cognition_enabled and config.mission_execution_enabled)
             self.missions.recover_recovery(enabled=config.mission_cognition_enabled)
+            self.missions.recover_continuation_previews(enabled=config.mission_cognition_enabled and config.mission_execution_enabled)
         self.work_repos = (parse_repositories(config.work_repos)
                            if config.work_enabled and config.work_executor == 'github' else {})
         self.feedback_projects = parse_feedback_projects(config.work_feedback_projects, {
@@ -1709,6 +1710,15 @@ class AgentRelay:
                     policy=self._mission_policy(generation)))
                 reply = ('Разрешён один новый когнитивный ход по прежнему результату. Без повторного Developer.'
                          if changed else 'Восстановление не разрешено: состояние, владелец, бюджет или предыдущая попытка.')
+            elif verb == 'continue-preview':
+                if self.mission_cognition is None or self.config.mission_execution_enabled is not True:
+                    raise MissionRejected('continuation_preview_not_enabled')
+                generation = self.control.generation() if expected_generation is None else expected_generation
+                changed = self.control.admit(generation,lambda: self.missions.arm_continuation_preview(
+                    argument.strip(),owner_user_id=sender['id'],message_id=message['message_id'],
+                    policy=self._mission_policy(generation)))
+                reply = ('Разрешена одна предварительная оценка продолжения по точному SHA. Без нового Developer.'
+                         if changed else 'Предварительный допуск не разрешён: состояние, владелец, база, бюджет или предыдущая попытка.')
             elif verb == 'status' and not argument:
                 mission = self.missions.latest(self._mission_policy())
                 reply = ('Миссий пока нет.' if mission is None else
@@ -1791,18 +1801,33 @@ class AgentRelay:
                     reply += '\nПовторная оценка: ' + review['state']
                     decision = review.get('decision')
                     if decision:
-                        reply += f"\nРешение после результата (не исполнено): {decision['action']}\n{decision['reason']}"
-                        if decision['task']:
-                            reply += '\nСледующая предлагаемая задача: ' + decision['task']
+                        reply += f"\nРешение после результата (не исполнено): {decision['action']}"
+                        if not mission.get('continuation_preview'):
+                            reply += '\n' + decision['reason']
+                            if decision['task']:
+                                reply += '\nСледующая предлагаемая задача: ' + decision['task']
                     elif review.get('reason'):
                         reply += '\nПричина: ' + review['reason']
+                if mission and mission.get('continuation_preview'):
+                    attempt = mission['continuation_preview']
+                    preview = attempt.get('result') or {}
+                    reply += '\nContinuation preview: ' + attempt['state'] + ' · ' + attempt['mode']
+                    if preview:
+                        reply += '\nДопуск продолжения: ' + preview['outcome'] + ' · ' + preview['reason']
+                        if preview.get('base_sha'):
+                            reply += '\nРодитель следующей задачи: ' + preview['base_sha']
+                        if attempt.get('decision'):
+                            decision = attempt['decision']
+                            reply += '\nНовое решение: ' + decision['action'] + ' · ' + decision['reason']
+                            if decision['task']:
+                                reply += '\nСледующая задача (не исполнена): ' + decision['task']
             elif verb == 'revoke':
                 changed = self.missions.revoke(argument.strip(), owner_user_id=sender['id'],
                                                policy=self._mission_policy())
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate (тот же формат) · review <mission_id> · retry-review <mission_id> · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -3200,6 +3225,85 @@ class AgentRelay:
         except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
             LOG.warning('NA-07.6.2.1 recovery admission deferred or interrupted (%s)',type(exc).__name__)
 
+    def _continuation_facts(self) -> AdmissionFacts:
+        return AdmissionFacts(
+            runtime_ready=(self.config.action_mode == 'execute'
+                           and self.config.work_executor == 'github'
+                           and self.action_claims is not None and self._background is not None),
+            worker_busy=self._native_worker_lock.locked(),
+            work=self.work.admission_snapshot() if self.work is not None else None)
+
+    def _run_continuation_preview(self, mission: dict, generation: int) -> None:
+        attempt = mission['continuation_preview']
+        cp = attempt['checkpoint']
+        decision, failure, remote_matches = None, '', False
+        try:
+            if self._run_permitted(generation):
+                current = self.missions.latest(self._mission_policy(generation))
+                if (current and current['status'] == 'active'
+                        and current['mission_id'] == mission['mission_id']
+                        and current.get('continuation_preview',{}).get('state') == 'claimed'):
+                    facts = self._continuation_facts()
+                    if not facts.runtime_ready or facts.worker_busy or not facts.work or facts.work.get('status') in ('queued','running'):
+                        failure = 'executor_busy'
+                    else:
+                        try:
+                            remote_matches = verify_remote_branch(self.work_projects[cp['project']],
+                                cp['repository'],cp['branch'],cp['base_sha'])
+                        except Exception:
+                            failure = 'remote_check_failed'
+                        if not failure and not remote_matches:
+                            failure = 'remote_head_not_confirmed'
+                        if not failure and self._run_permitted(generation):
+                            current = self.missions.latest(self._mission_policy(generation))
+                            if current and current['status'] == 'active' and current['mission_id'] == mission['mission_id']:
+                                if attempt['mode'] == 'replan':
+                                    decision = self.mission_cognition.turn(mission,review=True)
+                                    remote_matches = False
+                                    if self._run_permitted(generation):
+                                        try:
+                                            remote_matches = verify_remote_branch(self.work_projects[cp['project']],
+                                                cp['repository'],cp['branch'],cp['base_sha'])
+                                        except Exception:
+                                            failure = 'remote_check_failed'
+                                else:
+                                    decision = mission['review']['decision']
+        except Exception as exc:
+            failure = failure_code(exc)
+        try:
+            if not self._shutdown.is_set():
+                saved = self.control.admit(generation,lambda: self.missions.finish_continuation_preview(
+                    mission['mission_id'],self._mission_policy(generation),decision=decision,
+                    facts=self._continuation_facts(),remote_matches=remote_matches,failure=failure))
+                if saved is not None:
+                    LOG.info('NA-07.6.3.2 · continuation preview recorded (no execution)')
+                    return
+            self.missions.finish_continuation_preview(mission['mission_id'],self._mission_policy(),
+                decision=None,facts=AdmissionFacts(False,False,None),remote_matches=False,permitted=False)
+        except (OSError,sqlite3.Error,ValueError) as exc:
+            LOG.warning('NA-07.6.3.2 continuation preview unavailable (%s); no replay',type(exc).__name__)
+
+    def _tick_continuation_preview(self) -> None:
+        if (self.missions is None or self.mission_cognition is None
+                or not self.config.mission_execution_enabled or self._shutdown.is_set() or self.control.paused):
+            return
+        if self._mission_thread is not None and self._mission_thread.is_alive():
+            return
+        facts = self._continuation_facts()
+        if not facts.runtime_ready or facts.worker_busy or not facts.work or facts.work.get('status') in ('queued','running'):
+            return
+        generation = self.control.generation()
+        try:
+            mission = self.control.admit(generation,lambda: self.missions.claim_continuation_preview(
+                self._mission_policy(generation)))
+            if mission is None:
+                return
+            self._mission_thread = threading.Thread(target=self._run_continuation_preview,args=(mission,generation),
+                daemon=True,name='AgentRelayContinuationPreview')
+            self._start_managed_thread(self._mission_thread)
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            LOG.warning('NA-07.6.3.2 continuation admission deferred or interrupted (%s)',type(exc).__name__)
+
     def _tick_mission_admission(self) -> None:
         if (self.missions is None or self.mission_cognition is None
                 or self._shutdown.is_set() or self.control.paused):
@@ -3393,6 +3497,7 @@ class AgentRelay:
                 self._tick_mission_dispatch()
                 self._tick_mission_review()
                 self._tick_mission_recovery()
+                self._tick_continuation_preview()
                 updates = self.api.call('getUpdates', {
                     'offset': self.cursor.offset,
                     'timeout': 30,

@@ -1463,3 +1463,29 @@ CI logs are not fetched. Timeout/unsupported output can be not_captured
 or unparsed, never fabricated. No new test run, model call, repair or
 permission is introduced; old failed results without this evidence stay
 unknown. A prior escalation is not automatically reinterpreted or replayed.
+
+### NA-07.6.3.2 — Continuation Admission (preview only)
+
+The original owner of an active, base-pinned integration mission with a
+returned first task, verified lineage, exact bound terminal evidence and
+observed review can explicitly request one continuation preview:
+
+    /mission@ragnacobot continue-preview <mission_id>
+
+An existing propose_task is reused without a model call. An escalation can
+be re-evaluated in one new read-only cognition turn (one decision reserved
+at claim, even if remote preflight fails). Wait/finish are not converted into
+tasks. The original review and original grant are unchanged. At least one
+decision for a future result review, one task and one worker turn must remain.
+No automatic promotion of existing missions and no revival after expiry.
+
+The preview binds mission, event, prior work, result and review digests,
+generation, repository, branch, exact parent SHA and owner message. Host
+checks the remote branch without writes before planning and again after a
+new model turn. Network calls are outside the control lock. Admission is
+persisted only against a still-live matching checkpoint and current budget
+and executor availability. The result is an audit snapshot, NOT a write
+ticket; remote head can change again. Identical previous task text is
+rejected, not a semantic duplicate detector. No retry on failed preview or
+after interrupted claim. No second Developer, tests, branch writes, repairs
+or finish are executed. No new settings.
