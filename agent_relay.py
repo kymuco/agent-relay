@@ -39,6 +39,7 @@ from capability_registry import catalog_snapshot
 from github_ci import observe_ci, ci_label
 from local_workspace import prepare_workspace, validate_root, workspace_label
 from local_execution import parse_local_tests, run_local_tests, execution_label, python_executable
+from failure_evidence import build_failure_evidence
 from verification_routing import (capabilities as verification_capabilities, admit_plan,
                                   wants_cloud, wants_local, review_reason, verification_label)
 from local_diagnostics import (parse_diagnostic_projects, should_diagnose,
@@ -1755,6 +1756,11 @@ class AgentRelay:
                             execution = evidence.get('execution')
                             if execution:
                                 reply += f"\nЛокальные тесты: {execution['status']} · {execution['tests_run']} · exit={execution['exit_code']}"
+                            failure = evidence.get('failure_evidence')
+                            if failure:
+                                reply += f"\nДиагностика тестов: {failure['capture']} · записей {len(failure['failures'])}"
+                            elif execution and execution['status'] != 'passed':
+                                reply += '\nДиагностика тестов: отсутствует (не была сохранена).'
                             ci = evidence.get('ci')
                             if ci:
                                 reply += '\nCI: ' + ci['status']
@@ -2293,6 +2299,7 @@ class AgentRelay:
             diagnostic = None
             verification = None
             failure_output = []
+            failure_evidence = None
             rounds = 0
             max_rounds = 1 if mission_id is not None else self.config.work_max_rounds
             pinned_base_sha = ''
@@ -2428,7 +2435,8 @@ class AgentRelay:
                         'commit_sha': report.commit_sha, 'developer_summary': report.summary,
                         'remote_verified': verified, 'local_check': verification_note,
                         'verification': verification, 'ci': ci, 'workspace': workspace,
-                        'execution': execution, 'diagnostic': diagnostic, 'feedback': feedback}
+                        'execution': execution, 'diagnostic': diagnostic, 'feedback': feedback,
+                        **({'failure_evidence': failure_evidence} if failure_evidence is not None else {})}
 
             def save_feedback(state, summary=""):
                 nonlocal feedback
@@ -2485,11 +2493,18 @@ class AgentRelay:
                     execution = run_local_tests(
                         self.work_projects[project], self.workspace_root, repo, report.commit_sha,
                         workspace, preset, timeout=self.config.work_timeout_seconds, permitted=permitted,
-                        **({'failure_output': failure_output} if project in self.diagnostic_projects
-                            or feedback_enabled else {}),
+                        **({'failure_output': failure_output} if mission_id is not None
+                            or project in self.diagnostic_projects or feedback_enabled else {}),
                         **({'artifact_names': local_names, 'artifact_output': local_outputs} if local_names else {}))
                     if execution is None or not permitted():
                         return
+                    if mission_id is not None:
+                        failure_evidence = build_failure_evidence(execution,workspace,report.commit_sha,
+                            failure_output[-1] if failure_output else '')
+                        failure_output.clear()
+                        if failure_evidence is not None:
+                            LOG.info('NA-07.6.3.1 · failure evidence captured=%s · entries=%s',
+                                failure_evidence['capture'],len(failure_evidence['failures']))
                     LOG.info('GitHub-задача #%s · local=%s · preset=%s · exit=%s · tests=%s',
                              work_id, execution['status'], preset, execution['exit_code'], execution['tests_run'])
                     if not self.work.checkpoint_result(work_id, current_evidence()):
@@ -2625,6 +2640,7 @@ class AgentRelay:
                 feedback_commits.append(report.commit_sha)
                 verification_note = 'Remote Git branch, SHA and direct parent independently verified.'
                 ci = workspace = execution = diagnostic = None
+                failure_evidence = None
                 local_outputs.clear()
                 failure_output.clear()
                 if not preserves_checks(old_plan, verification):
@@ -2661,6 +2677,7 @@ class AgentRelay:
             review_data = json.dumps({
                 'ci': ci, 'workspace': workspace, 'execution': execution,
                 'diagnostic': diagnostic, 'verification': verification, 'feedback': feedback,
+                **({'failure_evidence': failure_evidence} if failure_evidence is not None else {}),
                 'artifacts': artifacts,
                 'delegation': delegation,
                 'developer_status': report.status,

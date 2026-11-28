@@ -12,6 +12,7 @@ from typing import Any, Mapping
 from github_ci import ci_record, ci_label
 from local_workspace import workspace_record, workspace_label
 from local_execution import execution_record, execution_label
+from failure_evidence import failure_evidence_record
 from local_diagnostics import diagnostic_record, diagnostic_label
 from verification_routing import verification_record, verification_label
 from feedback_loop import feedback_record, feedback_label
@@ -54,6 +55,9 @@ def result_record(data: Mapping[str, Any], pending: int) -> dict[str, Any]:
     execution = execution_record(data.get("execution"), workspace, sha) if verified else None
     if execution is not None:
         result["execution"] = execution
+    failure = failure_evidence_record(data.get("failure_evidence"),execution,workspace,sha) if verified else None
+    if failure is not None:
+        result["failure_evidence"] = failure
     diagnostic = diagnostic_record(data.get("diagnostic"), execution, workspace, sha) if verified else None
     if diagnostic is not None:
         result["diagnostic"] = diagnostic
@@ -111,6 +115,7 @@ def context_prompt(records: list[dict[str, Any]], projects: Mapping[str, str]) -
         item = dict(record)
         if isinstance(item.get("result"), dict):
             result = dict(item["result"])
+            result.pop("failure_evidence", None)  # mission cognition only
             result["developer_summary"] = result["developer_summary"][:650]
             result["coordinator_summary"] = result["coordinator_summary"][:280]
             result["local_check"] = result["local_check"][:240]

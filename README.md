@@ -1441,3 +1441,25 @@ revocation or budget exhaustion. Ready claims are durable; claimed recovery
 is interrupted on restart and never replayed. There is no recursive retry.
 No new environment settings. Old grants do not acquire auto-recovery.
 The prompt-only tool restrictions remain unchanged, not a sandbox.
+
+### NA-07.6.3.1 — Failure Evidence Propagation
+
+Mission-local test attempts now capture the existing transient bounded
+runner output (up to 4000 characters). Host retains only structured hints:
+up to eight qualified unittest or pytest test identifiers, failure/error
+labels, allowlisted exception names and a fixed assertion/exception kind.
+No raw stdout, traceback, assertion values, parameter reprs, arbitrary
+exception messages or absolute paths are persisted or sent to mission
+cognition. Known environment secret redaction is best-effort; test identifiers
+are still repository-controlled data, not instructions. Only use trusted repos.
+Output can be misleading or incomplete; this is not proof of a root cause.
+
+The record is validated against the exact SHA, workspace, preset, execution
+status, timestamp, exit code and test count. It is included in the WorkState
+checkpoint and terminal event, then existing Mission Evidence binding and
+review prompt. The status command reports capture and entry count only.
+Non-mission work and normal chat do not acquire this diagnostic payload.
+CI logs are not fetched. Timeout/unsupported output can be not_captured
+or unparsed, never fabricated. No new test run, model call, repair or
+permission is introduced; old failed results without this evidence stay
+unknown. A prior escalation is not automatically reinterpreted or replayed.
