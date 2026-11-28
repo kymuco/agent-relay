@@ -98,3 +98,32 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(host._run_github_work.call_count, 1)
         self.assertEqual(host._run_github_work.call_args.kwargs["delegation"], "direct")
         self.assertEqual(self.store.latest(self.policy)["dispatch"]["work_status"], "completed")
+
+    def test_status_reports_returned_dispatch_without_replay(self):
+        mission = self.prepare()
+        reserved = self.store.reserve_dispatch(self.policy, self.facts)
+        branch = reserved["dispatch"]["branch"]
+        self.assertTrue(self.store.bind_dispatch(mission["mission_id"], branch, 11))
+        self.store.finish_dispatch(mission["mission_id"], work_status="completed")
+        host = Mock()
+        host.bot_id = 5
+        host.bot_username = "RagnaBot"
+        host.config.chat_id = -123
+        host.config.allowed_user_ids = frozenset({10})
+        host.config.mission_allowed_user_ids = frozenset({10})
+        host.config.peers = frozenset()
+        host.config.peer_bot_ids = frozenset()
+        host.missions = self.store
+        host._mission_policy.return_value = self.policy
+        message = {"chat": {"id": -123, "type": "supergroup"}, "message_id": 2,
+                   "from": {"id": 10, "is_bot": False},
+                   "text": "/mission@RagnaBot status"}
+        self.assertTrue(AgentRelay._handle_mission_command(host, message))
+        reply = host.api.call.call_args.args[1]["text"]
+        self.assertIn("returned · Work #11 · completed", reply)
+        self.assertIn(branch, reply)
+        self.assertIn("задачи 1/3, исполнители 1/12", reply)
+        self.assertIn("повтора не будет", reply)
+        host.work.start.assert_not_called()
+        host.client.send.assert_not_called()
+        self.assertIsNone(self.store.reserve_dispatch(self.policy, self.facts))

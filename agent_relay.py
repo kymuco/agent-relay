@@ -1685,8 +1685,11 @@ class AgentRelay:
                 reply = ('Миссий пока нет.' if mission is None else
                          f"Миссия {mission['mission_id']} · {mission['status']} · {mission['project']}\n"
                          f"Лимиты: решения {mission['max_decisions']}, задачи {mission['max_tasks']}, "
-                         f"ходы исполнителей {mission['max_worker_turns']}\n"
-                         ('Разрешён один автономный запуск.' if mission.get('execution_grant') and mission['status'] == 'active'
+                         f"ходы исполнителей {mission['max_worker_turns']}\n" +
+                         ('Единственный автономный запуск уже зарезервирован; повтора не будет.'
+                          if mission.get('dispatch') else
+                          'Разрешён один автономный запуск.'
+                          if mission.get('execution_grant') and mission['status'] == 'active'
                           else 'Автономное исполнение отключено.'))
                 if mission and mission.get('cognition'):
                     cognition = mission['cognition']
