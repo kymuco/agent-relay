@@ -1328,3 +1328,37 @@ are not refunded or replayed. These are Host milestones, not measured token
 consumption or proof of remote submission. Existing one-task/one-turn ceiling,
 disabled repair, and no continuation remain unchanged. /mission status
 displays result provenance, SHA, test summary and artifact count.
+
+### NA-07.5.4 — Autonomous Continuation (one post-result observation)
+
+No new environment settings. Existing mission cognition/execute opt-in and
+read-only acknowledgement apply. A fresh owner command opts in to both the
+existing one-task pilot and one post-result planning turn:
+
+    /mission@ragnacobot start-execute-review demo 60 10 3 12 | Implement CLI | tests pass
+
+At least two decision turns are required. For an existing active execution
+mission with an exact bound result and remaining decision budget, its original
+owner can explicitly arm a single review using:
+
+    /mission@ragnacobot review <mission_id>
+
+Old grants never automatically gain a review. The separate review permission
+is persisted with its exact owner/message identity; it cannot revive an
+expired or revoked grant. New opted-in missions wait for returned dispatch
+and matching completed/failed/needs_review evidence. Stopped/interrupted
+dispatches are left for recovery, not automatically reviewed. The scheduler
+uses the same mission CWA lane, not a new concurrent client. It atomically
+claims one review bound to the terminal event and charges one decision.
+It supplies the initial decision, original criteria, stored Host evidence
+and remaining budgets, marking worker content as untrusted data. Same
+canonical response and strict JSON checks as the initial turn.
+
+Review results are proposals only. No second Developer task, repair, merge,
+formal mission completion, or further automatic wake follows a review.
+A claimed review interrupted by restart is never replayed. Revocation,
+expiry, generation change and disabling execution prevent acceptance of
+late results; remote calls already submitted cannot be recalled. Status
+shows the review state and decision, while the original full decision
+remains stored. This closes one feedback observation loop, not a multi-task
+execution loop. Future integration and goal evaluation remain separate.

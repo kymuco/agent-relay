@@ -663,6 +663,7 @@ class AgentRelay:
         if self.missions is not None:
             self.missions.recover_cognition(enabled=config.mission_cognition_enabled)
             self.missions.recover_dispatch()
+            self.missions.recover_reviews(enabled=config.mission_cognition_enabled and config.mission_execution_enabled)
         self.work_repos = (parse_repositories(config.work_repos)
                            if config.work_enabled and config.work_executor == 'github' else {})
         self.feedback_projects = parse_feedback_projects(config.work_feedback_projects, {
@@ -1657,9 +1658,10 @@ class AgentRelay:
         try:
             if self.missions is None:
                 reply = 'Миссии отключены.'
-            elif verb in ('start', 'start-admission', 'start-execute'):
-                execute = verb == 'start-execute'
-                preview = verb in ('start-admission', 'start-execute')
+            elif verb in ('start', 'start-admission', 'start-execute', 'start-execute-review'):
+                review = verb == 'start-execute-review'
+                execute = verb in ('start-execute', 'start-execute-review')
+                preview = verb == 'start-admission' or execute
                 if execute and self.config.mission_execution_enabled is not True:
                     raise MissionRejected('execution_not_enabled')
                 if preview and (self.config.action_mode != 'execute' or self.config.mission_cognition_enabled is not True
@@ -1671,15 +1673,26 @@ class AgentRelay:
                 mission = self.control.admit(generation, lambda: self.missions.create(
                     request, owner_user_id=sender['id'], message_id=message['message_id'], policy=policy,
                     arm_cognition=self.config.mission_cognition_enabled is True,
-                    admission_preview=preview, execution_grant=execute))
+                    admission_preview=preview, execution_grant=execute, arm_review=review))
                 reply = ('Миссия не создана: ассистент остановлен или поколение изменилось.' if mission is None else
                          'Миссия сохранена: ' + mission['mission_id'] + '\nПроект: ' + mission['project'] +
                          ('\nПервый когнитивный ход ожидает запуска.'
                           if mission.get('cognition') else '\nРежим наблюдения: модель и исполнители не запущены.'))
                 if mission and execute:
                     reply += '\nNA-07.5.2: разрешён максимум один автономный запуск Developer.'
+                    if review:
+                        reply += '\nNA-07.5.4: разрешена одна автоматическая оценка результата без нового исполнения.'
                 elif mission and preview:
                     reply += '\nNA-07.5.1: предварительная проверка допуска, без исполнения.'
+            elif verb == 'review':
+                if self.mission_cognition is None or self.config.mission_execution_enabled is not True:
+                    raise MissionRejected('review_not_enabled')
+                generation = self.control.generation() if expected_generation is None else expected_generation
+                changed = self.control.admit(generation, lambda: self.missions.arm_existing_review(
+                    argument.strip(), owner_user_id=sender['id'], message_id=message['message_id'],
+                    policy=self._mission_policy(generation)))
+                reply = ('Разрешена одна оценка сохранённого результата, без нового исполнения.' if changed else
+                         'Оценка не разрешена: миссия неактивна, нет подходящего результата, бюджет исчерпан или оценка уже разрешена.')
             elif verb == 'status' and not argument:
                 mission = self.missions.latest(self._mission_policy())
                 reply = ('Миссий пока нет.' if mission is None else
@@ -1697,9 +1710,11 @@ class AgentRelay:
                     decision = cognition.get('decision')
                     if decision:
                         label = 'Решение планировщика' if mission.get('execution_grant') else 'Решение (не исполнено)'
-                        reply += f"\n{label}: {decision['action']}\n{decision['reason']}"
-                        if decision['task']:
-                            reply += '\nПредлагаемая задача: ' + decision['task']
+                        reply += f"\n{label}: {decision['action']}"
+                        if not mission.get('review'):
+                            reply += '\n' + decision['reason']
+                            if decision['task']:
+                                reply += '\nПредлагаемая задача: ' + decision['task']
                     elif cognition.get('reason'):
                         reply += '\nПричина: ' + cognition['reason']
                 if mission and mission.get('admission_preview'):
@@ -1729,18 +1744,28 @@ class AgentRelay:
                             if ci:
                                 reply += '\nCI: ' + ci['status']
                             reply += '\nАртефактов: ' + str(len(evidence.get('artifacts', [])))
-                            reply += '\nДостижение цели ещё не оценено.'
+                            reply += '\nФормальное достижение цели ещё не подтверждено Host.' if mission.get('review') else '\nДостижение цели ещё не оценено.'
                         elif dispatch:
                             reply += '\nРезультат миссии: ожидает привязки свидетельств.'
                     else:
                         reply += '\nДопуск диагностический, запуск не разрешён.'
+                if mission and mission.get('review'):
+                    review = mission['review']
+                    reply += '\nПовторная оценка: ' + review['state']
+                    decision = review.get('decision')
+                    if decision:
+                        reply += f"\nРешение после результата (не исполнено): {decision['action']}\n{decision['reason']}"
+                        if decision['task']:
+                            reply += '\nСледующая предлагаемая задача: ' + decision['task']
+                    elif review.get('reason'):
+                        reply += '\nПричина: ' + review['reason']
             elif verb == 'revoke':
                 changed = self.missions.revoke(argument.strip(), owner_user_id=sender['id'],
                                                policy=self._mission_policy())
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute (тот же формат) · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review (тот же формат) · review <mission_id> · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -2992,6 +3017,51 @@ class AgentRelay:
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
             LOG.warning('NA-07.4 cognition admission deferred or interrupted (%s)', type(exc).__name__)
 
+    def _run_mission_review(self, mission: dict, generation: int) -> None:
+        decision = None
+        event_id = mission['review']['event_id']
+        try:
+            if self._run_permitted(generation):
+                current = self.missions.latest(self._mission_policy(generation))
+                if (current and current['mission_id'] == mission['mission_id']
+                        and current['status'] == 'active'
+                        and current.get('review', {}).get('state') == 'claimed'
+                        and current['review']['event_id'] == event_id):
+                    decision = self.mission_cognition.turn(mission, review=True)
+        except Exception as exc:
+            LOG.warning('NA-07.5.4 review failed (%s); no replay', type(exc).__name__)
+        try:
+            if not self._shutdown.is_set():
+                saved = self.control.admit(generation, lambda: self.missions.finish_review(
+                    mission['mission_id'], event_id, self._mission_policy(generation), decision=decision))
+                if saved is not None:
+                    LOG.info('NA-07.5.4 · review attempt recorded (no execution)')
+                    return
+            self.missions.finish_review(mission['mission_id'], event_id, self._mission_policy(), permitted=False)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            LOG.warning('NA-07.5.4 review result not recorded (%s); no replay', type(exc).__name__)
+
+    def _tick_mission_review(self) -> None:
+        if (self.mission_cognition is None or not self.config.mission_execution_enabled
+                or self._shutdown.is_set() or self.control.paused):
+            return
+        # Same persistent CWA lane: never overlap initial and review turns.
+        if self._mission_thread is not None and self._mission_thread.is_alive():
+            return
+        if self._native_worker_lock.locked():
+            return
+        generation = self.control.generation()
+        try:
+            mission = self.control.admit(generation, lambda: self.missions.claim_review(
+                self._mission_policy(generation)))
+            if mission is None:
+                return
+            self._mission_thread = threading.Thread(target=self._run_mission_review,
+                args=(mission,generation), name='AgentRelayMissionReview', daemon=True)
+            self._start_managed_thread(self._mission_thread)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+            LOG.warning('NA-07.5.4 review admission deferred or interrupted (%s)', type(exc).__name__)
+
     def _tick_mission_admission(self) -> None:
         if (self.missions is None or self.mission_cognition is None
                 or self._shutdown.is_set() or self.control.paused):
@@ -3182,6 +3252,7 @@ class AgentRelay:
                 self._tick_mission_cognition()
                 self._tick_mission_admission()
                 self._tick_mission_dispatch()
+                self._tick_mission_review()
                 updates = self.api.call('getUpdates', {
                     'offset': self.cursor.offset,
                     'timeout': 30,

@@ -104,6 +104,12 @@ class MissionStore:
             db.execute("""CREATE TABLE IF NOT EXISTS mission_worker_turns (
                 mission_id TEXT NOT NULL, turn_no INTEGER NOT NULL, state TEXT NOT NULL,
                 PRIMARY KEY(mission_id,turn_no))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_reviews (
+                mission_id TEXT PRIMARY KEY, chat_id INTEGER NOT NULL,
+                owner_user_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                state TEXT NOT NULL, event_id TEXT, claimed_at INTEGER,
+                ended_at INTEGER, decision_body TEXT, reason TEXT,
+                UNIQUE(chat_id,message_id))""")
             # Earlier one-shot dispatches charged one turn, but did not record invocation.
             db.execute("""INSERT OR IGNORE INTO mission_worker_turns
                           SELECT mission_id,1,'legacy_reserved' FROM mission_dispatch""")
@@ -143,8 +149,11 @@ class MissionStore:
 
     def create(self, request: MissionRequest, *, owner_user_id: int, message_id: int,
                policy: MissionPolicy, arm_cognition: bool = False,
-               admission_preview: bool = False, execution_grant: bool = False) -> dict:
+               admission_preview: bool = False, execution_grant: bool = False,
+               arm_review: bool = False) -> dict:
         request.validate()
+        if arm_review and (not execution_grant or request.max_decisions < 2):
+            raise MissionRejected("review_requires_execution_and_two_decisions")
         if execution_grant and (not policy.execution_enabled or not admission_preview):
             raise MissionRejected("execution_not_enabled")
         if admission_preview and not arm_cognition:
@@ -161,8 +170,10 @@ class MissionStore:
             self.journal._check_identity(db)
             self._refresh(db, policy, now)
             # A replay cannot create a new grant even after expiry or revocation.
-            if db.execute("SELECT 1 FROM missions WHERE chat_id=? AND message_id=?",
-                          (policy.chat_id, message_id)).fetchone():
+            if (db.execute("SELECT 1 FROM missions WHERE chat_id=? AND message_id=?",
+                          (policy.chat_id, message_id)).fetchone()
+                    or db.execute("SELECT 1 FROM mission_reviews WHERE chat_id=? AND message_id=?",
+                                  (policy.chat_id, message_id)).fetchone()):
                 raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM missions WHERE status='active'").fetchone():
                 raise MissionRejected("mission_already_active")
@@ -188,6 +199,10 @@ class MissionStore:
             if arm_cognition:
                 db.execute("INSERT INTO mission_cognition(mission_id,state) VALUES (?, 'ready')",
                            (grant["mission_id"],))
+            if arm_review:
+                db.execute("""INSERT INTO mission_reviews(mission_id,chat_id,owner_user_id,message_id,state)
+                              VALUES (?,?,?,?,'ready')""",
+                           (grant["mission_id"],policy.chat_id,owner_user_id,message_id))
             return self._with_cognition(db, self._row((body, "active", None, None)))
 
     def latest(self, policy: MissionPolicy) -> dict | None:
@@ -231,7 +246,107 @@ class MissionStore:
                                 (mission["mission_id"],)).fetchone()
             if result:
                 mission["work_result"] = json.loads(result[0])
+            review = db.execute("""SELECT state,event_id,claimed_at,decision_body,reason
+                                   FROM mission_reviews WHERE mission_id=?""",
+                                (mission["mission_id"],)).fetchone()
+            if review:
+                state,event_id,claimed,body,reason = review
+                mission["review"] = dict(state=state,event_id=event_id,reason=reason,
+                                         decision=json.loads(body) if body else None)
+                mission["used_decisions"] += int(claimed is not None)
         return mission
+
+    @staticmethod
+    def _reviewable(mission):
+        result = mission.get("work_result") or {}
+        dispatch = mission.get("dispatch") or {}
+        return (mission.get("execution_grant") is True
+                and dispatch.get("state") == "returned"
+                and result.get("work_status") in ("completed","failed","needs_review")
+                and dispatch.get("work_status") == result["work_status"]
+                and result.get("work_id") == dispatch.get("work_id")
+                and result.get("branch") == dispatch.get("branch")
+                and result.get("proposal_sha256") == dispatch.get("proposal_sha256")
+                and result.get("repository") == mission["repository"]
+                and result.get("mission_id") == mission["mission_id"]
+                and isinstance(result.get("event_id"), str))
+
+    def arm_existing_review(self, mission_id: str, *, owner_user_id: int,
+                            message_id: int, policy: MissionPolicy) -> bool:
+        """Explicit read-only amendment; never revives an expired grant."""
+        if (type(owner_user_id) is not int or owner_user_id not in policy.owners
+                or type(message_id) is not int or message_id <= 0
+                or not isinstance(mission_id,str) or not re.fullmatch(r"[0-9a-f]{32}",mission_id)):
+            raise MissionRejected("invalid_review_source")
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            self._refresh(db,policy,int(self.clock()))
+            row = db.execute("""SELECT grant_body,status,ended_at,end_reason FROM missions
+                                WHERE mission_id=? AND status='active'""",(mission_id,)).fetchone()
+            mission = self._with_cognition(db,self._row(row))
+            if (not mission or mission["owner_user_id"] != owner_user_id
+                    or not policy.execution_enabled or not self._reviewable(mission)
+                    or mission["used_decisions"] >= mission["max_decisions"]):
+                return False
+            if (db.execute("SELECT 1 FROM missions WHERE chat_id=? AND message_id=?",
+                           (policy.chat_id,message_id)).fetchone()
+                    or db.execute("SELECT 1 FROM mission_reviews WHERE chat_id=? AND message_id=?",
+                                  (policy.chat_id,message_id)).fetchone()):
+                return False
+            return db.execute("""INSERT OR IGNORE INTO mission_reviews
+                (mission_id,chat_id,owner_user_id,message_id,state) VALUES (?,?,?,?,'ready')""",
+                (mission_id,policy.chat_id,owner_user_id,message_id)).rowcount == 1
+
+    def claim_review(self, policy: MissionPolicy) -> dict | None:
+        """One decision per terminal result; claim/debit before any CWA call."""
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now = int(self.clock())
+            self._refresh(db,policy,now)
+            row = db.execute("""SELECT m.grant_body,m.status,m.ended_at,m.end_reason
+                FROM missions m JOIN mission_reviews r ON r.mission_id=m.mission_id
+                WHERE m.status='active' AND r.state='ready'""").fetchone()
+            mission = self._with_cognition(db,self._row(row))
+            if (not policy.execution_enabled or not mission or not self._reviewable(mission)
+                    or mission["used_decisions"] >= mission["max_decisions"]):
+                return None
+            db.execute("""UPDATE mission_reviews SET state='claimed',event_id=?,claimed_at=?
+                          WHERE mission_id=? AND state='ready'""",
+                       (mission["work_result"]["event_id"],now,mission["mission_id"]))
+            return self._with_cognition(db,mission)
+
+    def finish_review(self, mission_id: str, event_id: str, policy: MissionPolicy,
+                      *, decision: dict | None = None, permitted: bool = True) -> bool:
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now = int(self.clock())
+            self._refresh(db,policy,now)
+            row = db.execute("""SELECT grant_body,status,ended_at,end_reason FROM missions
+                                WHERE mission_id=? AND status='active'""",(mission_id,)).fetchone()
+            mission = self._with_cognition(db,self._row(row))
+            if (not permitted or not policy.execution_enabled or not mission
+                    or not self._reviewable(mission) or mission["work_result"]["event_id"] != event_id):
+                state,body,reason = "discarded",None,"grant_or_result_no_longer_live"
+            elif decision is None:
+                state,body,reason = "failed",None,"turn_failed"
+            else:
+                state,body,reason = "observed",json.dumps(decision,ensure_ascii=False),None
+            return db.execute("""UPDATE mission_reviews SET state=?,decision_body=?,reason=?,ended_at=?
+                  WHERE mission_id=? AND event_id=? AND state='claimed'""",
+                  (state,body,reason,now,mission_id,event_id)).rowcount == 1
+
+    def recover_reviews(self, *, enabled: bool):
+        with closing(self.journal._connect()) as db, db:
+            self.journal._check_identity(db)
+            now = int(self.clock())
+            db.execute("""UPDATE mission_reviews SET state='interrupted',ended_at=?,
+                       reason='restart_after_claim' WHERE state='claimed'""",(now,))
+            if not enabled:
+                db.execute("""UPDATE mission_reviews SET state='discarded',ended_at=?,
+                           reason='cognition_disabled' WHERE state='ready'""",(now,))
 
     def collect_results(self, snapshot_for, *, limit: int = 100) -> int:
         """Bounded independent consumer; no work lock held inside SQLite transaction.
