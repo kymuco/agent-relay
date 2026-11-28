@@ -1416,3 +1416,28 @@ preflight and recheck are not atomic remote write locks. The Developer
 connector must obey scope and actual remote permissions remain essential.
 If GitHub metadata cannot be read (private repositories may need existing
 WORK_CI_TOKEN configuration), the attempt fails closed and is not replayed.
+
+### NA-07.6.2.1 — Cognition Failure Recovery
+
+New mission commands authorize at most one extra read-only decision per
+initial/review phase, only on a confirmed format rejection after a canonical
+response with validated conversation identity. All attempts count against
+the original max_decisions. Format codes distinguish length, JSON, fields,
+action, reason and task. Transport, canonical read, send and identity
+failures are separately classified and never automatically repeated.
+Only fixed codes are persisted/logged, never raw rejected text, exception
+messages or secrets. Original failure and recovery lifecycle remain recorded
+even when the effective decision is recovered. No extra Developer call
+or new execution grant follows a review recovery.
+
+For an existing active mission with a failed review and matching terminal
+evidence, its original owner may authorize one fresh evaluation using:
+
+    /mission@ragnacobot retry-review <mission_id>
+
+This includes legacy turn_failed (unknown cause), not a diagnosis of format.
+No retry of known transport/identity failures. No recovery after expiry,
+revocation or budget exhaustion. Ready claims are durable; claimed recovery
+is interrupted on restart and never replayed. There is no recursive retry.
+No new environment settings. Old grants do not acquire auto-recovery.
+The prompt-only tool restrictions remain unchanged, not a sandbox.

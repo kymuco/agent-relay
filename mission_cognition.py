@@ -7,20 +7,47 @@ from typing import Any
 from github_work import strict_object, response_conversation_id
 
 
+FORMAT_CODES = frozenset({
+    "format_length", "format_json", "format_fields", "format_action",
+    "format_reason", "format_task",
+})
+FAILURE_CODES = FORMAT_CODES | frozenset({
+    "turn_failed", "identity_failed", "transport_failed",
+    "canonical_response_failed", "send_failed",
+})
+
+
+class CognitionFailure(ValueError):
+    """Safe bounded diagnostic; never include model text or arbitrary exceptions."""
+    def __init__(self, code: str):
+        self.code = code if code in FAILURE_CODES else "turn_failed"
+        super().__init__(self.code)
+
+
 def parse_decision(text: str) -> dict:
     if not isinstance(text, str) or len(text) > 10000:
-        raise ValueError("Invalid cognition response length")
-    data = strict_object(text)
+        raise CognitionFailure("format_length")
+    try:
+        data = strict_object(text)
+    except ValueError as exc:
+        raise CognitionFailure("format_json") from exc
     if set(data) != {"action", "reason", "task"}:
-        raise ValueError("Unexpected cognition fields")
+        raise CognitionFailure("format_fields")
     action, reason, task = data["action"], data["reason"], data["task"]
-    if (action not in ("propose_task", "wait", "propose_finish", "escalate")
-            or not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 1000
-            or not isinstance(task, str)
+    if action not in ("propose_task", "wait", "propose_finish", "escalate"):
+        raise CognitionFailure("format_action")
+    if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 1000:
+        raise CognitionFailure("format_reason")
+    if (not isinstance(task, str)
             or (action == "propose_task" and not 1 <= len(task.strip()) <= 1600)
             or (action != "propose_task" and task.strip())):
-        raise ValueError("Invalid cognition decision")
+        raise CognitionFailure("format_task")
     return {"action": action, "reason": reason.strip(), "task": task.strip()}
+
+
+def failure_code(exc: Exception) -> str:
+    return exc.code if isinstance(exc, CognitionFailure) else "turn_failed"
+
 
 
 def mission_prompt(mission: dict, agent_name: str) -> str:
@@ -86,12 +113,30 @@ class MissionCognition:
         cid = self.registry.get("mission")
         params = {"conversation": cid} if cid else {}
         prompt = review_prompt(mission,self.agent_name) if review else mission_prompt(mission,self.agent_name)
-        result = self.send(prompt,
-                           purpose="mission.review" if review else "mission.observe", client=self.client,
-                           verify_final_text=True, **params)
-        returned = response_conversation_id(result)
-        if cid and returned != cid:
-            raise ValueError("Mission response belongs to another conversation")
-        if not cid:
-            self.registry.remember("mission", returned)
+        recovery = mission.get("recovery_attempt")
+        purpose = "mission.review" if review else "mission.observe"
+        if recovery:
+            purpose += ".recovery"
+            prompt += (
+                "\n[Host recovery: one fresh read-only decision, not replay of any tool action.] "
+                "Previous attempt failed: " + recovery["original_reason"] + ". "
+                "Return ONLY the required JSON. Aim for reason under 650 characters and task under 1000. "
+                "No additional fields, no prose, no code fences. Use the supplied mission evidence only.")
+        try:
+            result = self.send(prompt,purpose=purpose,client=self.client,
+                               verify_final_text=True,**params)
+        except Exception as exc:
+            stage = getattr(exc,"request_stage",None)
+            code = ("canonical_response_failed" if stage in ("canonical_final_text","conversation_fetch")
+                    else "transport_failed" if stage in ("transport","transport_timeout","conversation_stream")
+                    or isinstance(exc,(OSError,TimeoutError)) else "send_failed")
+            raise CognitionFailure(code) from exc
+        try:
+            returned = response_conversation_id(result)
+            if cid and returned != cid:
+                raise ValueError("Mission response belongs to another conversation")
+            if not cid:
+                self.registry.remember("mission", returned)
+        except Exception as exc:
+            raise CognitionFailure("identity_failed") from exc
         return parse_decision(getattr(result, "text", None))
