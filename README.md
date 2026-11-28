@@ -1395,3 +1395,24 @@ Initial base pinning and parent/ancestry validation are NA-07.6.2. No further
 writes, automatic repairs, integration of additional tasks, default-branch
 merge or goal completion are enabled by this command. Existing modes remain
 unchanged and a new mission is required to opt in.
+
+### NA-07.6.2 — Base Commit & Dependency Control (first link)
+
+New start-integrate grants require a pinned base. Before invoking Developer,
+Host checks branch absence, observes the remote default branch and exact SHA
+using read-only Git, reads the exact base commit tree via GitHub, and persists
+a write-once base record against the bound work ID. The first worker must
+create its branch from that SHA, not a moving default ref, and create exactly
+one nonempty commit with that SHA as sole parent. Before accepting work,
+Host independently checks GitHub commit metadata, rechecks the remote branch
+SHA, and persists the lineage proof. A required but missing proof cannot
+advance the integration checkpoint. Tests and artifacts continue to be
+verified by the existing pipeline. No second task is authorized.
+
+Historical integration grants remain unpinned; no retroactive proof or
+automatic adoption. This verifies Git identity and parentage, not semantic
+preservation of all code or current ref after observation. Read-only
+preflight and recheck are not atomic remote write locks. The Developer
+connector must obey scope and actual remote permissions remain essential.
+If GitHub metadata cannot be read (private repositories may need existing
+WORK_CI_TOKEN configuration), the attempt fails closed and is not replayed.

@@ -115,6 +115,14 @@ class MissionStore:
                 branch TEXT NOT NULL UNIQUE, head_sha TEXT,
                 event_id TEXT UNIQUE, work_id INTEGER, state TEXT NOT NULL,
                 observed_at TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_base (
+                mission_id TEXT PRIMARY KEY, work_id INTEGER NOT NULL,
+                base_ref TEXT NOT NULL, base_sha TEXT NOT NULL, base_tree TEXT NOT NULL,
+                pinned_at INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_lineage (
+                mission_id TEXT NOT NULL, work_id INTEGER NOT NULL,
+                parent_sha TEXT NOT NULL, commit_sha TEXT NOT NULL, tree_sha TEXT NOT NULL,
+                verified_at INTEGER NOT NULL, PRIMARY KEY(mission_id,work_id))""")
             # Earlier one-shot dispatches charged one turn, but did not record invocation.
             db.execute("""INSERT OR IGNORE INTO mission_worker_turns
                           SELECT mission_id,1,'legacy_reserved' FROM mission_dispatch""")
@@ -200,6 +208,7 @@ class MissionStore:
                 "execution_grant": execution_grant is True,
             }
             if integration:
+                grant["base_required"] = True
                 grant["integration_branch"] = ("agentrelay/" + self.journal.agent_id
                                                 + "/mission-" + grant["mission_id"])
             body = json.dumps(grant, ensure_ascii=False, sort_keys=True)
@@ -276,7 +285,80 @@ class MissionStore:
                 mission["integration"] = dict(repository=repo,branch=branch,head_sha=sha,
                     event_id=event_id,work_id=work_id,state=state,observed_at=stamp,
                     initial_base_sha=None, continuation_enabled=False)
+                base = db.execute("""SELECT work_id,base_ref,base_sha,base_tree,pinned_at
+                                     FROM mission_base WHERE mission_id=?""",
+                                  (mission["mission_id"],)).fetchone()
+                if base:
+                    wid,base_ref,base_sha,tree,pinned = base
+                    mission["integration"].update(initial_base_sha=base_sha,base_ref=base_ref,
+                        base_tree=tree,pinned_at=pinned,base_work_id=wid)
+                proofs = db.execute("""SELECT work_id,parent_sha,commit_sha,tree_sha,verified_at
+                    FROM mission_lineage WHERE mission_id=? ORDER BY work_id""",
+                    (mission["mission_id"],)).fetchall()
+                mission["integration"]["lineage"] = [
+                    dict(work_id=w,parent_sha=p,commit_sha=c,tree_sha=t,verified_at=v)
+                    for w,p,c,t,v in proofs]
+                mission["integration"]["lineage_state"] = (
+                    "verified" if sha and proofs and proofs[-1][2] == sha
+                    else "pinned" if base else
+                    "awaiting_base" if mission.get("base_required") else "legacy_unpinned")
         return mission
+
+    def pin_initial_base(self, mission_id: str, work_id: int, policy: MissionPolicy,
+                         *, base_ref: str, base_sha: str, base_tree: str) -> bool:
+        """Write-once pre-invocation checkpoint, never retroactively certify legacy work."""
+        if (not isinstance(base_ref,str) or not re.fullmatch(r"refs/heads/[A-Za-z0-9_./-]{1,180}",base_ref)
+                or any(not isinstance(v,str) or not re.fullmatch(r"[0-9a-f]{40}",v)
+                       for v in (base_sha,base_tree))):
+            raise ValueError("invalid base identity")
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now = int(self.clock())
+            self._refresh(db,policy,now)
+            row = db.execute("""SELECT m.grant_body,d.branch FROM missions m
+                JOIN mission_dispatch d ON d.mission_id=m.mission_id
+                JOIN mission_worker_turns t ON t.mission_id=m.mission_id AND t.turn_no=1
+                JOIN mission_integration i ON i.mission_id=m.mission_id
+                WHERE m.mission_id=? AND m.status='active' AND d.work_id=?
+                AND d.state='bound' AND t.state='reserved' AND i.state='reserved'
+                AND i.branch=d.branch""",(mission_id,work_id)).fetchone()
+            if not policy.execution_enabled or not row:
+                return False
+            grant = json.loads(row[0])
+            if grant.get("base_required") is not True or grant.get("integration_branch") != row[1]:
+                return False
+            return db.execute("""INSERT OR IGNORE INTO mission_base VALUES (?,?,?,?,?,?)""",
+                (mission_id,work_id,base_ref,base_sha,base_tree,now)).rowcount == 1
+
+    def record_lineage(self, mission_id: str, work_id: int, policy: MissionPolicy,
+                       *, branch: str, identity: dict) -> bool:
+        """Accept only one new, nonempty direct child of the durable base."""
+        if not isinstance(identity,dict):
+            return False
+        sha,tree,parents = (identity.get(k) for k in ("sha","tree","parents"))
+        if any(not isinstance(v,str) or not re.fullmatch(r"[0-9a-f]{40}",v) for v in (sha,tree)):
+            return False
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now = int(self.clock())
+            self._refresh(db,policy,now)
+            row = db.execute("""SELECT m.grant_body,b.base_sha,b.base_tree FROM missions m
+                JOIN mission_dispatch d ON d.mission_id=m.mission_id
+                JOIN mission_base b ON b.mission_id=m.mission_id AND b.work_id=d.work_id
+                JOIN mission_worker_turns t ON t.mission_id=m.mission_id AND t.turn_no=1
+                WHERE m.mission_id=? AND m.status='active' AND d.work_id=?
+                AND d.branch=? AND d.state='bound' AND t.state='report_returned'""",
+                (mission_id,work_id,branch)).fetchone()
+            if not policy.execution_enabled or not row:
+                return False
+            grant,base,base_tree = json.loads(row[0]),row[1],row[2]
+            if (grant.get("base_required") is not True or grant.get("integration_branch") != branch
+                    or parents != [base] or sha == base or tree == base_tree):
+                return False
+            return db.execute("""INSERT OR IGNORE INTO mission_lineage VALUES (?,?,?,?,?,?)""",
+                (mission_id,work_id,base,sha,tree,now)).rowcount == 1
 
     @staticmethod
     def _reviewable(mission):
@@ -413,6 +495,16 @@ class MissionStore:
                 result = bind_result(event, grant, dispatch, snapshots.get(event["event_id"]))
                 if result is None:
                     continue
+                lineage_ok = False
+                if grant.get("base_required") is True:
+                    proof = db.execute("""SELECT parent_sha,commit_sha,tree_sha,verified_at
+                         FROM mission_lineage WHERE mission_id=? AND work_id=?""",(mid,work_id)).fetchone()
+                    lineage_ok = bool(proof and result.get("remote_verified") is True
+                                      and proof[1] == result.get("commit_sha"))
+                    result["lineage_status"] = "verified" if lineage_ok else "unverified"
+                    if lineage_ok:
+                        result["lineage"] = dict(parent_sha=proof[0],commit_sha=proof[1],
+                                                 tree_sha=proof[2],verified_at=proof[3])
                 inserted = db.execute("""INSERT OR IGNORE INTO mission_results VALUES (?,?,?)""",
                     (mid,event["event_id"],json.dumps(result,ensure_ascii=False,sort_keys=True))).rowcount
                 count += inserted
@@ -423,6 +515,8 @@ class MissionStore:
                     verified = (result.get("remote_verified") is True
                                 and isinstance(sha,str) and re.fullmatch(r"[0-9a-f]{40}",sha))
                     status = result["work_status"]
+                    if grant.get("base_required") is True and not lineage_ok:
+                        verified = False
                     if verified and status == "completed":
                         state = "observed_head"
                     elif verified:
@@ -444,10 +538,14 @@ class MissionStore:
             db.execute("BEGIN IMMEDIATE")
             self.journal._check_identity(db)
             self._refresh(db, policy, int(self.clock()))
-            live = db.execute("""SELECT 1 FROM missions m JOIN mission_dispatch d
+            live = db.execute("""SELECT m.grant_body FROM missions m JOIN mission_dispatch d
                 ON m.mission_id=d.mission_id WHERE m.mission_id=? AND m.status='active'
                 AND d.work_id=? AND d.state='bound'""", (mission_id,work_id)).fetchone()
             if not policy.execution_enabled or not live:
+                return False
+            if json.loads(live[0]).get("base_required") is True and not db.execute(
+                    "SELECT 1 FROM mission_base WHERE mission_id=? AND work_id=?",
+                    (mission_id,work_id)).fetchone():
                 return False
             return db.execute("""UPDATE mission_worker_turns SET state='invocation_started'
                 WHERE mission_id=? AND turn_no=1 AND state='reserved'""", (mission_id,)).rowcount == 1

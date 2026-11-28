@@ -29,7 +29,8 @@ from mission_admission import AdmissionFacts
 from local_codex import (WorkState, parse_projects, parse_work_command,
                          parse_orchestrator_decision, work_prompt)
 from github_work import (BackgroundDeveloper, ChatRegistry, parse_repositories,
-                         verify_remote_branch, checkout_verified_commit, remote_branch_absent)
+                         verify_remote_branch, checkout_verified_commit, remote_branch_absent,
+                         remote_default_base)
 from natural_work import route_natural_work
 from action_bridge import (ObservationJournal, action_prompt, new_turn_token,
                            parse_action_response)
@@ -1758,7 +1759,12 @@ class AgentRelay:
                     reply += f"\nIntegration Branch: {integration['branch']} · {integration['state']}"
                     if integration['head_sha']:
                         reply += '\nПоследний наблюдавшийся SHA: ' + integration['head_sha']
-                    reply += '\nБазовый коммит не закреплён; последующая запись пока не разрешена.'
+                    if integration['initial_base_sha']:
+                        reply += '\nБаза: ' + integration['base_ref'] + ' @ ' + integration['initial_base_sha']
+                        reply += '\nLineage: ' + integration['lineage_state']
+                    else:
+                        reply += '\nБазовый коммит не закреплён.'
+                    reply += '\nПоследующая запись пока не разрешена.'
                 if mission and mission.get('review'):
                     review = mission['review']
                     reply += '\nПовторная оценка: ' + review['state']
@@ -2274,11 +2280,28 @@ class AgentRelay:
             failure_output = []
             rounds = 0
             max_rounds = 1 if mission_id is not None else self.config.work_max_rounds
+            pinned_base_sha = ''
             if fresh_branch:
                 stage = 'mission branch preflight'
                 if mission_id is None or not branch or not remote_branch_absent(self.work_projects[project],repo,branch):
                     raise ValueError('Integration branch already exists or invalid scope')
                 LOG.info('NA-07.6.1 · mission integration branch absent at preflight')
+                current = self.missions.latest(self._mission_policy(generation))
+                if current and current.get('base_required') is True:
+                    stage = 'mission base pin'
+                    base_ref,base_sha = remote_default_base(self.work_projects[project],repo)
+                    base_identity = read_commit_identity(repo,base_sha,permitted=permitted)
+                    if not base_identity or base_identity.get('sha') != base_sha:
+                        raise ValueError('Pinned base metadata unavailable')
+                    if not permitted():
+                        return
+                    pinned = self.control.admit(generation,lambda: self.missions.pin_initial_base(
+                        mission_id,work_id,self._mission_policy(generation),base_ref=base_ref,
+                        base_sha=base_sha,base_tree=base_identity['tree']))
+                    if not pinned:
+                        raise ValueError('Mission base could not be durably pinned')
+                    pinned_base_sha = base_sha
+                    LOG.info('NA-07.6.2 · base pinned %s @ %s',base_ref,base_sha)
             for round_no in range(1, max_rounds + 1):
                 if not permitted():
                     return
@@ -2305,6 +2328,7 @@ class AgentRelay:
                     **({'branch': branch, 'human_request': human_request,
                         'delegation': delegation} if branch else {}),
                     **({'fresh_branch': True} if fresh_branch else {}),
+                    **({'pinned_base_sha': pinned_base_sha} if pinned_base_sha else {}),
                     on_phase=(lambda phase: self.progress.update(work_id, phase))
                              if self.progress is not None else None)
                 if mission_id is not None and report is not None:
@@ -2324,6 +2348,22 @@ class AgentRelay:
                     self.work_projects[project], repo, report.branch, report.commit_sha)
                 if not verified:
                     raise ValueError('GitHub branch SHA does not match the worker claim')
+                if pinned_base_sha:
+                    stage = 'mission commit lineage'
+                    verified = False
+                    child = read_commit_identity(repo,report.commit_sha,permitted=permitted)
+                    if (not child or child.get('sha') != report.commit_sha
+                            or child.get('parents') != [pinned_base_sha]
+                            or not verify_remote_branch(self.work_projects[project],repo,report.branch,report.commit_sha)):
+                        raise ValueError('Mission commit lineage or remote head mismatch')
+                    if not permitted():
+                        return
+                    accepted = self.control.admit(generation,lambda: self.missions.record_lineage(
+                        mission_id,work_id,self._mission_policy(generation),branch=report.branch,identity=child))
+                    if not accepted:
+                        raise ValueError('Mission lineage rejected')
+                    verified = True
+                    LOG.info('NA-07.6.2 · lineage verified %s -> %s',pinned_base_sha,report.commit_sha)
                 if previous_sha and report.commit_sha == previous_sha:
                     raise ValueError('Developer claimed a revision without a new commit')
                 previous_sha = report.commit_sha
