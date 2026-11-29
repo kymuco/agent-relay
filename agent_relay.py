@@ -1696,7 +1696,7 @@ class AgentRelay:
                     if integrate:
                         reply += '\nВетка миссии (запланирована): ' + mission['integration']['branch']
                     if autonomous:
-                        reply += '\nАвтономное разрешение: bounded_sequential. Сейчас доступен только первый запуск и его оценка; последующие задачи — предварительный допуск без исполнения.'
+                        reply += '\nАвтономное разрешение: bounded_sequential. Вторая задача запускается по сохранённому решению без дополнительной команды; дальнейший цикл пока отключён.'
                 elif mission and preview:
                     reply += '\nNA-07.5.1: предварительная проверка допуска, без исполнения.'
             elif verb == 'review':
@@ -1782,7 +1782,11 @@ class AgentRelay:
                          f"Миссия {mission['mission_id']} · {mission['status']} · {mission['project']}\n"
                          f"Лимиты: решения {mission['max_decisions']}, задачи {mission['max_tasks']}, "
                          f"ходы исполнителей {mission['max_worker_turns']}\n" +
-                         ('Второй запуск: отдельное разрешение; третья задача не разрешена.'
+                         ('Автономный второй запуск: исходное разрешение; третья задача не разрешена.'
+                          if mission.get('autonomous_dispatch') else
+                          'Автономная миссия: до двух запусков на текущем этапе.'
+                          if mission.get('autonomous_grant') else
+                          'Второй запуск: отдельное разрешение; третья задача не разрешена.'
                           if mission.get('second_task') else
                           'Единственный автономный запуск уже зарезервирован; повтора не будет.'
                           if mission.get('dispatch') else
@@ -1794,7 +1798,9 @@ class AgentRelay:
                     if mission.get('renewal'):
                         reply += '\nРазрешение обновлено; исходный grant сохранён.'
                 if mission and mission.get('autonomous_grant'):
-                    reply += '\nAutonomous grant: bounded_sequential · дальнейшее исполнение ещё отключено.'
+                    reply += '\nAutonomous grant: bounded_sequential · автоматический второй запуск включён.'
+                    if mission.get('autonomous_dispatch'):
+                        reply += '\nAutonomous dispatch: зарезервирован по исходному grant и первому review.'
                 if mission and mission.get('cognition'):
                     cognition = mission['cognition']
                     reply += f"\nКогнитивные ходы: {mission['used_decisions']}/{mission['max_decisions']} · {cognition['state']}"
@@ -3541,9 +3547,12 @@ class AgentRelay:
             nonlocal mission,work_id
             if self._shutdown.is_set():
                 return False
-            mission = self.missions.reserve_second_task(self._mission_policy(generation),
-                AdmissionFacts(self.config.action_mode == 'execute' and self.config.work_executor == 'github',
-                               False,self.work.admission_snapshot()))
+            policy = self._mission_policy(generation)
+            facts = AdmissionFacts(self.config.action_mode == 'execute' and self.config.work_executor == 'github',
+                                   False,self.work.admission_snapshot())
+            mission = self.missions.reserve_second_task(policy,facts)
+            if mission is None:
+                mission = self.missions.reserve_autonomous_second(policy,facts)
             if mission is None:
                 return False
             task = mission['second_task']
@@ -3582,7 +3591,10 @@ class AgentRelay:
                 self._start_managed_thread(threading.Thread(target=run_reserved,daemon=True,
                     name=f'AgentRelayMissionSecond-{work_id}'))
                 launched = True
-                LOG.info('NA-07.6.3.3 · mission second work #%s reserved',work_id)
+                if mission.get('autonomous_dispatch'):
+                    LOG.info('NA-07.6.3.4.4.1 · autonomous second work #%s reserved',work_id)
+                else:
+                    LOG.info('NA-07.6.3.3 · mission second work #%s reserved',work_id)
         except Exception as exc:
             LOG.warning('Mission continuation interrupted (%s); no replay',type(exc).__name__)
         finally:

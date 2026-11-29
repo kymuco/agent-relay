@@ -415,6 +415,10 @@ class MissionStore:
                     decision=json.loads(decision) if decision else None,reason=reason)
                 mission["used_decisions"] += int(claimed is not None)
             mission["task_ledger"] = read_task_ledger(db,mission["mission_id"])
+            automatic = db.execute("""SELECT candidate_body FROM mission_autonomous_dispatch
+                WHERE mission_id=? AND task_no=2""",(mission["mission_id"],)).fetchone()
+            if automatic:
+                mission["autonomous_dispatch"] = json.loads(automatic[0])
         return mission
 
     def arm_accumulated_review(self, mission_id: str, *, owner_user_id: int,
@@ -609,6 +613,44 @@ class MissionStore:
                 VALUES (?,?,?,?,?,?,?,?,'ready')""",(mission_id,policy.chat_id,message_id,owner_user_id,
                     candidate["proposal_sha256"],candidate["branch"],candidate["base_sha"],
                     candidate["decision"]["task"])).rowcount == 1
+
+    def reserve_autonomous_second(self, policy: MissionPolicy, facts: AdmissionFacts) -> dict | None:
+        """Reserve exactly task 2 from the initial autonomous grant, no model call.
+
+        A reservation is irrevocably charged even if remote preflight fails.
+        Existing second-task worker gates and result binder remain authoritative.
+        """
+        if not policy.execution_enabled:
+            return None
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now = int(self.clock())
+            self._refresh(db,policy,now)
+            mission = self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
+            if (not mission or mission.get("autonomous_grant")!=AUTONOMOUS_GRANT
+                    or mission.get("second_task") or mission.get("autonomous_dispatch")
+                    or mission.get("continuation_preview") or mission.get("accumulated_review")
+                    or any(r["state"] in ("ready","claimed") for r in mission.get("recoveries",[]))):
+                return None
+            candidate = evaluate_autonomous(mission,policy,facts,now=now)
+            if candidate["outcome"]!="eligible_preview" or candidate["task_no"]!=2:
+                return None
+            mid = mission["mission_id"]
+            # message_id is the original human grant source. The separate
+            # immutable record distinguishes automatic from explicit amendments.
+            db.execute("""INSERT INTO mission_second_task
+                (mission_id,chat_id,message_id,owner_user_id,proposal_sha256,branch,base_sha,task,state,reserved_at)
+                VALUES (?,?,?,?,?,?,?,?,'reserved',?)""",
+                (mid,mission["chat_id"],mission["message_id"],mission["owner_user_id"],
+                 candidate["proposal_sha256"],candidate["branch"],candidate["base_sha"],
+                 candidate["decision"]["task"],now))
+            db.execute("INSERT INTO mission_autonomous_dispatch VALUES (?,2,?,?)",
+                (mid,json.dumps(candidate,ensure_ascii=False,sort_keys=True),now))
+            db.execute("INSERT INTO mission_worker_turns VALUES (?,2,'reserved')",(mid,))
+            return self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",(mid,)).fetchone()))
 
     def reserve_second_task(self, policy: MissionPolicy, facts: AdmissionFacts) -> dict | None:
         with closing(self.journal._connect()) as db, db:

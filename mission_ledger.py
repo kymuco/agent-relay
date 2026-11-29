@@ -15,6 +15,12 @@ MAX_TURNS = 200
 
 
 def initialize_task_ledger(db):
+    # The automatic reservation cites the original grant, not a fabricated
+    # second human message or continuation-preview observation.
+    db.execute("""CREATE TABLE IF NOT EXISTS mission_autonomous_dispatch (
+        mission_id TEXT NOT NULL, task_no INTEGER NOT NULL CHECK(task_no=2),
+        candidate_body TEXT NOT NULL, reserved_at INTEGER NOT NULL,
+        PRIMARY KEY(mission_id,task_no))""")
     # IDs are (mission_id, task_no), not a mutable WorkState counter.
     db.execute("""CREATE TABLE IF NOT EXISTS mission_native_tasks (
         mission_id TEXT NOT NULL,
@@ -93,10 +99,15 @@ def read_task_ledger(db, mission_id: str) -> list[dict]:
         raise ValueError("task attempt ledger exceeds schema bound")
     for task_no,turn_no,state in turns:
         attempts.setdefault(task_no,[]).append(dict(turn_no=turn_no,state=state))
+    automatic = {n:json.loads(body) for n,body in db.execute(
+        "SELECT task_no,candidate_body FROM mission_autonomous_dispatch WHERE mission_id=?",
+        (mission_id,)).fetchall()}
     ledger = []
     for row in rows:
         no = row["task_no"]
         decision = json.loads(row["decision_body"]) if row["decision_body"] else None
+        if no in automatic:
+            decision = automatic[no]["decision"]
         result = json.loads(row["result_body"]) if row["result_body"] else None
         review = None
         if row["review_state"] is not None:
@@ -113,6 +124,7 @@ def read_task_ledger(db, mission_id: str) -> list[dict]:
         # was bound. Keep both the proof and the exact terminal evidence.
         ledger.append(dict(task_no=no,task_id=f"{mission_id}:{no}",
             mission_id=mission_id,source=row["source"],depends_on_task_no=row["depends_on_task_no"],
+            **({"authority":"autonomous_grant","admission":automatic[no]} if no in automatic else {}),
             branch=row["branch"],proposal_sha256=row["proposal_sha256"],base_sha=row["base_sha"],
             decision=decision,task=(row["authorized_task"] if row["authorized_task"] is not None
                                    else (decision or {}).get("task")),

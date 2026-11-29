@@ -1596,3 +1596,25 @@ Manual continuation and first-checkpoint renewal are not supported on
 this new grant type yet. Automatic continuation, native task writes,
 remote preflight/dispatch and formal goal evaluation are later stages.
 This is an authority envelope, not a semantic sandbox for model text.
+
+### NA-07.6.3.4.4.1 — Autonomous Dispatch (second task)
+
+New start-autonomous missions (including active grants created by .4.3)
+automatically reserve task 2 after a verified first terminal result and
+observed propose_task review. The immutable admission snapshot is recorded
+in mission_autonomous_dispatch in the same SQLite transaction as task and
+worker-turn reservations. It cites the original owner grant, not an
+invented Telegram amendment or continuation-preview record. The same
+second-task executor, exact branch/base checks, direct one-turn Developer,
+lineage, inherited verification and terminal binder are reused. No
+additional cognition or human command is required.
+
+Reservation precedes network preflight so a crash or mismatch cannot
+cause repeated remote attempts. The existing worker checks the remote
+head before Developer; a failed check consumes the reservation and stops
+without a Developer call. Startup interrupts previously reserved/bound
+tasks; no replay. A later task still requires a new implementation stage.
+The ledger exposes the autonomous proposal and source, without copying
+legacy results. Old non-autonomous grants retain the explicit workflow.
+Automatic second-result review, third and later tasks, grant renewal and
+formal completion remain disabled for autonomous missions in this stage.
