@@ -30,6 +30,7 @@ from mission_post_commit import post_commit_status
 from mission_regression import observe as observe_regression, regression_status
 from mission_verification import verification_status
 from mission_snapshot import observe as observe_snapshot, snapshot_status, read_head as completion_read_head
+from mission_source_evidence import observe as observe_source_evidence, status as source_evidence_status
 from mission_manifest import manifest_status
 from mission_goal_evaluation import contract_status as goal_contract_status, evaluation_status as goal_evaluation_status
 from mission_goal_state import goal_candidate, recovery_status as goal_recovery_status
@@ -683,6 +684,7 @@ class AgentRelay:
             self.missions.recover_verification_attempts()
             self.missions.recover_regression()
             self.missions.recover_snapshot()
+            self.missions.recover_source_evidence()
             self.missions.recover_goal_evaluation(enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
             self.missions.recover_completion()
             self.missions.recover_accumulated_reviews(enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
@@ -1857,6 +1859,14 @@ class AgentRelay:
                 reply=goal_contract_status(self.missions.latest(self._mission_policy()))
             elif verb == 'manifest' and not argument:
                 reply=manifest_status(self.missions.latest(self._mission_policy()))
+            elif verb == 'source-acquire':
+                mid=argument.strip()
+                if not re.fullmatch(r'[0-9a-f]{32}',mid):
+                    raise MissionRejected('source_acquire_requires_mission_id')
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                reply=self._start_source_evidence(mid,sender['id'],message['message_id'],generation)
+            elif verb == 'source-evidence' and not argument:
+                reply=source_evidence_status(self.missions.latest(self._mission_policy()))
             elif verb == 'snapshot' and not argument:
                 reply=snapshot_status(self.missions.latest(self._mission_policy()))
             elif verb == 'verification':
@@ -2053,7 +2063,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-evidence · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -3992,6 +4002,69 @@ class AgentRelay:
                 try:
                     if cp is not None:
                         self.missions.finish_regression(cp,self._mission_policy(),permitted=False)
+                finally:
+                    self._native_worker_lock.release()
+
+    def _run_source_evidence(self,cp,generation):
+        observation,reason=None,"unexpected_error"
+        def permitted():
+            if self._shutdown.is_set() or not self._run_permitted(generation):
+                return False
+            current=self.missions.latest(self._mission_policy(generation))
+            return bool(current and current["status"]=="active" and current["mission_id"]==cp["mission_id"]
+                and current["project"] in self.artifact_projects
+                and any(r["request"]==cp and r["state"]=="claimed" for r in current.get("source_evidence",[])))
+        try:
+            observation,reason=observe_source_evidence(cp,permitted=permitted)
+        except Exception as exc:
+            LOG.warning("Source evidence unavailable (%s)",type(exc).__name__)
+        finally:
+            try:
+                allowed=permitted()
+                saved=self.control.admit(generation,lambda:self.missions.finish_source_evidence(
+                    cp,self._mission_policy(generation),projects=self.artifact_projects,
+                    observation=observation,reason=reason,permitted=allowed))
+                if not saved:
+                    self.missions.finish_source_evidence(cp,self._mission_policy(),
+                        projects=self.artifact_projects,permitted=False)
+                m=self.missions.latest(self._mission_policy())
+                row=next((r for r in (m or {}).get("source_evidence",[]) if r["request"]==cp),None)
+                LOG.info("NA-07.8.2.1 · source evidence task %s · %s · no execution",
+                    cp["task_no"],row["state"] if row else "not_confirmed")
+            except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+                LOG.warning("Source evidence not recorded (%s); no replay",type(exc).__name__)
+            finally:
+                self._native_worker_lock.release()
+
+    def _start_source_evidence(self,mid,owner,message_id,generation):
+        if (not self._run_permitted(generation) or self.work is None
+                or not self.config.mission_execution_enabled or self.config.action_mode!="execute"
+                or self.config.work_executor!="github"):
+            return "Source Evidence · blocked · control_or_executor_not_live"
+        if self._mission_thread is not None and self._mission_thread.is_alive():
+            return "Source Evidence · blocked · cognition_busy"
+        if not self._native_worker_lock.acquire(blocking=False):
+            return "Source Evidence · blocked · executor_busy"
+        cp=None
+        launched=False
+        try:
+            if self.work.admission_snapshot().get("status") in ("queued","running"):
+                return "Source Evidence · blocked · executor_busy"
+            cp=self.control.admit(generation,lambda:self.missions.claim_source_evidence(
+                mid,owner_user_id=owner,message_id=message_id,policy=self._mission_policy(generation),
+                projects=self.artifact_projects))
+            if cp is None:
+                return "Source Evidence · blocked · checkpoint_or_scope_not_ready_or_already_claimed"
+            self._start_managed_thread(threading.Thread(target=self._run_source_evidence,args=(cp,generation),
+                daemon=True,name="AgentRelaySourceEvidence"))
+            launched=True
+            return "Source Evidence · claimed · read-only; статус: /mission@"+self.bot_username+" source-evidence"
+        finally:
+            if not launched:
+                try:
+                    if cp is not None:
+                        self.missions.finish_source_evidence(cp,self._mission_policy(),
+                            projects=self.artifact_projects,permitted=False)
                 finally:
                     self._native_worker_lock.release()
 

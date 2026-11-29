@@ -1862,3 +1862,20 @@ responses cannot complete it. Transport failures and claimed restart interruptio
 are not automatically retried. Strict parsing remains; accumulated task format
 errors distinguish excessive length, empty task, invalid type and unexpected task.
 A successful recovered decision is subject to all ordinary dispatch/HEAD gates.
+
+### NA-07.8.2.1 — Source Evidence
+
+`/mission@ragnacobot source-acquire <mission_id>` explicitly authorizes one
+read-only acquisition at the latest active autonomous stopping checkpoint.
+The project must be enabled in WORK_ARTIFACT_PROJECTS. Only matching required
+repository artifacts from the confirmed final snapshot are eligible; no arbitrary
+paths or ref input. Up to 8 regular UTF-8 text files, 48000 bytes each, 100000
+bytes total; hidden and credential-like paths excluded. Re-read exact commit
+identity and tree, fetch by Git blob SHA, verify Git object hash and byte length,
+store content and SHA-256 in a durable observation. No file execution, test rerun,
+Developer or CWA call, budget debit or grant extension. Claim before network I/O;
+no automatic replay after interruption. `source-evidence` shows metadata/digests
+only. A valid current bundle enriches the goal contract (F01...); the original
+assessment is retained and becomes stale. No automatic re-evaluation in this
+stage. This is content evidence, not proof of semantic correctness or per-test
+execution. File contents are untrusted data in the assessment prompt.
