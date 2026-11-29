@@ -1830,3 +1830,20 @@ reusable as a ticket; repeat commands explicitly request new observations.
 - `/mission@ragnacobot completion`: saved completion summary. `status` also reports the durable completion. `completion-preview` remains non-authorizing.
 - `/mission@ragnacobot start-autonomous-complete` (same arguments as start-autonomous): explicit original opt-in to one automatic goal evaluation and automatic completion, within original mission budgets and deadline. Existing start-autonomous behavior remains unchanged.
 - Claim before network I/O, one bounded remote HEAD read, revalidation under control and SQLite transaction, immutable completion record plus lifecycle transition to completed in that transaction. No replay after interruption, no extra worker/commit, no merge or semantic certification. Remote observation is not an atomic lock against third-party branch writes.
+
+### NA-07.7.5 — bounded goal recovery
+
+Preserve the original evaluation row format and archive the previous attempt
+with a digest and source identity before arming a second attempt. At most two
+attempts per mission, with one debit per actual claim (including interrupted
+claims). `/mission@ragnacobot goal-recovery` reports attempt history and next
+allowed route; `retry-goal <mission_id>` explicitly authorizes a second read-only
+assessment after failure/interruption or a changed contract on the same stopping
+checkpoint. No same-contract retry after a valid negative/unknown assessment.
+New start-autonomous-complete grants explicitly opt in to one automatic format
+repair; existing grants are not widened. Ambiguous transport and restart never
+automatically replay. No retry after terminal state, generation change or budget
+exhaustion. `goal-evaluation C03` shows the full reason for a single criterion.
+Only the latest valid assessment can pass completion admission. A blocked HEAD
+or missing evidence is diagnostic, not an authorization for new work. Continuing
+development after propose_finish requires a separate future admission design.

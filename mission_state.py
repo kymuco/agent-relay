@@ -17,7 +17,8 @@ from agent_events import EventJournal
 from mission_admission import AdmissionFacts, evaluate_admission
 from mission_results import bind_result
 from mission_cognition import FORMAT_CODES, FAILURE_CODES
-from mission_goal_state import initialize_goal, read_goal, goal_candidate
+from mission_goal_state import (initialize_goal, read_goal, goal_candidate, initialize_goal_history,
+    read_goal_history, read_retry_source, retry_reason, archive_and_rearm, AUTO_GOAL_RETRY)
 from mission_finish import (AUTO_COMPLETION, MANUAL_SECONDS, REMOTE_MAX_AGE,
                             initialize_completion, read_completion, read_completion_attempt,
                             finish_candidate, record_body as completion_record_body)
@@ -176,6 +177,7 @@ class MissionStore:
             initialize_regression(db)
             initialize_snapshot(db)
             initialize_goal(db)
+            initialize_goal_history(db)
             initialize_completion(db)
 
     @staticmethod
@@ -264,6 +266,8 @@ class MissionStore:
                     or db.execute("SELECT 1 FROM mission_accumulated_reviews WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()):
                 raise MissionRejected("source_already_used")
+            if db.execute("SELECT 1 FROM mission_goal_history WHERE chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
+                raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM mission_goal_evaluations WHERE chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
                 raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM mission_completion_attempts WHERE chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
@@ -294,6 +298,7 @@ class MissionStore:
                 grant["autonomous_grant"] = dict(AUTONOMOUS_GRANT)
             if auto_completion:
                 grant["completion_policy"] = dict(AUTO_COMPLETION)
+                grant["goal_retry_policy"] = dict(AUTO_GOAL_RETRY)
             body = json.dumps(grant, ensure_ascii=False, sort_keys=True)
             db.execute("""INSERT INTO missions(mission_id, chat_id, message_id, grant_body, status)
                           VALUES (?, ?, ?, ?, 'active')""",
@@ -459,7 +464,17 @@ class MissionStore:
             goal_eval=read_goal(db,mission["mission_id"])
             if goal_eval:
                 mission["goal_evaluation"]=goal_eval
-                mission["goal_evaluation_used_decisions"]=int(goal_eval["claimed_at"] is not None)
+                history=read_goal_history(db,mission["mission_id"])
+                if history:
+                    mission["goal_evaluation_history"]=history
+                    source=read_retry_source(db,mission["mission_id"])
+                    if (not source or source["attempt_no"]!=len(history)+1
+                            or source["previous_request_sha256"]!=checkpoint_digest(history[-1]["request"])
+                            or source["new_request_sha256"]!=checkpoint_digest(goal_eval["request"])):
+                        raise ValueError("goal retry lineage mismatch")
+                    mission["goal_retry_source"]=source
+                mission["goal_evaluation_used_decisions"]=int(goal_eval["claimed_at"] is not None)+sum(
+                    a["claimed_at"] is not None for a in history)
                 mission["used_decisions"]+=mission["goal_evaluation_used_decisions"]
             completion=read_completion(db,mission["mission_id"])
             if bool(completion)!=(mission["status"]=="completed"):
@@ -520,7 +535,7 @@ class MissionStore:
             if mode=="manual":
                 for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview",
                               "mission_second_task","mission_renewals","mission_accumulated_reviews",
-                              "mission_verification_recovery","mission_goal_evaluations","mission_completion_attempts"):
+                              "mission_verification_recovery","mission_goal_evaluations","mission_completion_attempts","mission_goal_history"):
                     if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone():
                         return None
@@ -626,7 +641,7 @@ class MissionStore:
             for table in ("missions","mission_reviews","mission_cognition_recovery",
                           "mission_continuation_preview","mission_second_task","mission_renewals",
                           "mission_accumulated_reviews","mission_verification_recovery","mission_goal_evaluations",
-                          "mission_completion_attempts"):
+                          "mission_completion_attempts","mission_goal_history"):
                 if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                               (policy.chat_id,message_id)).fetchone():
                     return False
@@ -634,6 +649,34 @@ class MissionStore:
                 (mission_id,chat_id,message_id,owner_user_id,request_body,request_sha256,state)
                 VALUES (?,?,?,?,?,?,'ready')""",(cp["mission_id"],policy.chat_id,message_id,owner_user_id,
                 json.dumps(cp,ensure_ascii=False,sort_keys=True),checkpoint_digest(cp))).rowcount==1
+
+    def arm_goal_retry(self,mission_id,*,owner_user_id,message_id,policy):
+        if (not isinstance(mission_id,str) or not re.fullmatch(r"[0-9a-f]{32}",mission_id)
+                or type(owner_user_id) is not int or type(message_id) is not int or message_id<=0):
+            return False
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            m=self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
+            if not m or m["mission_id"]!=mission_id or m["owner_user_id"]!=owner_user_id:
+                return False
+            reason=retry_reason(m,policy)
+            if not reason:
+                return False
+            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview",
+                          "mission_second_task","mission_renewals","mission_accumulated_reviews",
+                          "mission_verification_recovery","mission_goal_evaluations","mission_completion_attempts",
+                          "mission_goal_history"):
+                if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
+                              (policy.chat_id,message_id)).fetchone():
+                    return False
+            cp=goal_candidate(m,policy)
+            archive_and_rearm(db,m,cp,mode="manual",reason=reason,
+                chat_id=policy.chat_id,message_id=message_id,now=now)
+            return True
 
     def claim_goal_evaluation(self,policy):
         with closing(self.journal._connect()) as db,db:
@@ -654,6 +697,16 @@ class MissionStore:
                     mission["owner_user_id"],json.dumps(cp,ensure_ascii=False,sort_keys=True),checkpoint_digest(cp))).rowcount!=1:
                     return None
                 a={"state":"ready","request":cp}
+            if a and (mission or {}).get("completion_policy")==AUTO_COMPLETION:
+                retry=retry_reason(mission,policy,automatic=True)
+                if retry:
+                    cp=goal_candidate(mission,policy)
+                    archive_and_rearm(db,mission,cp,mode="automatic",reason=retry,
+                        chat_id=mission["chat_id"],message_id=mission["message_id"],now=now)
+                    mission=self._with_cognition(db,self._row(db.execute(
+                        "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
+                        (mission["mission_id"],)).fetchone()))
+                    a=mission["goal_evaluation"]
             if a.get("state")!="ready":
                 return None
             if goal_candidate(mission,policy)!=a["request"]:

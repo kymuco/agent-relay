@@ -43,7 +43,11 @@ def local_preview(mission,policy,*,owner_user_id,idle,now,completion_only=False)
         and a.get("claimed_at") is not None and a.get("ended_at") is not None
         and m["created_at"]<=a["claimed_at"]<=a["ended_at"]<=now
         and a["ended_at"]<m["expires_at"]
-        and m.get("goal_evaluation_used_decisions")==1 and request==cp and r))
+        and type(m.get("goal_evaluation_used_decisions")) is int
+        and 1<=m["goal_evaluation_used_decisions"]<=2
+        and m["goal_evaluation_used_decisions"]==1+sum(
+            x["claimed_at"] is not None for x in m.get("goal_evaluation_history",[]))
+        and request==cp and r))
     normalized=None
     if bound:
         try:

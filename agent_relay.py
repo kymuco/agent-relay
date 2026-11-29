@@ -32,7 +32,7 @@ from mission_verification import verification_status
 from mission_snapshot import observe as observe_snapshot, snapshot_status, read_head as completion_read_head
 from mission_manifest import manifest_status
 from mission_goal_evaluation import contract_status as goal_contract_status, evaluation_status as goal_evaluation_status
-from mission_goal_state import goal_candidate
+from mission_goal_state import goal_candidate, recovery_status as goal_recovery_status
 from mission_completion import local_preview as completion_local_preview, observe_preview as observe_completion, completion_status
 from mission_finish import completion_report, AUTO_COMPLETION
 from mission_admission import AdmissionFacts
@@ -1714,7 +1714,7 @@ class AgentRelay:
                     if autonomous:
                         reply += '\nАвтономное разрешение: bounded_sequential. Последующие задачи и накопительные оценки запускаются автоматически в пределах бюджета.'
                     if auto_completion:
-                        reply += '\nДополнительно разрешены одна оценка цели и завершение после полной проверки Host в пределах исходного срока и бюджета.'
+                        reply += '\nДополнительно разрешены оценка цели, один ограниченный повтор при ошибке формата и завершение после полной проверки Host в пределах исходного срока и бюджета.'
                 elif mission and preview:
                     reply += '\nNA-07.5.1: предварительная проверка допуска, без исполнения.'
             elif verb == 'review':
@@ -1825,8 +1825,22 @@ class AgentRelay:
                     owner_user_id=sender['id'],message_id=message['message_id'],policy=self._mission_policy(generation)))
                 reply=('Разрешена одна оценка цели, без Developer и завершения миссии.'
                        if armed else 'Оценка не допущена: проверьте активность миссии, propose_finish, бюджет, свидетельства и предыдущую попытку.')
-            elif verb == 'goal-evaluation' and not argument:
-                reply=goal_evaluation_status(self.missions.latest(self._mission_policy()))
+            elif verb == 'retry-goal':
+                if self.mission_cognition is None or not self.config.mission_execution_enabled:
+                    raise MissionRejected('goal_evaluation_not_enabled')
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                armed=self.control.admit(generation,lambda:self.missions.arm_goal_retry(argument.strip(),
+                    owner_user_id=sender['id'],message_id=message['message_id'],policy=self._mission_policy(generation)))
+                reply=('Разрешена одна повторная оценка; предыдущая сохранена.'
+                       if armed else 'Повтор не допущен. Диагностика: /mission@'+self.bot_username+' goal-recovery')
+            elif verb == 'goal-recovery' and not argument:
+                policy=self._mission_policy()
+                reply=goal_recovery_status(self.missions.latest(policy),policy)
+            elif verb == 'goal-evaluation':
+                criterion=argument.strip().upper()
+                if criterion and not re.fullmatch(r'C0[1-8]',criterion):
+                    raise MissionRejected('goal_evaluation_requires_criterion_id')
+                reply=goal_evaluation_status(self.missions.latest(self._mission_policy()),criterion or None)
             elif verb == 'goal-contract' and not argument:
                 reply=goal_contract_status(self.missions.latest(self._mission_policy()))
             elif verb == 'manifest' and not argument:
@@ -2027,7 +2041,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · goal-contract · evaluate-goal · goal-evaluation · completion-preview · complete <mission_id> · completion · manifest · snapshot · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
