@@ -31,6 +31,8 @@ from mission_regression import observe as observe_regression, regression_status
 from mission_verification import verification_status
 from mission_snapshot import observe as observe_snapshot, snapshot_status, read_head as completion_read_head
 from mission_source_evidence import observe as observe_source_evidence, status as source_evidence_status
+from mission_test_evidence import status as test_evidence_status
+from mission_continuation import digest as mission_evidence_digest
 from mission_manifest import manifest_status
 from mission_goal_evaluation import contract_status as goal_contract_status, evaluation_status as goal_evaluation_status
 from mission_goal_state import goal_candidate, recovery_status as goal_recovery_status
@@ -48,7 +50,7 @@ from action_bridge import (ObservationJournal, action_prompt, new_turn_token,
 from action_policy import Source, evaluate, request_digest, READ_ACTIONS
 from capability_registry import catalog_snapshot
 from github_ci import observe_ci, ci_label
-from local_workspace import prepare_workspace, validate_root, workspace_label
+from local_workspace import prepare_workspace, verify_prepared_workspace, validate_root, workspace_label
 from local_execution import parse_local_tests, run_local_tests, execution_label, python_executable
 from failure_evidence import build_failure_evidence
 from verification_routing import (capabilities as verification_capabilities, admit_plan,
@@ -685,6 +687,7 @@ class AgentRelay:
             self.missions.recover_regression()
             self.missions.recover_snapshot()
             self.missions.recover_source_evidence()
+            self.missions.recover_test_evidence()
             self.missions.recover_goal_evaluation(enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
             self.missions.recover_completion()
             self.missions.recover_accumulated_reviews(enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
@@ -1859,6 +1862,17 @@ class AgentRelay:
                 reply=goal_contract_status(self.missions.latest(self._mission_policy()))
             elif verb == 'manifest' and not argument:
                 reply=manifest_status(self.missions.latest(self._mission_policy()))
+            elif verb == 'test-acquire':
+                mid=argument.strip()
+                if not re.fullmatch(r'[0-9a-f]{32}',mid):
+                    raise MissionRejected('test_acquire_requires_mission_id')
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                reply=self._start_test_evidence(mid,sender['id'],message['message_id'],generation)
+            elif verb == 'test-evidence':
+                page=argument.strip()
+                if page and not re.fullmatch(r'[1-9][0-9]?',page):
+                    raise MissionRejected('test_evidence_requires_page')
+                reply=test_evidence_status(self.missions.latest(self._mission_policy()),int(page) if page else 1)
             elif verb == 'source-acquire':
                 mid=argument.strip()
                 if not re.fullmatch(r'[0-9a-f]{32}',mid):
@@ -2063,7 +2077,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-evidence · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-evidence · test-acquire <mission_id> · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -2806,6 +2820,7 @@ class AgentRelay:
                     execution = run_local_tests(
                         self.work_projects[project], self.workspace_root, repo, report.commit_sha,
                         workspace, preset, timeout=self.config.work_timeout_seconds, permitted=permitted,
+                        **({'structured': True} if mission_id is not None and preset=='unittest' else {}),
                         **({'failure_output': failure_output} if mission_id is not None
                             or project in self.diagnostic_projects or feedback_enabled else {}),
                         **({'artifact_names': local_names, 'artifact_output': local_outputs} if local_names else {}))
@@ -3874,7 +3889,8 @@ class AgentRelay:
             reason="local_not_passed"
             failure_output=[]
             execution=run_local_tests(source,self.workspace_root,repo,sha,workspace,preset,
-                timeout=self.config.work_timeout_seconds,permitted=permitted,failure_output=failure_output)
+                timeout=self.config.work_timeout_seconds,permitted=permitted,failure_output=failure_output,
+                structured=preset=='unittest')
             evidence["execution"]=execution
             if execution is None or not permitted():
                 return
@@ -4002,6 +4018,114 @@ class AgentRelay:
                 try:
                     if cp is not None:
                         self.missions.finish_regression(cp,self._mission_policy(),permitted=False)
+                finally:
+                    self._native_worker_lock.release()
+
+    def _test_evidence_projects(self):
+        if self.workspace_root is None:
+            return frozenset()
+        return frozenset(p for p in self.artifact_projects if p in self.work_projects
+                         and self.local_tests.get(p)=="unittest")
+
+    def _run_test_evidence(self,cp,generation):
+        observation,reason=None,"unexpected_error"
+        repo,branch,sha,project=(cp[k] for k in ("repository","branch","commit_sha","project"))
+        def permitted():
+            if self._shutdown.is_set() or not self._run_permitted(generation):
+                return False
+            current=self.missions.latest(self._mission_policy(generation))
+            return bool(current and current["status"]=="active" and current["mission_id"]==cp["mission_id"]
+                and project in self._test_evidence_projects()
+                and any(r["request"]==cp and r["state"]=="claimed" for r in current.get("test_evidence",[])))
+        try:
+            if not permitted():
+                return
+            source=self.work_projects[project]
+            reason="remote_mismatch"
+            if not verify_remote_branch(source,repo,branch,sha) or not permitted():
+                return
+            identity=read_commit_identity(repo,sha,permitted=permitted)
+            if (not identity or identity.get("sha")!=sha or identity.get("tree")!=cp["commit_tree"]
+                    or identity.get("parents")!=[cp["parent_sha"]] or not permitted()):
+                return
+            reason="verification_denied"
+            plan=admit_plan(dict(route="local",preset="unittest",reason="Owner-authorized test evidence rerun"),
+                            sha,self._verification_capabilities(project))
+            if (plan["admission"]!="admitted" or plan["route"]!="local"
+                    or plan.get("preset")!="unittest"):
+                return
+            reason="workspace_unavailable"
+            workspace=prepare_workspace(source,self.workspace_root,repo,sha,bot_id=self.bot_id,
+                work_id=cp["work_id"],permitted=permitted)
+            if not workspace or workspace["status"]!="prepared" or not permitted():
+                return
+            reason="remote_mismatch"
+            if not verify_remote_branch(source,repo,branch,sha) or not permitted():
+                return
+            reason="test_details_unavailable"
+            execution=run_local_tests(source,self.workspace_root,repo,sha,workspace,"unittest",
+                timeout=self.config.work_timeout_seconds,permitted=permitted,structured=True)
+            if not execution or not execution.get("test_details") or not permitted():
+                return
+            reason="workspace_changed"
+            if verify_prepared_workspace(source,self.workspace_root,repo,sha,workspace["workspace_id"],
+                    permitted=permitted) is None:
+                return
+            reason="remote_mismatch"
+            if not permitted() or not verify_remote_branch(source,repo,branch,sha) or not permitted():
+                return
+            observation=dict(request_sha256=mission_evidence_digest(cp),workspace=workspace,
+                execution=execution,remote_head_before=sha,remote_head_after=sha)
+            reason=""
+        except Exception as exc:
+            LOG.warning("Test evidence unavailable (%s)",type(exc).__name__)
+        finally:
+            try:
+                allowed=permitted()
+                saved=self.control.admit(generation,lambda:self.missions.finish_test_evidence(
+                    cp,self._mission_policy(generation),projects=self._test_evidence_projects(),
+                    observation=observation,reason=reason,permitted=allowed))
+                if not saved:
+                    self.missions.finish_test_evidence(cp,self._mission_policy(),
+                        projects=self._test_evidence_projects(),permitted=False)
+                m=self.missions.latest(self._mission_policy())
+                row=next((r for r in (m or {}).get("test_evidence",[]) if r["request"]==cp),None)
+                LOG.info("NA-07.8.2.2 · test evidence task %s · %s · no Developer",
+                    cp["task_no"],row["state"] if row else "not_confirmed")
+            except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+                LOG.warning("Test evidence not recorded (%s); no replay",type(exc).__name__)
+            finally:
+                self._native_worker_lock.release()
+
+    def _start_test_evidence(self,mid,owner,message_id,generation):
+        if (not self._run_permitted(generation) or self.work is None
+                or not self.config.mission_execution_enabled or self.config.action_mode!="execute"
+                or self.config.work_executor!="github"):
+            return "Test Evidence · blocked · control_or_executor_not_live"
+        if self._mission_thread is not None and self._mission_thread.is_alive():
+            return "Test Evidence · blocked · cognition_busy"
+        if not self._native_worker_lock.acquire(blocking=False):
+            return "Test Evidence · blocked · executor_busy"
+        cp=None
+        launched=False
+        try:
+            if self.work.admission_snapshot().get("status") in ("queued","running"):
+                return "Test Evidence · blocked · executor_busy"
+            cp=self.control.admit(generation,lambda:self.missions.claim_test_evidence(
+                mid,owner_user_id=owner,message_id=message_id,policy=self._mission_policy(generation),
+                projects=self._test_evidence_projects()))
+            if cp is None:
+                return "Test Evidence · blocked · checkpoint_or_scope_not_ready_or_already_claimed"
+            self._start_managed_thread(threading.Thread(target=self._run_test_evidence,args=(cp,generation),
+                daemon=True,name="AgentRelayTestEvidence"))
+            launched=True
+            return "Test Evidence · claimed · one local unittest rerun; статус: /mission@"+self.bot_username+" test-evidence"
+        finally:
+            if not launched:
+                try:
+                    if cp is not None:
+                        self.missions.finish_test_evidence(cp,self._mission_policy(),
+                            projects=self._test_evidence_projects(),permitted=False)
                 finally:
                     self._native_worker_lock.release()
 

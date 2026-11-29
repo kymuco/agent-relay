@@ -1879,3 +1879,25 @@ only. A valid current bundle enriches the goal contract (F01...); the original
 assessment is retained and becomes stale. No automatic re-evaluation in this
 stage. This is content evidence, not proof of semantic correctness or per-test
 execution. File contents are untrusted data in the assessment prompt.
+
+### NA-07.8.2.2 — structured unittest evidence
+
+Mission unittest runs now collect bounded per-test outcomes (up to 256 distinct
+started test IDs) from a Host-owned unittest callback launcher. Failed subtests
+are attributed to the enclosing test; setup errors, duplicate or incomplete IDs,
+count/exit inconsistencies and oversized details do not become complete detailed
+evidence. Legacy aggregate records remain unchanged. The runner is not a sandbox;
+repository code can affect its own interpreter and output. No raw test logs in
+detailed evidence.
+
+`/mission@ragnacobot test-acquire <mission_id>` authorizes one distinct local
+unittest rerun of the active stopping checkpoint, with matching Source Evidence,
+original admitted local unittest route and configured project. Recheck remote
+branch and commit, materialize a new detached workspace, use the existing runner
+and time/output limits, recheck clean workspace and remote HEAD. Preserve original
+result and budget; no Developer or model invocation, no commit. A failed rerun
+is new contrary evidence, not an erased result. Incomplete/interrupted attempts
+are not replayed automatically. `test-evidence [page]` displays ten test IDs per
+page; observed rerun evidence V01 enriches the goal contract without automatic
+re-evaluation. Completion is blocked if an explicit rerun was attempted but is
+not a current passed observation. No deadline extension.

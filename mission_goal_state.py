@@ -131,7 +131,7 @@ def goal_candidate(mission,policy,*,claimed=False):
             or mission.get("scope")!="isolated_branches_only"
             or mission.get("merge_allowed") is not False or mission.get("peer_delegation_allowed") is not False
             or mission.get("renewal") or mission.get("continuation_preview")
-            or any(r["state"]=="claimed" for r in mission.get("source_evidence",[]))
+            or any(r["state"]=="claimed" for r in mission.get("source_evidence",[])+mission.get("test_evidence",[]))
             or mission["used_decisions"]>mission["max_decisions"]
             or (not claimed and mission["used_decisions"]>=mission["max_decisions"])):
         return None

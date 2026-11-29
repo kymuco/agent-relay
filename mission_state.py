@@ -32,6 +32,8 @@ from mission_autonomous import AUTONOMOUS_GRANT, evaluate_autonomous
 from mission_cognition import parse_decision
 from mission_regression import initialize_regression, read_regression, candidates as regression_candidates, REASONS as REGRESSION_REASONS
 from mission_snapshot import initialize_snapshot, read_snapshots, candidate as snapshot_candidate, REASONS as SNAPSHOT_REASONS
+from mission_test_evidence import (initialize as initialize_test_evidence, read_rows as read_test_evidence,
+    candidate as test_candidate, normalize as normalize_test_observation, REASONS as TEST_REASONS)
 from mission_source_evidence import (initialize as initialize_source_evidence, read_rows as read_source_evidence,
     candidate as source_candidate, valid_observation as valid_source_observation, REASONS as SOURCE_REASONS)
 from mission_post_commit import (initialize_post_commit, build_checkpoint, read_post_commits,
@@ -182,6 +184,7 @@ class MissionStore:
             initialize_regression(db)
             initialize_snapshot(db)
             initialize_source_evidence(db)
+            initialize_test_evidence(db)
             initialize_goal(db)
             initialize_goal_history(db)
             initialize_completion(db)
@@ -273,6 +276,8 @@ class MissionStore:
                                   (policy.chat_id,message_id)).fetchone()):
                 raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM mission_review_recovery WHERE mode='manual' AND chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
+                raise MissionRejected("source_already_used")
+            if db.execute("SELECT 1 FROM mission_test_evidence WHERE chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
                 raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM mission_source_evidence WHERE chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
                 raise MissionRejected("source_already_used")
@@ -480,6 +485,9 @@ class MissionStore:
             source_rows=read_source_evidence(db,mission["mission_id"])
             if source_rows:
                 mission["source_evidence"]=source_rows
+            test_rows=read_test_evidence(db,mission["mission_id"])
+            if test_rows:
+                mission["test_evidence"]=test_rows
             goal_eval=read_goal(db,mission["mission_id"])
             if goal_eval:
                 mission["goal_evaluation"]=goal_eval
@@ -893,6 +901,69 @@ class MissionStore:
         with closing(self.journal._connect()) as db,db:
             self.journal._check_identity(db)
             db.execute("""UPDATE mission_source_evidence SET state='interrupted',reason='restart_after_claim',ended_at=?
+                WHERE state='claimed'""",(int(self.clock()),))
+
+    def claim_test_evidence(self,mid,*,owner_user_id,message_id,policy,projects):
+        if (not isinstance(mid,str) or not re.fullmatch(r"[0-9a-f]{32}",mid)
+                or type(owner_user_id) is not int or type(message_id) is not int or message_id<=0):
+            return None
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            m=self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
+            if not m or m["mission_id"]!=mid or m["project"] not in projects:
+                return None
+            cp=test_candidate(m,policy,owner_user_id)
+            if not cp or m.get("test_evidence"):
+                return None
+            for table in ("missions","mission_reviews","mission_cognition_recovery",
+                          "mission_continuation_preview","mission_second_task","mission_renewals",
+                          "mission_accumulated_reviews","mission_verification_recovery",
+                          "mission_goal_evaluations","mission_goal_history","mission_completion_attempts",
+                          "mission_review_recovery","mission_source_evidence","mission_test_evidence"):
+                if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
+                              (policy.chat_id,message_id)).fetchone():
+                    return None
+            db.execute("""INSERT INTO mission_test_evidence
+                (mission_id,task_no,chat_id,message_id,owner_user_id,request_body,request_sha256,state,claimed_at)
+                VALUES (?,?,?,?,?,?,?,'claimed',?)""",(mid,cp["task_no"],policy.chat_id,message_id,owner_user_id,
+                json.dumps(cp,ensure_ascii=False,sort_keys=True),checkpoint_digest(cp),now))
+            return cp
+
+    def finish_test_evidence(self,cp,policy,*,projects,observation=None,reason="",permitted=True):
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            mid,no=cp["mission_id"],cp["task_no"]
+            row=db.execute("""SELECT request_sha256,state,owner_user_id FROM mission_test_evidence
+                WHERE mission_id=? AND task_no=?""",(mid,no)).fetchone()
+            if not row or row[:2]!=(checkpoint_digest(cp),"claimed"):
+                return False
+            m=self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",(mid,)).fetchone()))
+            if (not permitted or not m or m["project"] not in projects
+                    or test_candidate(m,policy,row[2])!=cp):
+                state,reason,observation="discarded","grant_or_checkpoint_changed",None
+            elif not normalize_test_observation(cp,observation):
+                state,reason,observation="unavailable",(
+                    reason if reason in TEST_REASONS else "test_details_unavailable"),None
+            else:
+                observation=normalize_test_observation(cp,observation)
+                state,reason="observed",None
+            return db.execute("""UPDATE mission_test_evidence SET state=?,reason=?,ended_at=?,
+                observation_body=?,observation_sha256=? WHERE mission_id=? AND task_no=? AND state='claimed'""",
+                (state,reason,now,json.dumps(observation,ensure_ascii=False,sort_keys=True) if observation else None,
+                 checkpoint_digest(observation) if observation else None,mid,no)).rowcount==1
+
+    def recover_test_evidence(self):
+        with closing(self.journal._connect()) as db,db:
+            self.journal._check_identity(db)
+            db.execute("""UPDATE mission_test_evidence SET state='interrupted',reason='restart_after_claim',ended_at=?
                 WHERE state='claimed'""",(int(self.clock()),))
 
     def claim_snapshot(self, policy):

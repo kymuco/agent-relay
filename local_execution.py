@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from local_workspace import verify_prepared_workspace, workspace_record
+from test_execution_evidence import LAUNCHER as _STRUCTURED_UNITTEST, from_output as test_details_from_output, validate as validate_test_details
 
 _PRESETS = frozenset({"unittest", "pytest"})
 _STATUSES = frozenset({"passed", "failed", "no_tests", "timeout", "output_limit", "unavailable"})
@@ -91,9 +92,13 @@ def execution_record(data: Any, workspace: Any, sha: str) -> dict | None:
             return None
     except ValueError:
         return None
-    return {**{k: data[k] for k in ("status", "commit_sha", "workspace_id", "preset")},
+    clean = {**{k: data[k] for k in ("status", "commit_sha", "workspace_id", "preset")},
             "exit_code": code, "tests_run": count, "elapsed_ms": ms,
             "observed_at": observed.isoformat(timespec="seconds")}
+    details=validate_test_details(data.get("test_details"),clean)
+    if details is not None:
+        clean["test_details"]=details
+    return clean
 
 
 def execution_label(data: Any, workspace: Any, sha: str) -> str:
@@ -112,7 +117,8 @@ def run_local_tests(source: Path, root: Path, repo: str, sha: str, workspace: di
                     preset: str, *, timeout: int, permitted: Callable[[], bool],
                     failure_output: list[str] | None = None,
                     artifact_names: tuple[str, ...] = (),
-                    artifact_output: dict | None = None) -> dict | None:
+                    artifact_output: dict | None = None,
+                    structured: bool = False) -> dict | None:
     from local_codex import _child_environment, _kill_tree
     prepared = workspace_record(workspace, sha)
     if not prepared or prepared["status"] != "prepared" or preset not in _PRESETS:
@@ -135,7 +141,7 @@ def run_local_tests(source: Path, root: Path, repo: str, sha: str, workspace: di
     try:
         python = python_executable()
         args = [str(python), "-I", "-B"]
-        args += ["-c", _UNITTEST] if preset == "unittest" else ["-m", "pytest", "-q", "-p", "no:cacheprovider"]
+        args += ["-c", _STRUCTURED_UNITTEST if structured else _UNITTEST] if preset == "unittest" else ["-m", "pytest", "-q", "-p", "no:cacheprovider"]
         env = _child_environment()
         env.pop("CODEX_HOME", None)
         env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
@@ -200,7 +206,12 @@ def run_local_tests(source: Path, root: Path, repo: str, sha: str, workspace: di
                     if outputs is None or not permitted():
                         return None
                     artifact_output.update(outputs)
-                return result("passed" if code == 0 else "failed", code, count)
+                observed=result("passed" if code == 0 else "failed", code, count)
+                if structured and preset=="unittest":
+                    details=test_details_from_output(raw,observed)
+                    if details is not None:
+                        observed["test_details"]=details
+                return observed
             finally:
                 if proc.poll() is None:
                     _kill_tree(proc)

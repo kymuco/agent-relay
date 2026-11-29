@@ -61,6 +61,11 @@ def local_preview(mission,policy,*,owner_user_id,idle,now,completion_only=False)
     check("manifest_consistency",bool(manifest and manifest["consistency"]=="consistent"
                                       and not manifest["conflicts"]))
     check("manifest_coverage",bool(manifest and manifest["coverage"]=="observed" and not manifest["gaps"]))
+    if m.get("test_evidence"):
+        from mission_test_evidence import current_bundle as current_test_bundle
+        tests=current_test_bundle(m)
+        check("test_rerun_consistency",bool(tests and
+            tests["observation"]["execution"]["status"]=="passed"))
     # The original grant is intentionally immutable. This stage has no
     # completion-authority admission implementation.
     checks["formal_finish_authority"]="blocked"
