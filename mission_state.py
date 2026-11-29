@@ -22,6 +22,9 @@ from mission_accumulated import accumulated_checkpoint
 from mission_ledger import initialize_task_ledger, read_task_ledger
 from mission_autonomous import AUTONOMOUS_GRANT, evaluate_autonomous
 from mission_cognition import parse_decision
+from mission_post_commit import (initialize_post_commit, build_checkpoint, read_post_commits,
+                                 STAGES, ERROR_TYPES)
+from mission_continuation import digest as checkpoint_digest
 
 
 class MissionRejected(ValueError):
@@ -161,6 +164,7 @@ class MissionStore:
             db.execute("""INSERT OR IGNORE INTO mission_worker_turns
                           SELECT mission_id,1,'legacy_reserved' FROM mission_dispatch""")
             initialize_task_ledger(db)
+            initialize_post_commit(db)
 
     @staticmethod
     def _row(row):
@@ -425,6 +429,9 @@ class MissionStore:
                 WHERE mission_id=? AND task_no=2""",(mission["mission_id"],)).fetchone()
             if automatic:
                 mission["autonomous_dispatch"] = json.loads(automatic[0])
+            post_commits = read_post_commits(db,mission["mission_id"])
+            if post_commits:
+                mission["post_commits"] = post_commits
         return mission
 
     def arm_accumulated_review(self, mission_id: str, *, owner_user_id: int,
@@ -968,8 +975,8 @@ class MissionStore:
                 (mission_id,work_id,base_ref,base_sha,base_tree,now)).rowcount == 1
 
     def record_lineage(self, mission_id: str, work_id: int, policy: MissionPolicy,
-                       *, branch: str, identity: dict) -> bool:
-        """Accept only one new, nonempty direct child of the durable base."""
+                       *, branch: str, identity: dict, developer_report: dict | None = None) -> bool:
+        """Accept one direct child; atomically capture a supplied validated report."""
         if not isinstance(identity,dict):
             return False
         sha,tree,parents = (identity.get(k) for k in ("sha","tree","parents"))
@@ -1018,8 +1025,35 @@ class MissionStore:
             if (grant.get("base_required") is not True or grant.get("integration_branch") != branch
                     or parents != [base] or sha == base or tree == base_tree):
                 return False
-            return db.execute("""INSERT OR IGNORE INTO mission_lineage VALUES (?,?,?,?,?,?)""",
-                (mission_id,work_id,base,sha,tree,now)).rowcount == 1
+            cp=None
+            if developer_report is not None:
+                cp=build_checkpoint(grant,read_task_ledger(db,mission_id),work_id,branch,
+                                    identity,developer_report,now)
+                if cp is None:
+                    return False
+            if db.execute("""INSERT OR IGNORE INTO mission_lineage VALUES (?,?,?,?,?,?)""",
+                (mission_id,work_id,base,sha,tree,now)).rowcount != 1:
+                return False
+            if cp is not None:
+                db.execute("INSERT INTO mission_post_commits VALUES (?,?,?,?,?)",
+                    (mission_id,work_id,cp["task_no"],json.dumps(cp,ensure_ascii=False,sort_keys=True),
+                     checkpoint_digest(cp)))
+            return True
+
+    def record_post_commit_failure(self, mission_id, work_id, *, stage, error_type):
+        """Record one bounded diagnostic, never overwrite the checkpoint/result."""
+        code=STAGES.get(stage)
+        if code is None:
+            return False
+        reason=ERROR_TYPES.get(error_type,"unexpected_error")
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            if not db.execute("SELECT 1 FROM mission_post_commits WHERE mission_id=? AND work_id=?",
+                              (mission_id,work_id)).fetchone():
+                return False
+            return db.execute("INSERT OR IGNORE INTO mission_post_commit_failures VALUES (?,?,?,?,?)",
+                (mission_id,work_id,code,reason,int(self.clock()))).rowcount==1
 
     def _queue_format_recovery(self, db, mission, phase, event_id, reason):
         if (mission and mission.get("format_recovery") is True

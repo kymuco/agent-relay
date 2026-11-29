@@ -1670,3 +1670,22 @@ Post-lineage stages distinguish declarations, verification admission,
 mission accumulation and result checkpoint. This change does not replay
 a failed work, recover old results, or alter mission budgets/permissions.
 Durable post-commit checkpoints and verification recovery are later steps.
+
+### NA-07.6.3.4.4.4.2 — Durable Post-commit Checkpoint
+
+For integration missions, the independent exact child/tree/parent proof
+and the normalized ready Developer report (original verification proposal,
+at most five declared artifacts and bounded summary) are saved atomically
+in SQLite before artifact accumulation, admission or test execution.
+The immutable digest binds grant, task, proposal, branch, work ID,
+predecessor evidence and commit identity. Reports are untrusted claims;
+this checkpoint is not test evidence, execution authority or goal proof.
+The old terminal result and task ledger remain unchanged, including their
+historical digests. An optional separate first failure observation records
+only a bounded Host stage and error class, no raw exception text.
+Read-only command: /mission@ragnacobot post-commit [task number].
+Older lineage without a report is explicitly legacy_lineage_only;
+no reports or test results are reconstructed by guessing.
+Crash after checkpoint can leave verification incomplete; this stage
+does not resume it, issue Developer calls, widen grants, or modify the
+failed terminal record. Verification recovery is the next stage.

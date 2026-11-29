@@ -26,6 +26,7 @@ from decision_scheduler import DecisionScheduler
 from mission_state import MissionStore, MissionPolicy, MissionRejected, parse_request as parse_mission_request
 from mission_cognition import MissionCognition, failure_code
 from mission_ledger import ledger_counts, ledger_status
+from mission_post_commit import post_commit_status
 from mission_admission import AdmissionFacts
 from local_codex import (WorkState, parse_projects, parse_work_command,
                          parse_orchestrator_decision, work_prompt)
@@ -1771,6 +1772,11 @@ class AgentRelay:
                     if result.get('decision'):
                         reply += '\nПредложение: ' + result['decision']['task']
                     reply += '\nУдалённая ветка не перепроверялась. Исполнение не разрешено этим допуском.'
+            elif verb == 'post-commit':
+                if argument and not re.fullmatch(r'[1-9][0-9]?',argument.strip()):
+                    raise MissionRejected('post_commit_requires_task_number')
+                reply = post_commit_status(self.missions.latest(self._mission_policy()),
+                    int(argument) if argument else None)
             elif verb == 'ledger':
                 if argument and not re.fullmatch(r'[1-9][0-9]?',argument.strip()):
                     raise MissionRejected('ledger_requires_page_number')
@@ -1948,7 +1954,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · post-commit [номер задачи] · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -2551,12 +2557,23 @@ class AgentRelay:
                         raise ValueError('Mission commit lineage or remote head mismatch')
                     if not permitted():
                         return
+                    # Store the parsed report (untrusted claims) in the same
+                    # SQLite transaction as the independent Git lineage proof.
+                    # No later artifact/verification failure can erase this.
+                    declared = dict(status=report.status,repository=report.repository,
+                        branch=report.branch,commit_sha=report.commit_sha,summary=report.summary)
+                    if report.verification is not None:
+                        declared['verification']=report.verification
+                    if report.artifacts is not None:
+                        declared['artifacts']=report.artifacts
                     accepted = self.control.admit(generation,lambda: self.missions.record_lineage(
-                        mission_id,work_id,self._mission_policy(generation),branch=report.branch,identity=child))
+                        mission_id,work_id,self._mission_policy(generation),branch=report.branch,identity=child,
+                        developer_report=declared))
                     if not accepted:
                         raise ValueError('Mission lineage rejected')
                     verified = True
                     LOG.info('NA-07.6.2 · lineage verified %s -> %s',expected_parent,report.commit_sha)
+                    LOG.info('NA-07.6.3.4.4.4.2 · durable post-commit checkpoint · work #%s',work_id)
                 if previous_sha and report.commit_sha == previous_sha:
                     raise ValueError('Developer claimed a revision without a new commit')
                 previous_sha = report.commit_sha
@@ -2960,6 +2977,14 @@ class AgentRelay:
         except Exception as exc:
             if not permitted():
                 return
+            # Preserve the separately committed lineage/report; failed
+            # verification remains a terminal failure until a recovery stage.
+            if mission_id is not None:
+                try:
+                    self.missions.record_post_commit_failure(mission_id,work_id,
+                        stage=stage,error_type=type(exc).__name__)
+                except (OSError,sqlite3.Error,ValueError) as checkpoint_exc:
+                    LOG.warning('Post-commit failure observation unavailable (%s)',type(checkpoint_exc).__name__)
             # A failed/ambiguous feedback turn never erases prior verified evidence.
             terminal = 'needs_review' if stage.startswith('feedback') or feedback_attempts else 'failed'
             if feedback_attempts:
