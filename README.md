@@ -1745,3 +1745,20 @@ promoting failed attempts. No new SQLite state, tests, worker calls or network r
 are needed to render the history. No fresh download, rehash, live availability or
 HEAD assertion; this is metadata continuity, not content or semantic validation.
 Read-only command: /mission@ragnacobot verification [task number].
+
+### NA-07.6.5.3 — Final Project Snapshot
+
+One durable read-only observation per latest verified integration checkpoint.
+Host reads the exact remote branch ref before and after reading the initial
+and final commit identities and recursive Git trees. Mismatch/changed ref is
+recorded without promoting a foreign commit; API failures remain unknown.
+Net path/type/mode/object changes are compared against the original pinned
+base, with the existing regression groups, limits and digests. Required
+repository artifact paths are checked against final regular-file Git objects
+and matched to saved blob identities when available. No blob downloads or
+fresh test execution. Latest result digest binds the snapshot to saved tests;
+no implication of semantic correctness. Separate SQLite state survives restart;
+claimed attempts are interrupted rather than replayed, and old snapshots stay
+historical. No worker/cognition budget debit, authority change or formal finish.
+Two matching ref reads are not an atomic lock or a current HEAD guarantee.
+Read-only command: /mission@ragnacobot snapshot.

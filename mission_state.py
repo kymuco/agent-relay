@@ -23,6 +23,7 @@ from mission_ledger import initialize_task_ledger, read_task_ledger
 from mission_autonomous import AUTONOMOUS_GRANT, evaluate_autonomous
 from mission_cognition import parse_decision
 from mission_regression import initialize_regression, read_regression, candidates as regression_candidates, REASONS as REGRESSION_REASONS
+from mission_snapshot import initialize_snapshot, read_snapshots, candidate as snapshot_candidate, REASONS as SNAPSHOT_REASONS
 from mission_post_commit import (initialize_post_commit, build_checkpoint, read_post_commits,
                                  STAGES, ERROR_TYPES)
 from mission_continuation import digest as checkpoint_digest
@@ -168,6 +169,7 @@ class MissionStore:
             initialize_task_ledger(db)
             initialize_post_commit(db)
             initialize_regression(db)
+            initialize_snapshot(db)
 
     @staticmethod
     def _row(row):
@@ -435,6 +437,9 @@ class MissionStore:
             regression = read_regression(db,mission["mission_id"])
             if regression:
                 mission["regression_evidence"] = regression
+            snapshots = read_snapshots(db,mission["mission_id"])
+            if snapshots:
+                mission["project_snapshots"] = snapshots
             post_commits = read_post_commits(db,mission["mission_id"])
             if post_commits:
                 mission["post_commits"] = post_commits
@@ -508,6 +513,63 @@ class MissionStore:
         with closing(self.journal._connect()) as db,db:
             self.journal._check_identity(db)
             db.execute("""UPDATE mission_regression SET state='interrupted',reason='restart_after_claim',ended_at=?
+                WHERE state='claimed'""",(int(self.clock()),))
+
+    def claim_snapshot(self, policy):
+        """At most one read-only observation per verified task, no budget debit."""
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            mission=self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
+            if not policy.execution_enabled or not mission:
+                return None
+            existing=mission.get("project_snapshots",[])
+            if any(r["state"]=="claimed" for r in existing):
+                return None
+            seen={r["request"]["task_no"] for r in existing}
+            cp=snapshot_candidate(mission)
+            if cp is None or cp["task_no"] in seen:
+                return None
+            db.execute("""INSERT INTO mission_snapshots
+                (mission_id,task_no,request_body,request_sha256,state,claimed_at)
+                VALUES (?,?,?,?,'claimed',?)""",(cp["mission_id"],cp["task_no"],
+                json.dumps(cp,ensure_ascii=False,sort_keys=True),checkpoint_digest(cp),now))
+            return cp
+
+    def finish_snapshot(self, cp, policy, *, observation=None, reason="", permitted=True):
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            mid,no=cp["mission_id"],cp["task_no"]
+            row=db.execute("""SELECT request_sha256,state FROM mission_snapshots
+                WHERE mission_id=? AND task_no=?""",(mid,no)).fetchone()
+            if row!=(checkpoint_digest(cp),"claimed"):
+                return False
+            mission=self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",(mid,)).fetchone()))
+            if not permitted or not policy.execution_enabled or cp != snapshot_candidate(mission):
+                state,reason,observation="discarded","grant_or_checkpoint_changed",None
+            elif observation is None:
+                state="unavailable"
+                reason=reason if reason in SNAPSHOT_REASONS else "unexpected_error"
+            else:
+                state,reason="observed",None
+                if len(json.dumps(observation,ensure_ascii=False))>256000:
+                    state,reason,observation="unavailable","tree_invalid_or_over_limit",None
+            return db.execute("""UPDATE mission_snapshots SET state=?,reason=?,ended_at=?,
+                observation_body=?,observation_sha256=? WHERE mission_id=? AND task_no=? AND state='claimed'""",
+                (state,reason,now,json.dumps(observation,ensure_ascii=False,sort_keys=True) if observation else None,
+                 checkpoint_digest(observation) if observation else None,mid,no)).rowcount==1
+
+    def recover_snapshot(self):
+        with closing(self.journal._connect()) as db,db:
+            self.journal._check_identity(db)
+            db.execute("""UPDATE mission_snapshots SET state='interrupted',reason='restart_after_claim',ended_at=?
                 WHERE state='claimed'""",(int(self.clock()),))
 
     def arm_accumulated_review(self, mission_id: str, *, owner_user_id: int,
