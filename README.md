@@ -1513,3 +1513,22 @@ can survive restart, but reserved/bound work is interrupted. No task 3,
 new cognitive review, auto repair or formal mission finish yet. No new
 settings. Remote checks are not atomic locks, prompt restrictions are not
 a sandbox, and Git lineage does not prove semantic correctness.
+
+### NA-07.6.3.3.1 — Mission Grant Renewal (first checkpoint)
+
+    /mission@ragnacobot renew <mission_id> <minutes 1..1440>
+
+The original owner may renew the latest expired integration mission only
+after task 1 returned with verified lineage and an observed eligible
+continuation preview, before any second-task permission exists. The original
+grant and preview are immutable; an append-only renewal ledger records fresh
+owner message, prior/new expiry, and the rebound preview. Effective expiry
+is evaluated by Host against the latest renewal, with the same original
+generation, owner, chat, repo, goal, criteria and budget. No renewal of
+revoked/invalidated missions or after a control generation change. No pending
+or ambiguous cognition/worker is resumed. Revocation also closes an expired
+mission against future renewal. No new model call, work reservation or Git
+operation at renewal. The prior remote observation timestamp is preserved;
+continue-execute is still required and rechecks the actual remote head before
+Developer. This narrow first-checkpoint renewal does not yet recover arbitrary
+interrupted missions or renew live missions.

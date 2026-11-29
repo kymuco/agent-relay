@@ -1720,6 +1720,19 @@ class AgentRelay:
                     policy=self._mission_policy(generation)))
                 reply = ('Разрешена одна предварительная оценка продолжения по точному SHA. Без нового Developer.'
                          if changed else 'Предварительный допуск не разрешён: состояние, владелец, база, бюджет или предыдущая попытка.')
+            elif verb == 'renew':
+                if self.mission_cognition is None or self.config.mission_execution_enabled is not True:
+                    raise MissionRejected('renewal_not_enabled')
+                parts = argument.split()
+                if len(parts) != 2 or not re.fullmatch(r'[0-9]{1,4}',parts[1]):
+                    raise MissionRejected('renew_requires_mission_id_and_minutes')
+                generation = self.control.generation() if expected_generation is None else expected_generation
+                renewed = self.control.admit(generation,lambda: self.missions.renew(
+                    parts[0],int(parts[1]),owner_user_id=sender['id'],message_id=message['message_id'],
+                    policy=self._mission_policy(generation)))
+                reply = (f'Разрешение обновлено на {int(parts[1])} мин. Бюджет и история сохранены. '
+                         'Developer не запущен. Для исполнения требуется continue-execute.'
+                         if renewed else 'Продление не разрешено: требуется последняя истёкшая миссия с проверенным допуском, прежний владелец и поколение.')
             elif verb == 'continue-execute':
                 if self.mission_cognition is None or self.config.mission_execution_enabled is not True:
                     raise MissionRejected('continuation_not_enabled')
@@ -1742,6 +1755,10 @@ class AgentRelay:
                           'Разрешён один автономный запуск.'
                           if mission.get('execution_grant') and mission['status'] == 'active'
                           else 'Автономное исполнение отключено.'))
+                if mission:
+                    reply += '\nСрок разрешения (UTC): ' + time.strftime('%Y-%m-%d %H:%M:%S',time.gmtime(mission['expires_at']))
+                    if mission.get('renewal'):
+                        reply += '\nРазрешение обновлено; исходный grant сохранён.'
                 if mission and mission.get('cognition'):
                     cognition = mission['cognition']
                     reply += f"\nКогнитивные ходы: {mission['used_decisions']}/{mission['max_decisions']} · {cognition['state']}"
@@ -1856,7 +1873,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:

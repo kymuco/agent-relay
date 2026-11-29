@@ -142,6 +142,12 @@ class MissionStore:
                 state TEXT NOT NULL, reserved_at INTEGER, work_id INTEGER UNIQUE,
                 work_status TEXT, event_id TEXT UNIQUE, result_body TEXT,
                 UNIQUE(chat_id,message_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_renewals (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, mission_id TEXT NOT NULL,
+                chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, owner_user_id INTEGER NOT NULL,
+                generation INTEGER NOT NULL, renewed_at INTEGER NOT NULL,
+                previous_expires_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                preview_body TEXT NOT NULL, UNIQUE(chat_id,message_id))""")
             # Earlier one-shot dispatches charged one turn, but did not record invocation.
             db.execute("""INSERT OR IGNORE INTO mission_worker_turns
                           SELECT mission_id,1,'legacy_reserved' FROM mission_dispatch""")
@@ -161,6 +167,10 @@ class MissionStore:
             return
         mission_id, body = row
         grant = json.loads(body)
+        renewal = db.execute("""SELECT renewed_at,expires_at FROM mission_renewals
+            WHERE mission_id=? ORDER BY seq DESC LIMIT 1""",(mission_id,)).fetchone()
+        if renewal:
+            grant["expires_at"] = renewal[1]
         reason = None
         status = "invalidated"
         if grant["generation"] != policy.generation:
@@ -171,7 +181,7 @@ class MissionStore:
             reason = "project_scope_changed"
         elif grant.get("execution_grant") is True and not policy.execution_enabled:
             reason = "execution_disabled"
-        elif now < grant["created_at"]:
+        elif now < (renewal[0] if renewal else grant["created_at"]):
             reason = "clock_moved_before_creation"
         elif now >= grant["expires_at"]:
             status, reason = "expired", "deadline_reached"
@@ -214,6 +224,8 @@ class MissionStore:
                     or db.execute("SELECT 1 FROM mission_continuation_preview WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()
                     or db.execute("SELECT 1 FROM mission_second_task WHERE chat_id=? AND message_id=?",
+                                  (policy.chat_id,message_id)).fetchone()
+                    or db.execute("SELECT 1 FROM mission_renewals WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()):
                 raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM missions WHERE status='active'").fetchone():
@@ -354,7 +366,75 @@ class MissionStore:
                     base_sha=base,task=task,state=state,work_id=wid,work_status=status,
                     event_id=event,result=json.loads(body) if body else None)
                 mission["used_tasks"] += int(reserved is not None)
+            renewal = db.execute("""SELECT seq,renewed_at,previous_expires_at,expires_at,preview_body
+                FROM mission_renewals WHERE mission_id=? ORDER BY seq DESC LIMIT 1""",
+                (mission["mission_id"],)).fetchone()
+            if renewal:
+                seq,at,old,new,body = renewal
+                # _with_cognition also receives already-enriched dictionaries on claim.
+                mission.setdefault("original_expires_at",mission["expires_at"])
+                mission["expires_at"] = new
+                mission["renewal"] = dict(seq=seq,renewed_at=at,previous_expires_at=old,expires_at=new)
+                if mission.get("continuation_preview"):
+                    mission["continuation_preview"]["result"] = json.loads(body)
         return mission
+
+    def renew(self, mission_id: str, minutes: int, *, owner_user_id: int,
+              message_id: int, policy: MissionPolicy) -> dict | None:
+        """Fresh owner consent, narrowly scoped to a quiescent expired first checkpoint."""
+        if (not isinstance(mission_id,str) or not re.fullmatch(r"[0-9a-f]{32}",mission_id)
+                or type(minutes) is not int or not 1 <= minutes <= 1440
+                or type(owner_user_id) is not int or owner_user_id not in policy.owners
+                or type(message_id) is not int or message_id <= 0):
+            raise MissionRejected("invalid_renewal_source")
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now = int(self.clock())
+            self._refresh(db,policy,now)
+            mission = self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions ORDER BY seq DESC LIMIT 1").fetchone()))
+            if (not mission or mission["mission_id"] != mission_id
+                    or mission["status"] != "expired" or mission["end_reason"] != "deadline_reached"
+                    or now < mission["expires_at"] or now < (mission["ended_at"] or 0)
+                    or mission["owner_user_id"] != owner_user_id or mission["chat_id"] != policy.chat_id
+                    or mission["generation"] != policy.generation
+                    or policy.projects.get(mission["project"]) != mission["repository"]
+                    or not policy.execution_enabled or mission.get("second_task")
+                    or any(r["state"] in ("ready","claimed") for r in mission.get("recoveries",[]))
+                    or mission.get("cognition",{}).get("state") != "observed"
+                    or mission.get("review",{}).get("state") != "observed"):
+                return None
+            for table in ("missions","mission_reviews","mission_cognition_recovery",
+                          "mission_continuation_preview","mission_second_task","mission_renewals"):
+                if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
+                              (policy.chat_id,message_id)).fetchone():
+                    return None
+            facts = AdmissionFacts(True,False,{"status":"idle"})
+            old = mission["expires_at"]
+            live = dict(mission,status="active")
+            candidate = self._second_candidate(live,facts)
+            if not candidate:
+                return None
+            new = now + minutes*60
+            attempt = live["continuation_preview"]
+            prior = attempt["result"]
+            # Rebind only the digest/expiry. Do not invent a fresh remote observation.
+            refreshed = evaluate_continuation(dict(live,expires_at=new),attempt,attempt["decision"],facts,
+                                remote_matches=True,checked_at=prior["remote_checked_at"])
+            if refreshed["outcome"] != "eligible_preview":
+                return None
+            db.execute("""INSERT INTO mission_renewals
+                (mission_id,chat_id,message_id,owner_user_id,generation,renewed_at,
+                 previous_expires_at,expires_at,preview_body) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (mission_id,policy.chat_id,message_id,owner_user_id,policy.generation,now,old,new,
+                 json.dumps(refreshed,ensure_ascii=False,sort_keys=True)))
+            db.execute("""UPDATE missions SET status='active',ended_at=NULL,end_reason=NULL
+                WHERE mission_id=? AND status='expired'""",(mission_id,))
+            # A fresh read avoids double counting cognition on an enriched dictionary.
+            return self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
+                (mission_id,)).fetchone()))
 
     @staticmethod
     def _second_candidate(mission, facts):
@@ -390,7 +470,7 @@ class MissionStore:
             if (not policy.execution_enabled or not candidate or mission["owner_user_id"] != owner_user_id
                     or mission.get("second_task")):
                 return False
-            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task"):
+            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task","mission_renewals"):
                 if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                               (policy.chat_id,message_id)).fetchone():
                     return False
@@ -468,7 +548,7 @@ class MissionStore:
             if (not cp or not policy.execution_enabled or mission["owner_user_id"] != owner_user_id
                     or not remaining(mission,replan=cp["review_action"] == "escalate")):
                 return False
-            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task"):
+            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task","mission_renewals"):
                 if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                               (policy.chat_id,message_id)).fetchone():
                     return False
@@ -638,7 +718,7 @@ class MissionStore:
                     or review.get("event_id") != mission["work_result"]["event_id"]
                     or mission["used_decisions"] >= mission["max_decisions"]):
                 return False
-            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task"):
+            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task","mission_renewals"):
                 if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                               (policy.chat_id,message_id)).fetchone():
                     return False
@@ -761,6 +841,8 @@ class MissionStore:
                     or db.execute("SELECT 1 FROM mission_continuation_preview WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()
                     or db.execute("SELECT 1 FROM mission_second_task WHERE chat_id=? AND message_id=?",
+                                  (policy.chat_id,message_id)).fetchone()
+                    or db.execute("SELECT 1 FROM mission_renewals WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()):
                 return False
             return db.execute("""INSERT OR IGNORE INTO mission_reviews
@@ -1099,5 +1181,5 @@ class MissionStore:
             now = int(self.clock())
             self._refresh(db, policy, now)
             return db.execute("""UPDATE missions SET status='revoked', ended_at=?,
-                                 end_reason='owner_revoked' WHERE mission_id=? AND status='active'""",
+                                 end_reason='owner_revoked' WHERE mission_id=? AND status IN ('active','expired')""",
                               (now, mission_id)).rowcount == 1
