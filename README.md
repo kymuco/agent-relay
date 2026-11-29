@@ -1712,3 +1712,22 @@ No new task/worker debit, Developer call, repository write or formal finish.
 The usual accumulated review can then claim one cognition turn.
 This stage does not support first/second task recovery, cloud/hybrid recovery,
 non-repository artifacts, retry after a claimed attempt, or expired grants.
+
+### NA-07.6.5.1 — Regression Evidence
+
+Read-only Host observations for each exact verified integration task, including
+historical tasks of the active mission. Independent GETs check both commit
+identities, the direct parent and both tree IDs; full untruncated recursive
+trees are compared by path, type, mode and object SHA. Test and verification
+configuration groups use path heuristics, not semantic analysis.
+Counts and digests cover all leaves (including symlinks and gitlinks);
+directories are not counted. At most 20,000 tree entries and 12 safe path
+samples per group; the existing 4 MiB remote response limit still applies.
+Unavailable/invalid trees are explicitly unknown. No blob downloads or code
+execution. A separate SQLite record per task is claimed before reads, never
+replayed after interruption, and does not alter ledger or grant digests.
+Latest unobserved task is prioritized before cognition; older active history
+is backfilled by subsequent ticks. No model or worker budget is charged.
+Observation does not gate execution on semantic test preservation; cognition
+receives compact exact-SHA counts and digest. No live HEAD assertion.
+Read-only command: /mission@ragnacobot regression [task number].

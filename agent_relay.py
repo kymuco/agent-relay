@@ -27,6 +27,7 @@ from mission_state import MissionStore, MissionPolicy, MissionRejected, parse_re
 from mission_cognition import MissionCognition, failure_code
 from mission_ledger import ledger_counts, ledger_status
 from mission_post_commit import post_commit_status
+from mission_regression import observe as observe_regression, regression_status
 from mission_admission import AdmissionFacts
 from local_codex import (WorkState, parse_projects, parse_work_command,
                          parse_orchestrator_decision, work_prompt)
@@ -673,6 +674,7 @@ class AgentRelay:
             self.missions.recover_second_tasks(enabled=config.mission_execution_enabled)
             self.missions.recover_native_tasks()
             self.missions.recover_verification_attempts()
+            self.missions.recover_regression()
             self.missions.recover_accumulated_reviews(enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
         self.work_repos = (parse_repositories(config.work_repos)
                            if config.work_enabled and config.work_executor == 'github' else {})
@@ -1787,6 +1789,11 @@ class AgentRelay:
                     message_id=message['message_id'],policy=self._mission_policy(generation)))
                 reply=('Разрешена одна повторная проверка существующего SHA, без Developer и нового коммита.'
                        if armed else 'Восстановление не допущено: проверьте исходное разрешение, SHA, историю и план проверки.')
+            elif verb == 'regression':
+                if argument and not re.fullmatch(r'[1-9][0-9]?',argument.strip()):
+                    raise MissionRejected('regression_requires_task_number')
+                reply=regression_status(self.missions.latest(self._mission_policy()),
+                                        int(argument) if argument else None)
             elif verb == 'post-commit':
                 if argument and not re.fullmatch(r'[1-9][0-9]?',argument.strip()):
                     raise MissionRejected('post_commit_requires_task_number')
@@ -1969,7 +1976,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -3848,6 +3855,65 @@ class AgentRelay:
                 finally:
                     self._native_worker_lock.release()
 
+    def _run_regression(self, cp, generation):
+        observation,reason=None,"unexpected_error"
+        def permitted():
+            if self._shutdown.is_set() or not self._run_permitted(generation):
+                return False
+            current=self.missions.latest(self._mission_policy(generation))
+            return bool(current and current["status"]=="active" and current["mission_id"]==cp["mission_id"]
+                and any(r["request"]==cp and r["state"]=="claimed"
+                        for r in current.get("regression_evidence",[])))
+        try:
+            observation,reason=observe_regression(cp,permitted=permitted)
+        except Exception as exc:
+            LOG.warning('Regression evidence unavailable (%s)',type(exc).__name__)
+        finally:
+            try:
+                allowed=permitted()
+                saved=self.control.admit(generation,lambda:self.missions.finish_regression(
+                    cp,self._mission_policy(generation),observation=observation,reason=reason,permitted=allowed))
+                if saved:
+                    LOG.info('NA-07.6.5.1 · regression task %s · %s',cp["task_no"],
+                        "observed" if observation is not None and allowed else reason or "discarded")
+                else:
+                    self.missions.finish_regression(cp,self._mission_policy(),permitted=False)
+            except (OSError,sqlite3.Error,ValueError) as exc:
+                LOG.warning('Regression observation not recorded (%s); no replay',type(exc).__name__)
+            finally:
+                self._native_worker_lock.release()
+
+    def _tick_regression(self):
+        if (self.missions is None or self.work is None or not self.config.mission_execution_enabled
+                or self.config.action_mode!='execute' or self.config.work_executor!='github'
+                or self._shutdown.is_set() or self.control.paused):
+            return
+        if self._mission_thread is not None and self._mission_thread.is_alive():
+            return
+        if not self._native_worker_lock.acquire(blocking=False):
+            return
+        launched=False
+        cp=None
+        generation=self.control.generation()
+        try:
+            if self.work.admission_snapshot().get("status") in ("queued","running"):
+                return
+            cp=self.control.admit(generation,lambda:self.missions.claim_regression(self._mission_policy(generation)))
+            if cp is None:
+                return
+            self._start_managed_thread(threading.Thread(target=self._run_regression,args=(cp,generation),
+                daemon=True,name="AgentRelayRegressionEvidence"))
+            launched=True
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            LOG.warning('Regression observation deferred (%s)',type(exc).__name__)
+        finally:
+            if not launched:
+                try:
+                    if cp is not None:
+                        self.missions.finish_regression(cp,self._mission_policy(),permitted=False)
+                finally:
+                    self._native_worker_lock.release()
+
     def _tick_accumulated_review(self) -> None:
         if (self.missions is None or self.mission_cognition is None
                 or not self.config.mission_execution_enabled or self._shutdown.is_set() or self.control.paused):
@@ -3972,6 +4038,7 @@ class AgentRelay:
                 self._tick_mission_cognition()
                 self._tick_mission_admission()
                 self._tick_mission_dispatch()
+                self._tick_regression()
                 self._tick_mission_review()
                 self._tick_mission_recovery()
                 self._tick_continuation_preview()

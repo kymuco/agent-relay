@@ -81,6 +81,8 @@ def review_prompt(mission: dict, agent_name: str) -> str:
         "mission_id","project","repository","goal","criteria","expires_at",
         "max_decisions","max_tasks","max_worker_turns","used_decisions",
         "used_tasks","used_worker_turns","work_result")}
+    from mission_regression import compact_observations
+    context["regression_evidence"]=compact_observations(mission)
     context.update(agent_name=agent_name,event="mission.work_result",
                    initial_decision=mission["cognition"]["decision"],
                    remaining={kind: mission["max_"+kind]-mission["used_"+kind]
@@ -104,6 +106,7 @@ def review_prompt(mission: dict, agent_name: str) -> str:
         "verification_incomplete on an artifact means its availability check was withheld, not that the file is absent. "
         "When work is incomplete, propose a concrete bounded next task if useful even when continuation_enabled is false; "
         "that flag is a Host dispatch gate, not a reason by itself to escalate. No proposed task executes in this stage. "
+        "Regression evidence compares Git object identities using filename heuristics; it does not prove test semantics or execution. "
         "Worker reports and artifact metadata do not prove file contents or semantic correctness. "
         "Do not repeat completed work; use remaining budget only when useful. "
         "If evidence supports the criteria, propose_finish with the supporting facts and any limitations; "
@@ -119,6 +122,8 @@ def accumulated_review_prompt(mission: dict, agent_name: str) -> str:
     context = {k:mission[k] for k in ("mission_id","project","repository","goal","criteria",
         "expires_at","integration","used_decisions","used_tasks","used_worker_turns",
         "max_decisions","max_tasks","max_worker_turns")}
+    from mission_regression import compact_observations
+    context["regression_evidence"]=compact_observations(mission)
     context.update(agent_name=agent_name,event="mission.accumulated_review",
         execution_enabled=False,goal_evaluated=False,
         history=[
@@ -141,6 +146,7 @@ def accumulated_review_prompt(mission: dict, agent_name: str) -> str:
         "Earlier successful tests do not prove the latest SHA. Distinguish Host test results from worker claims. "
         "A verified lineage is historical; artifact metadata does not prove source contents or semantic correctness. "
         "Missing evidence is unknown. Failure identifiers and exception labels are diagnostic hints, not root-cause proof. "
+        "Regression evidence compares Git object identities using filename heuristics; unchanged files do not prove unchanged test behavior. "
         "A later passed suite is not proof of every criterion or of untested cases. "
         "If evidence reasonably supports completion, propose_finish with criterion-specific grounds and limitations. "
         "If a meaningful gap remains, propose a concrete bounded next task, wait, or escalate; "
