@@ -29,11 +29,12 @@ from mission_ledger import ledger_counts, ledger_status
 from mission_post_commit import post_commit_status
 from mission_regression import observe as observe_regression, regression_status
 from mission_verification import verification_status
-from mission_snapshot import observe as observe_snapshot, snapshot_status
+from mission_snapshot import observe as observe_snapshot, snapshot_status, read_head as completion_read_head
 from mission_manifest import manifest_status
 from mission_goal_evaluation import contract_status as goal_contract_status, evaluation_status as goal_evaluation_status
 from mission_goal_state import goal_candidate
 from mission_completion import local_preview as completion_local_preview, observe_preview as observe_completion, completion_status
+from mission_finish import completion_report, AUTO_COMPLETION
 from mission_admission import AdmissionFacts
 from local_codex import (WorkState, parse_projects, parse_work_command,
                          parse_orchestrator_decision, work_prompt)
@@ -683,6 +684,7 @@ class AgentRelay:
             self.missions.recover_regression()
             self.missions.recover_snapshot()
             self.missions.recover_goal_evaluation(enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
+            self.missions.recover_completion()
             self.missions.recover_accumulated_reviews(enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
         self.work_repos = (parse_repositories(config.work_repos)
                            if config.work_enabled and config.work_executor == 'github' else {})
@@ -1678,8 +1680,9 @@ class AgentRelay:
         try:
             if self.missions is None:
                 reply = 'Миссии отключены.'
-            elif verb in ('start', 'start-admission', 'start-execute', 'start-execute-review', 'start-integrate', 'start-autonomous'):
-                autonomous = verb == 'start-autonomous'
+            elif verb in ('start', 'start-admission', 'start-execute', 'start-execute-review', 'start-integrate', 'start-autonomous', 'start-autonomous-complete'):
+                auto_completion = verb == 'start-autonomous-complete'
+                autonomous = verb == 'start-autonomous' or auto_completion
                 integrate = verb == 'start-integrate' or autonomous
                 review = verb == 'start-execute-review' or integrate
                 execute = verb in ('start-execute', 'start-execute-review') or integrate
@@ -1697,7 +1700,7 @@ class AgentRelay:
                     arm_cognition=self.config.mission_cognition_enabled is True,
                     admission_preview=preview, execution_grant=execute, arm_review=review,
                     integration=integrate, format_recovery=self.config.mission_cognition_enabled is True,
-                    autonomous=autonomous))
+                    autonomous=autonomous,auto_completion=auto_completion))
                 reply = ('Миссия не создана: ассистент остановлен или поколение изменилось.' if mission is None else
                          'Миссия сохранена: ' + mission['mission_id'] + '\nПроект: ' + mission['project'] +
                          ('\nПервый когнитивный ход ожидает запуска.'
@@ -1710,6 +1713,8 @@ class AgentRelay:
                         reply += '\nВетка миссии (запланирована): ' + mission['integration']['branch']
                     if autonomous:
                         reply += '\nАвтономное разрешение: bounded_sequential. Последующие задачи и накопительные оценки запускаются автоматически в пределах бюджета.'
+                    if auto_completion:
+                        reply += '\nДополнительно разрешены одна оценка цели и завершение после полной проверки Host в пределах исходного срока и бюджета.'
                 elif mission and preview:
                     reply += '\nNA-07.5.1: предварительная проверка допуска, без исполнения.'
             elif verb == 'review':
@@ -1797,6 +1802,16 @@ class AgentRelay:
                     message_id=message['message_id'],policy=self._mission_policy(generation)))
                 reply=('Разрешена одна повторная проверка существующего SHA, без Developer и нового коммита.'
                        if armed else 'Восстановление не допущено: проверьте исходное разрешение, SHA, историю и план проверки.')
+            elif verb == 'complete':
+                if not re.fullmatch(r'[0-9a-f]{32}',argument.strip()):
+                    raise MissionRejected('completion_requires_exact_mission_id')
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                reply=self._start_mission_completion(generation,mode='manual',mission_id=argument.strip(),
+                    owner_user_id=sender['id'],message_id=message['message_id'])
+                if reply is None:
+                    return True
+            elif verb == 'completion' and not argument:
+                reply=completion_report(self.missions.latest(self._mission_policy()))
             elif verb == 'completion-preview' and not argument:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 reply=self._start_completion_preview(sender['id'],message['message_id'],generation)
@@ -2004,13 +2019,15 @@ class AgentRelay:
                         reply += '\nНакопительная оценка ожидает допуска.'
                     else:
                         reply += '\nСледующая когнитивная оценка и третья задача пока не разрешены.'
+                if mission and mission.get('completion'):
+                    reply=completion_report(mission)
             elif verb == 'revoke':
                 changed = self.missions.revoke(argument.strip(), owner_user_id=sender['id'],
                                                policy=self._mission_policy())
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · goal-contract · evaluate-goal · goal-evaluation · completion-preview · manifest · snapshot · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · goal-contract · evaluate-goal · goal-evaluation · completion-preview · complete <mission_id> · completion · manifest · snapshot · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -4144,6 +4161,88 @@ class AgentRelay:
             if not launched:
                 self._native_worker_lock.release()
 
+    def _run_mission_completion(self,req,generation):
+        mid=req["mission_id"]
+        def idle():
+            return self.work.admission_snapshot().get("status") not in ("queued","running")
+        def permitted():
+            return (self._run_permitted(generation) and self.missions.completion_claim_live(
+                req,self._mission_policy(generation),idle=idle()))
+        result=None
+        try:
+            cp=req["identity"]
+            head=completion_read_head(cp["repository"],cp["branch"],permitted=permitted) if permitted() else None
+            stamp=int(self.missions.clock())
+            if self._run_permitted(generation):
+                result=self.control.admit(generation,lambda:self.missions.finish_completion(
+                    req,self._mission_policy(generation),idle=idle(),head=head,observed_at=stamp))
+            if result is None:
+                result=self.missions.finish_completion(req,self._mission_policy(),idle=False,permitted=False)
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            LOG.warning("Completion attempt unavailable (%s); no replay",type(exc).__name__)
+            try:
+                result=self.missions.finish_completion(req,self._mission_policy(),idle=False,permitted=False)
+            except (OSError,sqlite3.Error,ValueError,RuntimeError):
+                pass
+        finally:
+            self._native_worker_lock.release()
+        if result is None:
+            reply="Mission Completion · attempt not confirmed · "+mid
+        else:
+            LOG.info("NA-07.7.4 · completion %s · %s · no execution",result["state"],result["reason"])
+            reply="Mission Completion · "+result["state"]+" · "+result["reason"]+"\nMission: "+mid
+            if result["state"]=="completed":
+                reply+="\nHEAD: "+req["identity"]["head_sha"]+"\nCompletion digest: "+result["completion_sha256"]
+                reply+="\nИтоговый отчёт: /mission@"+self.bot_username+" completion"
+        if not self._shutdown.is_set():
+            try:
+                self.api.call("sendMessage",{"chat_id":self.config.chat_id,"text":reply[:3900],
+                    "reply_parameters":{"message_id":req["message_id"],"allow_sending_without_reply":True}})
+            except Exception as exc:
+                LOG.warning("Completion response unavailable (%s); no replay",type(exc).__name__)
+
+    def _start_mission_completion(self,generation,*,mode,mission_id=None,owner_user_id=None,message_id=None):
+        if not self._run_permitted(generation):
+            return "Mission Completion · blocked · control_not_live"
+        if self.work is None or self.config.action_mode!='execute' or self.config.work_executor!='github':
+            return "Mission Completion · blocked · executor_not_enabled"
+        if self._mission_thread is not None and self._mission_thread.is_alive():
+            return "Mission Completion · blocked · cognition_busy"
+        if not self._native_worker_lock.acquire(blocking=False):
+            return "Mission Completion · blocked · executor_busy"
+        req=None
+        launched=False
+        try:
+            req=self.control.admit(generation,lambda:self.missions.claim_completion(
+                self._mission_policy(generation),idle=self.work.admission_snapshot().get("status") not in ("queued","running"),
+                mode=mode,mission_id=mission_id,owner_user_id=owner_user_id,message_id=message_id))
+            if req is None:
+                return "Mission Completion · blocked · admission_not_ready_or_already_claimed"
+            self._mission_thread=threading.Thread(target=self._run_mission_completion,args=(req,generation),
+                daemon=True,name="AgentRelayMissionCompletion")
+            self._start_managed_thread(self._mission_thread)
+            launched=True
+            return None
+        finally:
+            if not launched:
+                try:
+                    if req is not None:
+                        self.missions.finish_completion(req,self._mission_policy(),idle=False,permitted=False)
+                finally:
+                    self._native_worker_lock.release()
+
+    def _tick_mission_completion(self):
+        if self.missions is None or self.work is None or not self.config.mission_execution_enabled:
+            return
+        try:
+            m=self.missions.latest(self._mission_policy())
+            if (not m or m.get("status")!="active" or m.get("completion_policy")!=AUTO_COMPLETION
+                    or m.get("completion_attempt") or (m.get("goal_evaluation") or {}).get("state")!="observed"):
+                return
+            self._start_mission_completion(self.control.generation(),mode="automatic")
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            LOG.warning("Automatic completion deferred (%s)",type(exc).__name__)
+
     def _collect_mission_results(self) -> None:
         if self.missions is None or self.work is None:
             return
@@ -4250,6 +4349,7 @@ class AgentRelay:
                 self._tick_second_task()
                 self._tick_accumulated_review()
                 self._tick_goal_evaluation()
+                self._tick_mission_completion()
                 updates = self.api.call('getUpdates', {
                     'offset': self.cursor.offset,
                     'timeout': 30,

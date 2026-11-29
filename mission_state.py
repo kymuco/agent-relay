@@ -18,6 +18,9 @@ from mission_admission import AdmissionFacts, evaluate_admission
 from mission_results import bind_result
 from mission_cognition import FORMAT_CODES, FAILURE_CODES
 from mission_goal_state import initialize_goal, read_goal, goal_candidate
+from mission_finish import (AUTO_COMPLETION, MANUAL_SECONDS, REMOTE_MAX_AGE,
+                            initialize_completion, read_completion, read_completion_attempt,
+                            finish_candidate, record_body as completion_record_body)
 from mission_goal_evaluation import GoalEvaluationError, parse_evaluation
 from mission_continuation import checkpoint, remaining, evaluate_continuation
 from mission_accumulated import accumulated_checkpoint
@@ -95,7 +98,7 @@ class MissionStore:
                 mission_id TEXT NOT NULL UNIQUE,
                 chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
                 grant_body TEXT NOT NULL,
-                status TEXT NOT NULL CHECK(status IN ('active','revoked','expired','invalidated')),
+                status TEXT NOT NULL CHECK(status IN ('active','revoked','expired','invalidated','completed')),
                 ended_at INTEGER, end_reason TEXT,
                 UNIQUE(chat_id, message_id))""")
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_active_mission
@@ -173,6 +176,7 @@ class MissionStore:
             initialize_regression(db)
             initialize_snapshot(db)
             initialize_goal(db)
+            initialize_completion(db)
 
     @staticmethod
     def _row(row):
@@ -215,8 +219,11 @@ class MissionStore:
                policy: MissionPolicy, arm_cognition: bool = False,
                admission_preview: bool = False, execution_grant: bool = False,
                arm_review: bool = False, integration: bool = False,
-               format_recovery: bool = False, autonomous: bool = False) -> dict:
+               format_recovery: bool = False, autonomous: bool = False,
+               auto_completion: bool = False) -> dict:
         request.validate()
+        if type(auto_completion) is not bool or (auto_completion and not autonomous):
+            raise MissionRejected("completion_requires_autonomous_grant")
         if type(autonomous) is not bool:
             raise MissionRejected("invalid_autonomous_flag")
         if autonomous and not (integration and arm_review and execution_grant
@@ -259,6 +266,8 @@ class MissionStore:
                 raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM mission_goal_evaluations WHERE chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
                 raise MissionRejected("source_already_used")
+            if db.execute("SELECT 1 FROM mission_completion_attempts WHERE chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
+                raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM missions WHERE status='active'").fetchone():
                 raise MissionRejected("mission_already_active")
             grant = {
@@ -283,6 +292,8 @@ class MissionStore:
                                                 + "/mission-" + grant["mission_id"])
             if autonomous:
                 grant["autonomous_grant"] = dict(AUTONOMOUS_GRANT)
+            if auto_completion:
+                grant["completion_policy"] = dict(AUTO_COMPLETION)
             body = json.dumps(grant, ensure_ascii=False, sort_keys=True)
             db.execute("""INSERT INTO missions(mission_id, chat_id, message_id, grant_body, status)
                           VALUES (?, ?, ?, ?, 'active')""",
@@ -450,6 +461,14 @@ class MissionStore:
                 mission["goal_evaluation"]=goal_eval
                 mission["goal_evaluation_used_decisions"]=int(goal_eval["claimed_at"] is not None)
                 mission["used_decisions"]+=mission["goal_evaluation_used_decisions"]
+            completion=read_completion(db,mission["mission_id"])
+            if bool(completion)!=(mission["status"]=="completed"):
+                raise ValueError("completion lifecycle mismatch")
+            if completion:
+                mission["completion"]=completion
+            attempt=read_completion_attempt(db,mission["mission_id"])
+            if attempt:
+                mission["completion_attempt"]=attempt
             post_commits = read_post_commits(db,mission["mission_id"])
             if post_commits:
                 mission["post_commits"] = post_commits
@@ -467,6 +486,131 @@ class MissionStore:
                         evidence=json.loads(evidence) if evidence else None))
         return mission
 
+    def _completion_latest(self,db):
+        row=db.execute("SELECT grant_body,status,ended_at,end_reason FROM missions ORDER BY seq DESC LIMIT 1").fetchone()
+        return row,self._with_cognition(db,self._row(row))
+
+    def claim_completion(self,policy,*,idle,mode="manual",mission_id=None,owner_user_id=None,message_id=None):
+        """Persist a one-shot claim before network I/O; never renew development."""
+        if mode not in ("manual","automatic") or idle is not True:
+            return None
+        if mode=="manual" and (not isinstance(mission_id,str) or not re.fullmatch(r"[0-9a-f]{32}",mission_id)
+                or type(owner_user_id) is not int or type(message_id) is not int or message_id<=0):
+            return None
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            row,m=self._completion_latest(db)
+            if not m:
+                return None
+            previous=m.get("completion_attempt") or {}
+            if previous.get("state")=="claimed":
+                return None
+            if mode=="automatic":
+                if previous or m.get("completion_policy")!=AUTO_COMPLETION:
+                    return None
+                mission_id,owner_user_id,message_id=m["mission_id"],m["owner_user_id"],m["message_id"]
+            elif m["mission_id"]!=mission_id or m["owner_user_id"]!=owner_user_id:
+                return None
+            p=finish_candidate(m,policy,owner=owner_user_id,mode=mode,idle=idle,now=now)
+            if p is None:
+                return None
+            if mode=="manual":
+                for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview",
+                              "mission_second_task","mission_renewals","mission_accumulated_reviews",
+                              "mission_verification_recovery","mission_goal_evaluations","mission_completion_attempts"):
+                    if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
+                                  (policy.chat_id,message_id)).fetchone():
+                        return None
+            deadline=now+MANUAL_SECONDS
+            if mode=="automatic":
+                deadline=min(deadline,m["expires_at"])
+            req=dict(schema_version=1,attempt_id=uuid.uuid4().hex,mission_id=mission_id,
+                owner_user_id=owner_user_id,chat_id=policy.chat_id,message_id=message_id,
+                mode=mode,authorized_at=now,deadline=deadline,identity=p["identity"],
+                grant_body_sha256=checkpoint_digest(json.loads(row[0])),
+                source_status=m["status"],source_ended_at=m.get("ended_at"),source_end_reason=m.get("end_reason"))
+            if db.execute("""INSERT OR IGNORE INTO mission_completion_attempts
+                (attempt_id,mission_id,chat_id,message_id,mode,request_body,request_sha256,state)
+                VALUES (?,?,?,?,?,?,?,'claimed')""",(req["attempt_id"],mission_id,policy.chat_id,message_id,
+                mode,json.dumps(req,ensure_ascii=False,sort_keys=True),checkpoint_digest(req))).rowcount!=1:
+                return None
+            return req
+
+    def _completion_current(self,db,req,policy,now,idle):
+        row,m=self._completion_latest(db)
+        if (not m or m["mission_id"]!=req["mission_id"]
+                or m["status"]!=req["source_status"] or m.get("ended_at")!=req["source_ended_at"]
+                or m.get("end_reason")!=req["source_end_reason"]
+                or not req["authorized_at"]<=now<req["deadline"]
+                or checkpoint_digest(json.loads(row[0]))!=req["grant_body_sha256"]):
+            return None,None
+        a=m.get("completion_attempt") or {}
+        if a.get("state")!="claimed" or a.get("request")!=req:
+            return None,None
+        p=finish_candidate(m,policy,owner=req["owner_user_id"],mode=req["mode"],idle=idle,now=now)
+        if not p or p["identity"]!=req["identity"]:
+            return None,None
+        return m,p
+
+    def completion_claim_live(self,req,policy,*,idle):
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            m,p=self._completion_current(db,req,policy,now,idle)
+            return p is not None
+
+    def finish_completion(self,req,policy,*,idle,head=None,observed_at=None,permitted=True):
+        """Commit the report and lifecycle together, or persist only a blocked attempt."""
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            attempt=db.execute("""SELECT request_body,request_sha256,state FROM mission_completion_attempts
+                WHERE attempt_id=?""",(req["attempt_id"],)).fetchone()
+            if not attempt or attempt[2]!="claimed":
+                return None
+            if json.loads(attempt[0])!=req or attempt[1]!=checkpoint_digest(req):
+                raise ValueError("completion claim identity mismatch")
+            m,p=self._completion_current(db,req,policy,now,idle) if permitted is True else (None,None)
+            reason=None
+            if not p:
+                reason="grant_or_checkpoint_changed"
+            elif head is None:
+                reason="remote_head_unavailable"
+            elif head!=req["identity"]["head_sha"]:
+                reason="remote_head_mismatch"
+            elif (type(observed_at) is not int or not req["authorized_at"]<=observed_at<=now
+                  or now-observed_at>REMOTE_MAX_AGE):
+                reason="remote_observation_stale"
+            if reason:
+                db.execute("""UPDATE mission_completion_attempts SET state='blocked',ended_at=?,reason=?
+                    WHERE attempt_id=? AND state='claimed'""",(now,reason,req["attempt_id"]))
+                return dict(state="blocked",reason=reason)
+            record=completion_record_body(m,req,p,head=head,observed_at=observed_at,now=now)
+            checksum=checkpoint_digest(record)
+            db.execute("INSERT INTO mission_completion_records VALUES (?,?,?)",
+                (m["mission_id"],json.dumps(record,ensure_ascii=False,sort_keys=True),checksum))
+            if db.execute("""UPDATE missions SET status='completed',ended_at=?,end_reason='host_admitted_completion'
+                WHERE mission_id=? AND status=?""",(now,m["mission_id"],req["source_status"])).rowcount!=1:
+                raise ValueError("completion lifecycle changed")
+            if db.execute("""UPDATE mission_completion_attempts SET state='completed',ended_at=?,reason='host_admitted_completion'
+                WHERE attempt_id=? AND state='claimed'""",(now,req["attempt_id"])).rowcount!=1:
+                raise ValueError("completion claim changed")
+            return dict(state="completed",reason="host_admitted_completion",completion_sha256=checksum)
+
+    def recover_completion(self):
+        """A network observation lost to a restart is never replayed automatically."""
+        with closing(self.journal._connect()) as db,db:
+            self.journal._check_identity(db)
+            db.execute("""UPDATE mission_completion_attempts SET state='interrupted',ended_at=?,reason='restart_after_claim'
+                WHERE state='claimed'""",(int(self.clock()),))
+
     def arm_goal_evaluation(self, *, owner_user_id, message_id, policy):
         if type(owner_user_id) is not int or type(message_id) is not int or message_id<=0:
             return False
@@ -481,7 +625,8 @@ class MissionStore:
                 return False
             for table in ("missions","mission_reviews","mission_cognition_recovery",
                           "mission_continuation_preview","mission_second_task","mission_renewals",
-                          "mission_accumulated_reviews","mission_verification_recovery","mission_goal_evaluations"):
+                          "mission_accumulated_reviews","mission_verification_recovery","mission_goal_evaluations",
+                          "mission_completion_attempts"):
                 if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                               (policy.chat_id,message_id)).fetchone():
                     return False
@@ -499,6 +644,16 @@ class MissionStore:
             mission=self._with_cognition(db,self._row(db.execute(
                 "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
             a=(mission or {}).get("goal_evaluation") or {}
+            if not a and (mission or {}).get("completion_policy")==AUTO_COMPLETION:
+                cp=goal_candidate(mission,policy)
+                if cp is None:
+                    return None
+                if db.execute("""INSERT OR IGNORE INTO mission_goal_evaluations
+                    (mission_id,chat_id,message_id,owner_user_id,request_body,request_sha256,state)
+                    VALUES (?,?,?,?,?,?,'ready')""",(cp["mission_id"],mission["chat_id"],mission["message_id"],
+                    mission["owner_user_id"],json.dumps(cp,ensure_ascii=False,sort_keys=True),checkpoint_digest(cp))).rowcount!=1:
+                    return None
+                a={"state":"ready","request":cp}
             if a.get("state")!="ready":
                 return None
             if goal_candidate(mission,policy)!=a["request"]:

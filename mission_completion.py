@@ -11,7 +11,7 @@ from mission_snapshot import read_head
 from mission_regression import sha
 
 
-def local_preview(mission,policy,*,owner_user_id,idle,now):
+def local_preview(mission,policy,*,owner_user_id,idle,now,completion_only=False):
     """Revalidate the saved assessment; do not trust stored counts or flags alone."""
     checks={}
     def check(key,ok):
@@ -23,18 +23,26 @@ def local_preview(mission,policy,*,owner_user_id,idle,now):
     request=a.get("request") or {}
     owner=check("owner",bool(m and owner_user_id==m.get("owner_user_id")
                            and owner_user_id in policy.owners))
-    live=check("live_grant",bool(m and m.get("status")=="active"
+    expired=bool(completion_only and m.get("status")=="expired"
+        and m.get("end_reason")=="deadline_reached"
+        and type(m.get("ended_at")) is int and m["ended_at"]>=m.get("expires_at",now+1)
+        and m["ended_at"]<=now and m.get("expires_at",now+1)<=now)
+    live=check("live_grant",bool(m and (m.get("status")=="active" or expired)
         and policy.execution_enabled and m.get("generation")==policy.generation
         and m.get("chat_id")==policy.chat_id and policy.projects.get(m.get("project"))==m.get("repository")
-        and m.get("created_at",now+1)<=now<m.get("expires_at",now)))
+        and m.get("created_at",now+1)<=now
+        and (expired or now<m.get("expires_at",now))))
     check("executor_idle",idle is True)
     # No new model call, grant change or replay. This is the same admission
     # identity as the completed evaluation, including its charged decision.
-    cp=goal_candidate(m,policy,claimed=True) if owner and live else None
+    # Structural revalidation only: never reactivate the expired grant.
+    structural={**m,"status":"active"} if expired else m
+    cp=goal_candidate(structural,policy,claimed=True) if owner and live else None
     check("verified_stopping_checkpoint",cp is not None)
     bound=check("evaluation_identity",bool(cp and a.get("state")=="observed"
         and a.get("claimed_at") is not None and a.get("ended_at") is not None
-        and a.get("claimed_at")<=a.get("ended_at")<=now
+        and m["created_at"]<=a["claimed_at"]<=a["ended_at"]<=now
+        and a["ended_at"]<m["expires_at"]
         and m.get("goal_evaluation_used_decisions")==1 and request==cp and r))
     normalized=None
     if bound:

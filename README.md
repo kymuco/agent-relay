@@ -1823,3 +1823,10 @@ from formal authority: every preview remains blocked for formal finish in this
 stage, including with a matched HEAD. No budget debit, CWA, Developer, write,
 completion grant, or lifecycle transition. The preview is not persisted or
 reusable as a ticket; repeat commands explicitly request new observations.
+
+### NA-07.7.4 — Durable Mission Completion
+
+- `/mission@ragnacobot complete <mission_id>`: explicit original-owner completion-only authorization for the latest mission. A 120-second claim is bound to the exact original grant, evaluation, manifest, checkpoint and generation. A mission expired by deadline can be completed only if its evaluation was durably observed before expiry, scope and owner are unchanged, and fresh HEAD and all gates pass. No development grant is extended or reactivated. Revoked/invalidated missions are not eligible.
+- `/mission@ragnacobot completion`: saved completion summary. `status` also reports the durable completion. `completion-preview` remains non-authorizing.
+- `/mission@ragnacobot start-autonomous-complete` (same arguments as start-autonomous): explicit original opt-in to one automatic goal evaluation and automatic completion, within original mission budgets and deadline. Existing start-autonomous behavior remains unchanged.
+- Claim before network I/O, one bounded remote HEAD read, revalidation under control and SQLite transaction, immutable completion record plus lifecycle transition to completed in that transaction. No replay after interruption, no extra worker/commit, no merge or semantic certification. Remote observation is not an atomic lock against third-party branch writes.
