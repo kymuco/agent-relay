@@ -1731,3 +1731,17 @@ is backfilled by subsequent ticks. No model or worker budget is charged.
 Observation does not gate execution on semantic test preservation; cognition
 receives compact exact-SHA counts and digest. No live HEAD assertion.
 Read-only command: /mission@ragnacobot regression [task number].
+
+### NA-07.6.5.2 — Verification & Artifact Continuity
+
+Read-only projection of the persisted mission ledger, including original terminal
+results and distinct verification recovery overlays. Existing exact-SHA validators
+bind local execution, CI, verification plan and artifact metadata to each result.
+Historical checks remain historical; missing or mismatched records are unknown.
+Required repository artifact locators are tracked across successive tasks, without
+carrying their old availability onto a new SHA. Local and Actions artifacts remain
+attempt-specific. Recovery attempts retain their state and evidence digest without
+promoting failed attempts. No new SQLite state, tests, worker calls or network reads
+are needed to render the history. No fresh download, rehash, live availability or
+HEAD assertion; this is metadata continuity, not content or semantic validation.
+Read-only command: /mission@ragnacobot verification [task number].

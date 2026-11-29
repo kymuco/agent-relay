@@ -83,6 +83,8 @@ def review_prompt(mission: dict, agent_name: str) -> str:
         "used_tasks","used_worker_turns","work_result")}
     from mission_regression import compact_observations
     context["regression_evidence"]=compact_observations(mission)
+    from mission_verification import compact_verification
+    context["verification_continuity"]=compact_verification(mission)
     context.update(agent_name=agent_name,event="mission.work_result",
                    initial_decision=mission["cognition"]["decision"],
                    remaining={kind: mission["max_"+kind]-mission["used_"+kind]
@@ -107,6 +109,8 @@ def review_prompt(mission: dict, agent_name: str) -> str:
         "When work is incomplete, propose a concrete bounded next task if useful even when continuation_enabled is false; "
         "that flag is a Host dispatch gate, not a reason by itself to escalate. No proposed task executes in this stage. "
         "Regression evidence compares Git object identities using filename heuristics; it does not prove test semantics or execution. "
+        "Verification continuity is a derived history of durable Host records, not a fresh test or artifact read. "
+        "Missing or mismatched evidence is unknown; historical failures and successes are SHA-specific. "
         "Worker reports and artifact metadata do not prove file contents or semantic correctness. "
         "Do not repeat completed work; use remaining budget only when useful. "
         "If evidence supports the criteria, propose_finish with the supporting facts and any limitations; "
@@ -124,6 +128,8 @@ def accumulated_review_prompt(mission: dict, agent_name: str) -> str:
         "max_decisions","max_tasks","max_worker_turns")}
     from mission_regression import compact_observations
     context["regression_evidence"]=compact_observations(mission)
+    from mission_verification import compact_verification
+    context["verification_continuity"]=compact_verification(mission)
     context.update(agent_name=agent_name,event="mission.accumulated_review",
         execution_enabled=False,goal_evaluated=False,
         history=[
