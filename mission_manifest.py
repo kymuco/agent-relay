@@ -132,6 +132,10 @@ def build_manifest(mission):
         v=latest["verification"]
         plan=v["plan"] or {}
         route=plan.get("route")
+        effective_local=last_v["observations"][-1]["local"]
+        if (route in ("local","hybrid") and plan.get("admission")=="admitted"
+                and effective_local and effective_local["preset"]!=plan.get("preset")):
+            issue(conflicts,"latest_local_preset_mismatch",latest["task_no"])
         if plan.get("admission")=="denied":
             issue(gaps,"latest_verification_denied",latest["task_no"])
         elif route in ("local","cloud","hybrid") and plan.get("admission")=="admitted":

@@ -87,16 +87,25 @@ class ManifestTests(unittest.TestCase):
 
     def test_historical_failures_not_latest_gaps(self):
         m=self.with_observations()
-        # Inject normalized exact-SHA local execution via the existing fixture
-        # envelope without claiming that this test ran a real suite.
         from verification_routing import admit_plan
-        for t,status in zip(m["task_ledger"],("passed","failed","passed")):
+        from mission_snapshot import candidate
+        for n,(t,status) in enumerate(zip(m["task_ledger"],("passed","failed","passed")),1):
             r=t["result"]["result"]
             sha=r["commit_sha"]
+            wid=f"bot-1-work-{n}-"+"a"*32
+            stamp="2026-01-01T00:00:00+00:00"
             r["verification"]=admit_plan(dict(route="local",preset="unittest",reason="fixture"),sha,
                 {"local_presets":["unittest"]})
+            r["workspace"]=dict(status="prepared",commit_sha=sha,workspace_id=wid,reason="",observed_at=stamp)
+            r["execution"]=dict(status=status,commit_sha=sha,workspace_id=wid,preset="unittest",
+                exit_code=0 if status=="passed" else 1,tests_run=14,elapsed_ms=1,observed_at=stamp)
+        # Synthetic records change the latest result digest: bind the fixture
+        # snapshot to that exact new result, as a fresh observation would do.
+        m["project_snapshots"][-1]["request"]=candidate(m)
         result=build_manifest(m)
-        latest_no=result["tasks"][-1]["task_no"]
-        self.assertTrue(all(x["task_no"]==latest_no for x in result["gaps"] if x["code"]=="latest_local_not_passed"))
+        self.assertEqual([t["verification"]["local_status"] for t in result["tasks"]],
+            ["passed","failed","passed"])
+        self.assertEqual(result["consistency"],"consistent")
+        self.assertEqual(result["coverage"],"observed")
         self.assertIn("latest_ci_unknown",result["limitations"])
-        self.assertNotIn("latest_ci_not_passed",[x["code"] for x in result["gaps"]])
+        self.assertEqual(result["gaps"],[])
