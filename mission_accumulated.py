@@ -4,6 +4,70 @@ from __future__ import annotations
 import re
 
 from mission_continuation import digest
+from mission_autonomous import AUTONOMOUS_GRANT, _verified_history
+
+
+def autonomous_accumulated_checkpoint(mission):
+    """Bind an automatic second result to the original immutable admission.
+
+    Ignore the latest review itself when hashing evidence, so claim/debit and
+    completion do not change the checkpoint. Never infer semantic completion.
+    """
+    if (not mission or mission.get("status")!="active"
+            or mission.get("autonomous_grant")!=AUTONOMOUS_GRANT
+            or mission.get("execution_grant") is not True
+            or mission.get("admission_preview") is not True
+            or mission.get("base_required") is not True
+            or mission.get("scope")!="isolated_branches_only"
+            or mission.get("merge_allowed") is not False
+            or mission.get("peer_delegation_allowed") is not False
+            or mission.get("renewal") or mission.get("continuation_preview")
+            or mission.get("integration_branch")!="agentrelay/"+mission["agent_id"]+"/mission-"+mission["mission_id"]):
+        return None
+    ledger=_verified_history(mission,require_latest_review=False)
+    if ledger is None or len(ledger)!=2:
+        return None
+    first,last=ledger
+    candidate=mission.get("autonomous_dispatch") or {}
+    second=mission.get("second_task") or {}
+    if (last.get("authority")!="autonomous_grant" or last.get("admission")!=candidate
+            or second.get("message_id")!=mission["message_id"]
+            or first.get("result")!=mission.get("work_result")
+            or last.get("result")!=second.get("result")
+            or candidate.get("schema_version")!=1
+            or candidate.get("outcome")!="eligible_preview"
+            or candidate.get("reason")!="requires_fresh_remote_and_dispatch_admission"
+            or candidate.get("execution_enabled") is not False or candidate.get("remote_checked") is not False
+            or candidate.get("task_no")!=2
+            or candidate.get("mission_id")!=mission["mission_id"]
+            or candidate.get("generation")!=mission["generation"]
+            or candidate.get("expires_at")!=mission["expires_at"]
+            or candidate.get("repository")!=mission["repository"]
+            or candidate.get("branch")!=last["branch"]
+            or candidate.get("base_sha")!=last["base_sha"]
+            or candidate.get("previous_event_id")!=first["event_id"]
+            or candidate.get("previous_work_id")!=first["work_id"]
+            or candidate.get("decision")!=last["decision"]
+            or candidate.get("grant_sha256")!=digest(mission["autonomous_grant"])
+            or candidate.get("history_sha256")!=digest([first])
+            or candidate.get("proposal_sha256")!=last["proposal_sha256"]):
+        return None
+    identity={k:v for k,v in candidate.items() if k not in (
+        "schema_version","outcome","reason","execution_enabled","remote_checked","proposal_sha256")}
+    if digest(identity)!=candidate["proposal_sha256"]:
+        return None
+    budget=candidate.get("budget") or {}
+    if (any(budget.get(k)!=mission[k] for k in ("max_tasks","max_worker_turns","max_decisions"))
+            or budget.get("used_tasks")!=1 or budget.get("used_worker_turns")!=1
+            or budget.get("used_decisions")!=mission["used_decisions"]-int(
+                (last.get("review") or {}).get("claimed_at") is not None)):
+        return None
+    history=[first,{**last,"review":None}]
+    return dict(mission_id=mission["mission_id"],generation=mission["generation"],
+        repository=mission["repository"],branch=last["branch"],event_id=last["event_id"],
+        work_id=last["work_id"],head_sha=last["result"]["commit_sha"],authority="autonomous_grant",
+        evidence_sha256=digest({"history":history,"integration":mission["integration"],
+            "grant":mission["autonomous_grant"],"goal":mission["goal"],"criteria":mission["criteria"]}))
 
 
 def accumulated_checkpoint(mission):
@@ -14,6 +78,8 @@ def accumulated_checkpoint(mission):
     """
     if not mission or mission.get("status") != "active" or mission.get("execution_grant") is not True:
         return None
+    if mission.get("autonomous_grant"):
+        return autonomous_accumulated_checkpoint(mission)
     i = mission.get("integration") or {}
     first = mission.get("work_result") or {}
     d = mission.get("dispatch") or {}

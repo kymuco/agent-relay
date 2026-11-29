@@ -436,7 +436,8 @@ class MissionStore:
                 "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=? AND status='active'",
                 (mission_id,)).fetchone()))
             cp = accumulated_checkpoint(mission)
-            if (not policy.execution_enabled or not cp or mission["owner_user_id"] != owner_user_id
+            if (not policy.execution_enabled or not cp or mission.get("autonomous_grant")
+                    or mission["owner_user_id"] != owner_user_id
                     or mission["used_decisions"] >= mission["max_decisions"]):
                 return False
             for table in ("missions","mission_reviews","mission_cognition_recovery",
@@ -459,7 +460,24 @@ class MissionStore:
             mission = self._with_cognition(db,self._row(db.execute(
                 "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
             attempt = (mission or {}).get("accumulated_review") or {}
-            if not policy.execution_enabled or attempt.get("state") != "ready":
+            if not policy.execution_enabled or not mission:
+                return None
+            if not attempt and mission.get("autonomous_grant")==AUTONOMOUS_GRANT:
+                cp=accumulated_checkpoint(mission)
+                if (not cp or cp.get("authority")!="autonomous_grant"
+                        or mission["used_decisions"]>=mission["max_decisions"]
+                        or any(r["state"] in ("ready","claimed") for r in mission.get("recoveries",[]))):
+                    return None
+                # Claim and debit directly in the same transaction. The original
+                # grant message is the source; no invented human amendment.
+                db.execute("""INSERT INTO mission_accumulated_reviews
+                    (mission_id,chat_id,message_id,owner_user_id,checkpoint_body,state,claimed_at)
+                    VALUES (?,?,?,?,?,'claimed',?)""",(mission["mission_id"],mission["chat_id"],
+                    mission["message_id"],mission["owner_user_id"],json.dumps(cp,ensure_ascii=False,sort_keys=True),now))
+                return self._with_cognition(db,self._row(db.execute(
+                    "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
+                    (mission["mission_id"],)).fetchone()))
+            if attempt.get("state") != "ready" or mission.get("autonomous_grant"):
                 return None
             if (accumulated_checkpoint(mission) != attempt["checkpoint"]
                     or mission["used_decisions"] >= mission["max_decisions"]):

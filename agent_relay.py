@@ -1696,7 +1696,7 @@ class AgentRelay:
                     if integrate:
                         reply += '\nВетка миссии (запланирована): ' + mission['integration']['branch']
                     if autonomous:
-                        reply += '\nАвтономное разрешение: bounded_sequential. Вторая задача запускается по сохранённому решению без дополнительной команды; дальнейший цикл пока отключён.'
+                        reply += '\nАвтономное разрешение: bounded_sequential. Вторая задача и её накопительная оценка запускаются автоматически; третья задача пока отключена.'
                 elif mission and preview:
                     reply += '\nNA-07.5.1: предварительная проверка допуска, без исполнения.'
             elif verb == 'review':
@@ -1798,7 +1798,7 @@ class AgentRelay:
                     if mission.get('renewal'):
                         reply += '\nРазрешение обновлено; исходный grant сохранён.'
                 if mission and mission.get('autonomous_grant'):
-                    reply += '\nAutonomous grant: bounded_sequential · автоматический второй запуск включён.'
+                    reply += '\nAutonomous grant: bounded_sequential · второй запуск и накопительная оценка автоматические.'
                     if mission.get('autonomous_dispatch'):
                         reply += '\nAutonomous dispatch: зарезервирован по исходному grant и первому review.'
                 if mission and mission.get('cognition'):
@@ -1878,7 +1878,7 @@ class AgentRelay:
                     decision = review.get('decision')
                     if decision:
                         reply += f"\nРешение после результата (не исполнено): {decision['action']}"
-                        if not mission.get('continuation_preview'):
+                        if not mission.get('continuation_preview') and not mission.get('autonomous_dispatch'):
                             reply += '\n' + decision['reason']
                             if decision['task']:
                                 reply += '\nСледующая предлагаемая задача: ' + decision['task']
@@ -1925,6 +1925,8 @@ class AgentRelay:
                         elif acc.get('reason'):
                             reply += '\nПричина: ' + acc['reason']
                         reply += '\nТретья задача и формальное завершение не разрешены.'
+                    elif mission.get('autonomous_dispatch'):
+                        reply += '\nНакопительная оценка ожидает допуска; третья задача пока не разрешена.'
                     else:
                         reply += '\nСледующая когнитивная оценка и третья задача пока не разрешены.'
             elif verb == 'revoke':
@@ -3628,7 +3630,10 @@ class AgentRelay:
                     mission['mission_id'],event_id,self._mission_policy(generation),
                     decision=decision,reason=reason))
                 if saved:
-                    LOG.info('NA-07.6.3.4.1 · accumulated review recorded (no execution)')
+                    if mission.get('autonomous_dispatch'):
+                        LOG.info('NA-07.6.3.4.4.2 · autonomous accumulated review recorded (no execution)')
+                    else:
+                        LOG.info('NA-07.6.3.4.1 · accumulated review recorded (no execution)')
                     return
             self.missions.finish_accumulated_review(mission['mission_id'],event_id,self._mission_policy(),
                 permitted=False)

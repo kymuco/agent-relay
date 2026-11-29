@@ -127,6 +127,8 @@ def accumulated_review_prompt(mission: dict, agent_name: str) -> str:
              "base_sha":t["base_sha"],"worker_attempts":t["worker_attempts"]}
             for t in mission["task_ledger"] if t["task_no"] in (1,2)],
         recoveries=mission.get("recoveries",[]),renewal=mission.get("renewal"),
+        autonomous_grant=mission.get("autonomous_grant"),
+        autonomous_dispatch=mission.get("autonomous_dispatch"),
         remaining={kind:mission["max_"+kind]-mission["used_"+kind]
                    for kind in ("decisions","tasks","worker_turns")})
     return (

@@ -1618,3 +1618,17 @@ The ledger exposes the autonomous proposal and source, without copying
 legacy results. Old non-autonomous grants retain the explicit workflow.
 Automatic second-result review, third and later tasks, grant renewal and
 formal completion remain disabled for autonomous missions in this stage.
+
+### NA-07.6.3.4.4.2 — Continuous Cognition (second result)
+
+An active bounded_sequential mission with a returned verified automatic
+second task now claims one accumulated review without an extra Telegram
+command. The original grant and immutable automatic admission are checked
+against the first reviewed result, second terminal result, exact lineage,
+budget and current Host policy. The checkpoint digest excludes only the
+latest review itself so claim/debit and completion do not change it.
+The original grant message is the source; no fabricated manual preview.
+The existing accumulated cognition lane, strict decision schema, generation
+fence and restart/no-replay semantics are reused. Legacy missions still
+require the explicit review-accumulated command. No third execution, formal
+finish, automatic retry or fresh remote verification is added here.

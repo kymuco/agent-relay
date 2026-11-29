@@ -32,8 +32,8 @@ def _sha(value, length=40):
     return isinstance(value,str) and re.fullmatch(r"[0-9a-f]{%d}" % length,value) is not None
 
 
-def _verified_history(mission):
-    """Exact, gap-free returned task sequence, including the latest review identity."""
+def _verified_history(mission, *, require_latest_review=True):
+    """Exact returned sequence; optionally exclude the pending latest review."""
     ledger=mission.get("task_ledger") or []
     integration=mission.get("integration") or {}
     proofs=integration.get("lineage") or []
@@ -81,11 +81,13 @@ def _verified_history(mission):
                 or proof["tree_sha"]==tree
                 or t.get("lineage")!={k:proof[k] for k in ("parent_sha","commit_sha","tree_sha","verified_at")}
                 or r.get("lineage")!={k:proof[k] for k in ("parent_sha","commit_sha","tree_sha","verified_at")}
-                or review.get("state")!="observed" or review.get("event_id")!=event):
+                or ((no<len(ledger) or require_latest_review)
+                    and (review.get("state")!="observed" or review.get("event_id")!=event))):
             return None
         try:
             decision=parse_decision(json.dumps(t.get("decision"),ensure_ascii=False))
-            parsed_review=parse_decision(json.dumps(review.get("decision"),ensure_ascii=False))
+            parsed_review=(parse_decision(json.dumps(review.get("decision"),ensure_ascii=False))
+                           if no<len(ledger) or require_latest_review else None)
         except (TypeError,ValueError):
             return None
         if decision["action"]!="propose_task" or decision["task"]!=t.get("task"):
