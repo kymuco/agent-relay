@@ -1809,3 +1809,17 @@ bounded failure diagnostics are now typed evidence; recorded decisions are not
 proof of their truth. No Developer, merge, new grant, or completion transition.
 Historical task admission accounting excludes the separate evaluation debit;
 total budget still includes it. Read result: /mission@ragnacobot goal-evaluation.
+
+### NA-07.7.3 — Completion Admission Preview
+
+Explicit owner-only /mission@ragnacobot completion-preview revalidates the live
+mission grant, stopping checkpoint, exact saved evaluation (reparse original
+schema and compare normalized result/digest), all criterion statuses, manifest
+consistency/coverage, and idle executor. If those checks pass, one bounded GitHub
+ref GET runs off the Telegram polling thread under the native worker lock; local
+identity and control are rechecked afterward. A changed or unavailable ref,
+expired grant or stale assessment fails closed. Technical readiness is separate
+from formal authority: every preview remains blocked for formal finish in this
+stage, including with a matched HEAD. No budget debit, CWA, Developer, write,
+completion grant, or lifecycle transition. The preview is not persisted or
+reusable as a ticket; repeat commands explicitly request new observations.

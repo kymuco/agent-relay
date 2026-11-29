@@ -33,6 +33,7 @@ from mission_snapshot import observe as observe_snapshot, snapshot_status
 from mission_manifest import manifest_status
 from mission_goal_evaluation import contract_status as goal_contract_status, evaluation_status as goal_evaluation_status
 from mission_goal_state import goal_candidate
+from mission_completion import local_preview as completion_local_preview, observe_preview as observe_completion, completion_status
 from mission_admission import AdmissionFacts
 from local_codex import (WorkState, parse_projects, parse_work_command,
                          parse_orchestrator_decision, work_prompt)
@@ -1796,6 +1797,11 @@ class AgentRelay:
                     message_id=message['message_id'],policy=self._mission_policy(generation)))
                 reply=('Разрешена одна повторная проверка существующего SHA, без Developer и нового коммита.'
                        if armed else 'Восстановление не допущено: проверьте исходное разрешение, SHA, историю и план проверки.')
+            elif verb == 'completion-preview' and not argument:
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                reply=self._start_completion_preview(sender['id'],message['message_id'],generation)
+                if reply is None:
+                    return True
             elif verb == 'evaluate-goal' and not argument:
                 if self.mission_cognition is None or not self.config.mission_execution_enabled:
                     raise MissionRejected('goal_evaluation_not_enabled')
@@ -2004,7 +2010,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · goal-contract · evaluate-goal · goal-evaluation · manifest · snapshot · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · goal-contract · evaluate-goal · goal-evaluation · completion-preview · manifest · snapshot · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -4092,6 +4098,51 @@ class AgentRelay:
                             self._mission_policy(),permitted=False)
                 finally:
                     self._native_worker_lock.release()
+
+    def _start_completion_preview(self,owner,message_id,generation):
+        """Explicit preview only; remote GET runs off the Telegram polling thread."""
+        if not self._run_permitted(generation):
+            return "Completion Admission Preview · blocked · control_not_live"
+        if self.work is None or self.config.action_mode!='execute' or self.config.work_executor!='github':
+            return "Completion Admission Preview · blocked · executor_not_enabled"
+        if self._mission_thread is not None and self._mission_thread.is_alive():
+            return "Completion Admission Preview · blocked · cognition_busy"
+        if not self._native_worker_lock.acquire(blocking=False):
+            return "Completion Admission Preview · blocked · executor_busy"
+        launched=False
+        def current():
+            policy=self._mission_policy(generation)
+            mission=self.missions.latest(policy)
+            idle=self.work.admission_snapshot().get("status") not in ("queued","running")
+            return completion_local_preview(mission,policy,owner_user_id=owner,idle=idle,now=int(time.time()))
+        def run(initial):
+            try:
+                result=observe_completion(initial,current=current,
+                    permitted=lambda:self._run_permitted(generation),clock=time.time)
+                reply=completion_status(result)
+                LOG.info("NA-07.7.3 · completion preview · %s · no execution",result["reason"])
+            except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+                LOG.warning("Completion preview unavailable (%s)",type(exc).__name__)
+                reply="Completion Admission Preview · blocked · observation_unavailable"
+            finally:
+                self._native_worker_lock.release()
+            if not self._shutdown.is_set():
+                try:
+                    self.api.call("sendMessage",{"chat_id":self.config.chat_id,"text":reply[:3900],
+                        "reply_parameters":{"message_id":message_id,"allow_sending_without_reply":True}})
+                except Exception as exc:
+                    LOG.warning("Completion preview response unavailable (%s); no replay",type(exc).__name__)
+        try:
+            initial=current()
+            if not initial["local_ready"]:
+                return completion_status(initial)
+            self._start_managed_thread(threading.Thread(target=run,args=(initial,),
+                daemon=True,name="AgentRelayCompletionPreview"))
+            launched=True
+            return None
+        finally:
+            if not launched:
+                self._native_worker_lock.release()
 
     def _collect_mission_results(self) -> None:
         if self.missions is None or self.work is None:
