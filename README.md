@@ -1689,3 +1689,26 @@ no reports or test results are reconstructed by guessing.
 Crash after checkpoint can leave verification incomplete; this stage
 does not resume it, issue Developer calls, widen grants, or modify the
 failed terminal record. Verification recovery is the next stage.
+
+### NA-07.6.3.4.4.4.3 — Verification Recovery (native local route)
+
+One verification-only attempt for the latest autonomous native task (3..30)
+with a failed/interrupted terminal event, preserved direct-child lineage and
+an admitted predecessor local preset. The exact history and proposal must
+match; only repository artifact declarations are supported. A durable
+post-commit report permits an automatic attempt; a legacy lineage-only task
+requires the original owner to name the exact mission, task and SHA and
+explicitly declare up to five additional required paths:
+    /mission@ragnacobot recover-verification <mission_id> <task_no> <sha> | path; path
+
+Host claims the attempt before network/test operations, rechecks remote HEAD,
+parent/tree, admits the original local preset, prepares a fresh exact-SHA
+workspace, runs tests and re-observes required artifacts. It checks remote
+identity again before success. Failure/interruption does not replay or advance
+the mission. A successful observation is stored separately, linked to the
+original terminal event (not a fabricated event), and overlays the effective
+ledger result. Original WorkState/event/native terminal rows remain unchanged.
+No new task/worker debit, Developer call, repository write or formal finish.
+The usual accumulated review can then claim one cognition turn.
+This stage does not support first/second task recovery, cloud/hybrid recovery,
+non-repository artifacts, retry after a claimed attempt, or expired grants.

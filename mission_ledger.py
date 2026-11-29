@@ -24,6 +24,14 @@ def initialize_task_ledger(db):
     db.execute("""CREATE TABLE IF NOT EXISTS mission_native_admissions (
         mission_id TEXT NOT NULL, task_no INTEGER NOT NULL CHECK(task_no BETWEEN 3 AND 30),
         candidate_body TEXT NOT NULL, PRIMARY KEY(mission_id,task_no))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS mission_verification_recovery (
+        mission_id TEXT NOT NULL, task_no INTEGER NOT NULL CHECK(task_no BETWEEN 3 AND 30),
+        recovery_id TEXT NOT NULL UNIQUE, chat_id INTEGER, message_id INTEGER,
+        request_body TEXT NOT NULL, request_sha256 TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('ready','claimed','observed','failed','interrupted','discarded')),
+        claimed_at INTEGER, ended_at INTEGER, reason TEXT,
+        evidence_body TEXT, effective_body TEXT, effective_sha256 TEXT,
+        PRIMARY KEY(mission_id,task_no), UNIQUE(chat_id,message_id))""")
     # IDs are (mission_id, task_no), not a mutable WorkState counter.
     db.execute("""CREATE TABLE IF NOT EXISTS mission_native_tasks (
         mission_id TEXT NOT NULL,
@@ -137,6 +145,21 @@ def read_task_ledger(db, mission_id: str) -> list[dict]:
             state=row["state"],task_charged=bool(row["charged"]),reserved_at=row["reserved_at"],
             work_id=row["work_id"],work_status=row["work_status"],event_id=row["event_id"],
             result=result,lineage=proof,review=review,worker_attempts=attempts.get(no,[])))
+    # Only an independently verified recovery may overlay a terminal result.
+    # The original event and native task row remain unchanged in storage.
+    from mission_continuation import digest
+    for no,body,checksum in db.execute("""SELECT task_no,effective_body,effective_sha256
+        FROM mission_verification_recovery WHERE mission_id=? AND state='observed'""",(mission_id,)):
+        effective=json.loads(body)
+        t=next((x for x in ledger if x["task_no"]==no),None)
+        if (not t or digest(effective)!=checksum
+                or effective.get("event_id")!=t["event_id"]
+                or effective.get("work_id")!=t["work_id"]
+                or effective.get("lineage")!=t["lineage"]
+                or (effective.get("recovery") or {}).get("original_terminal")!=t["result"]):
+            raise ValueError("invalid recovery overlay")
+        t.update(result=effective,state="returned",work_status="completed",
+                 recovery=effective["recovery"]["recovery_id"])
     return ledger
 
 
@@ -171,6 +194,8 @@ def ledger_status(ledger: list[dict], page: int = 1) -> str:
             lines.append(f"Local: {local['status']} · {local['tests_run']} · exit={local['exit_code']}")
         if ci:
             lines.append("CI: "+ci["status"])
+        if t.get("recovery"):
+            lines.append("Verification recovery: observed · original terminal preserved.")
         if proof and not result:
             lines.append("Lineage observed; terminal result not yet bound.")
     return "\n".join(lines)

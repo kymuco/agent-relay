@@ -101,14 +101,15 @@ def post_commit_status(mission, task_no=None):
     item=next((p for p in mission.get("post_commits",[])
                if p["checkpoint"]["task_no"]==no),None)
     result=task.get("result") or {}
+    original=(result.get("recovery") or {}).get("original_terminal") or result
     lines=[f"Post-commit · Task {no} · Work #{task['work_id'] or '-'}",
-           f"Terminal: {task['state']} / {task['work_status'] or '-'}"]
+           f"Terminal: {task['state']} / {original.get('work_status') or task['work_status'] or '-'}"]
     if proof:
         lines.append("Observed commit: "+proof["commit_sha"])
         lines.append("Parent: "+proof["parent_sha"])
     if not item:
         lines.append("Checkpoint: legacy_lineage_only" if proof else "Checkpoint: absent")
-        lines.append("Исходный отчёт не сохранён. Автоматическое восстановление отключено.")
+        lines.append("Исходный отчёт не сохранён. Требуется явное разрешение legacy recovery.")
     else:
         cp=item["checkpoint"]
         lines.append("Checkpoint: durable · "+item["checkpoint_sha256"])
@@ -124,5 +125,11 @@ def post_commit_status(mission, task_no=None):
             lines.append("Result: bound · "+task["work_status"])
         else:
             lines.append("Result: verification/result binding incomplete.")
+    for recovery in mission.get("verification_recoveries",[]):
+        if recovery["task_no"]==no:
+            lines.append("Verification recovery: "+recovery["state"]+" · "+(recovery["reason"] or "-"))
+            execution=(recovery.get("evidence") or {}).get("execution") or {}
+            if execution:
+                lines.append(f"Recovery tests: {execution['status']} · {execution['tests_run']} · exit={execution['exit_code']}")
     lines.append("Историческое наблюдение; удалённый HEAD не перепроверялся. Новых разрешений нет.")
     return "\n".join(lines)

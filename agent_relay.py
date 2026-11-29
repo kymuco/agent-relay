@@ -672,6 +672,7 @@ class AgentRelay:
             self.missions.recover_continuation_previews(enabled=config.mission_cognition_enabled and config.mission_execution_enabled)
             self.missions.recover_second_tasks(enabled=config.mission_execution_enabled)
             self.missions.recover_native_tasks()
+            self.missions.recover_verification_attempts()
             self.missions.recover_accumulated_reviews(enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
         self.work_repos = (parse_repositories(config.work_repos)
                            if config.work_enabled and config.work_executor == 'github' else {})
@@ -1772,6 +1773,20 @@ class AgentRelay:
                     if result.get('decision'):
                         reply += '\nПредложение: ' + result['decision']['task']
                     reply += '\nУдалённая ветка не перепроверялась. Исполнение не разрешено этим допуском.'
+            elif verb == 'recover-verification':
+                head,sep,tail=argument.partition('|')
+                parts=head.split()
+                paths=[p.strip() for p in tail.split(';')] if sep and tail.strip() else []
+                if (len(parts)!=3 or not re.fullmatch(r'[0-9a-f]{32}',parts[0])
+                        or not re.fullmatch(r'[1-9][0-9]?',parts[1])
+                        or not re.fullmatch(r'[0-9a-f]{40}',parts[2]) or len(paths)>5):
+                    raise MissionRejected('recover_verification_requires_mission_task_sha_and_optional_paths')
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                armed=self.control.admit(generation,lambda:self.missions.arm_verification_recovery(
+                    parts[0],int(parts[1]),parts[2],paths,owner_user_id=sender['id'],
+                    message_id=message['message_id'],policy=self._mission_policy(generation)))
+                reply=('Разрешена одна повторная проверка существующего SHA, без Developer и нового коммита.'
+                       if armed else 'Восстановление не допущено: проверьте исходное разрешение, SHA, историю и план проверки.')
             elif verb == 'post-commit':
                 if argument and not re.fullmatch(r'[1-9][0-9]?',argument.strip()):
                     raise MissionRejected('post_commit_requires_task_number')
@@ -1954,7 +1969,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · post-commit [номер задачи] · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -3715,6 +3730,124 @@ class AgentRelay:
         except (OSError,sqlite3.Error,ValueError) as exc:
             LOG.warning('NA-07.6.3.4.1 accumulated review unavailable (%s); no replay',type(exc).__name__)
 
+    def _run_verification_recovery(self, mission, generation):
+        attempt=mission["verification_recoveries"][-1]
+        cp=attempt["request"]
+        rid=attempt["recovery_id"]
+        mid,project,repo,branch,sha=(cp[k] for k in ("mission_id","project","repository","branch","commit_sha"))
+        def permitted():
+            if self._shutdown.is_set() or not self._run_permitted(generation):
+                return False
+            current=self.missions.latest(self._mission_policy(generation))
+            return bool(current and current["mission_id"]==mid and current["status"]=="active"
+                and any(a["recovery_id"]==rid and a["state"]=="claimed" and a["request"]==cp
+                        for a in current.get("verification_recoveries",[])))
+        evidence=None
+        reason="verification_failed"
+        saved=False
+        try:
+            source=self.work_projects[project]
+            def remote_matches():
+                if not permitted() or not verify_remote_branch(source,repo,branch,sha):
+                    return False
+                identity=read_commit_identity(repo,sha,permitted=permitted)
+                return bool(identity and identity.get("sha")==sha and identity.get("tree")==cp["tree_sha"]
+                    and identity.get("parents")==[cp["parent_sha"]] and permitted()
+                    and verify_remote_branch(source,repo,branch,sha))
+            reason="remote_mismatch"
+            if not remote_matches():
+                return
+            verification=admit_plan(cp["plan"],sha,self._verification_capabilities(project))
+            reason="verification_denied"
+            preset=self.local_tests.get(project)
+            if (verification["admission"]!="admitted" or verification["route"]!="local"
+                    or preset!=verification.get("preset") or self.workspace_root is None):
+                return
+            evidence=dict(developer_status="ready" if cp["source"]=="durable_checkpoint" else "report_unavailable",
+                delegation="direct",repository=repo,branch=branch,commit_sha=sha,remote_verified=True,
+                developer_summary=cp["developer_summary"][:2200],local_check="Verification-only recovery; original terminal preserved.",
+                verification=verification)
+            reason="workspace_unavailable"
+            workspace=prepare_workspace(source,self.workspace_root,repo,sha,bot_id=self.bot_id,
+                work_id=cp["work_id"],permitted=permitted)
+            evidence["workspace"]=workspace
+            if not workspace or workspace["status"]!="prepared" or not permitted():
+                return
+            reason="local_not_passed"
+            failure_output=[]
+            execution=run_local_tests(source,self.workspace_root,repo,sha,workspace,preset,
+                timeout=self.config.work_timeout_seconds,permitted=permitted,failure_output=failure_output)
+            evidence["execution"]=execution
+            if execution is None or not permitted():
+                return
+            if execution["status"]!="passed":
+                evidence["failure_evidence"]=build_failure_evidence(execution,workspace,sha,
+                    failure_output[-1] if failure_output else "")
+                return
+            reason="artifact_unavailable"
+            artifacts=register_artifacts(cp["artifacts"],repo,sha,enabled=project in self.artifact_projects,
+                verified_final=True,permitted=permitted,branch=branch,workspace=workspace,
+                execution=execution,mission_aggregate=True)
+            evidence["artifacts"]=artifacts
+            if artifacts is None or any(a["required"] and a["status"]!="available" for a in artifacts):
+                return
+            reason="remote_mismatch"
+            if not remote_matches():
+                return
+            saved=self.control.admit(generation,lambda:self.missions.finish_verification_recovery(
+                mid,rid,self._mission_policy(generation),evidence=evidence,remote_confirmed=True))
+            if saved:
+                LOG.info('NA-07.6.3.4.4.4.3 · verification recovered work #%s @ %s · tests=%s',
+                    cp["work_id"],sha,execution["tests_run"])
+        except Exception as exc:
+            reason="unexpected_error"
+            LOG.warning('Verification recovery failed (%s); no replay',type(exc).__name__)
+        finally:
+            try:
+                if not saved:
+                    # Never promote partial evidence after a failed final
+                    # remote check. Store only normalized failure observations.
+                    self.missions.finish_verification_recovery(mid,rid,self._mission_policy(),
+                        evidence=evidence,reason=reason,permitted=permitted(),remote_confirmed=False)
+            except Exception as exc:
+                LOG.warning('Verification recovery result unavailable (%s); no replay',type(exc).__name__)
+            finally:
+                self._native_worker_lock.release()
+
+    def _tick_verification_recovery(self):
+        if (self.missions is None or self.work is None or not self.config.mission_execution_enabled
+                or self.config.action_mode!='execute' or self.config.work_executor!='github'
+                or self._shutdown.is_set() or self.control.paused):
+            return
+        if self._mission_thread is not None and self._mission_thread.is_alive():
+            return
+        if not self._native_worker_lock.acquire(blocking=False):
+            return
+        launched=False
+        mission=None
+        generation=self.control.generation()
+        try:
+            if self.work.admission_snapshot() and self.work.admission_snapshot().get("status") in ("queued","running"):
+                return
+            mission=self.control.admit(generation,lambda:self.missions.claim_verification_recovery(
+                self._mission_policy(generation)))
+            if mission is None:
+                return
+            self._start_managed_thread(threading.Thread(target=self._run_verification_recovery,
+                args=(mission,generation),daemon=True,name="AgentRelayVerificationRecovery"))
+            launched=True
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            LOG.warning('Verification recovery deferred or interrupted (%s)',type(exc).__name__)
+        finally:
+            if not launched:
+                try:
+                    if mission is not None:
+                        self.missions.finish_verification_recovery(mission["mission_id"],
+                            mission["verification_recoveries"][-1]["recovery_id"],self._mission_policy(),
+                            permitted=False)
+                finally:
+                    self._native_worker_lock.release()
+
     def _tick_accumulated_review(self) -> None:
         if (self.missions is None or self.mission_cognition is None
                 or not self.config.mission_execution_enabled or self._shutdown.is_set() or self.control.paused):
@@ -3842,6 +3975,7 @@ class AgentRelay:
                 self._tick_mission_review()
                 self._tick_mission_recovery()
                 self._tick_continuation_preview()
+                self._tick_verification_recovery()
                 self._tick_second_task()
                 self._tick_accumulated_review()
                 updates = self.api.call('getUpdates', {

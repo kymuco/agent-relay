@@ -25,6 +25,7 @@ from mission_cognition import parse_decision
 from mission_post_commit import (initialize_post_commit, build_checkpoint, read_post_commits,
                                  STAGES, ERROR_TYPES)
 from mission_continuation import digest as checkpoint_digest
+from mission_verification_recovery import candidate as verification_recovery_candidate, normalize_evidence, normalize_observation, effective_result
 
 
 class MissionRejected(ValueError):
@@ -432,6 +433,18 @@ class MissionStore:
             post_commits = read_post_commits(db,mission["mission_id"])
             if post_commits:
                 mission["post_commits"] = post_commits
+            recovery_rows=db.execute("""SELECT task_no,recovery_id,request_body,request_sha256,state,
+                claimed_at,ended_at,reason,evidence_body FROM mission_verification_recovery
+                WHERE mission_id=? ORDER BY task_no""",(mission["mission_id"],)).fetchall()
+            if recovery_rows:
+                mission["verification_recoveries"]=[]
+                for no,rid,body,checksum,state,claimed,ended,reason,evidence in recovery_rows:
+                    request=json.loads(body)
+                    if checkpoint_digest(request)!=checksum:
+                        raise ValueError("verification recovery digest mismatch")
+                    mission["verification_recoveries"].append(dict(task_no=no,recovery_id=rid,
+                        request=request,state=state,claimed_at=claimed,ended_at=ended,reason=reason,
+                        evidence=json.loads(evidence) if evidence else None))
         return mission
 
     def arm_accumulated_review(self, mission_id: str, *, owner_user_id: int,
@@ -705,6 +718,118 @@ class MissionStore:
             db.execute("""UPDATE mission_native_tasks SET review_state='interrupted',review_reason='restart_after_claim'
                 WHERE review_state='claimed'""")
 
+    def arm_verification_recovery(self, mission_id, task_no, sha, paths, *,
+                                  owner_user_id, message_id, policy):
+        """Legacy recovery requires a new explicit owner source and exact SHA."""
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            self._refresh(db,policy,int(self.clock()))
+            row=db.execute("SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
+                           (mission_id,)).fetchone()
+            mission=self._with_cognition(db,self._row(row))
+            if (not policy.execution_enabled or not mission or mission["owner_user_id"]!=owner_user_id
+                    or owner_user_id not in policy.owners or type(message_id) is not int or message_id<=0):
+                return False
+            cp=verification_recovery_candidate(mission,json.loads(row[0]),legacy_paths=paths)
+            if not cp or cp["task_no"]!=task_no or cp["commit_sha"]!=sha:
+                return False
+            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview",
+                          "mission_second_task","mission_renewals","mission_accumulated_reviews",
+                          "mission_verification_recovery"):
+                if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
+                              (policy.chat_id,message_id)).fetchone():
+                    return False
+            return db.execute("""INSERT OR IGNORE INTO mission_verification_recovery
+                (mission_id,task_no,recovery_id,chat_id,message_id,request_body,request_sha256,state)
+                VALUES (?,?,?,?,?,?,?,'ready')""",(mission_id,task_no,uuid.uuid4().hex,policy.chat_id,message_id,
+                    json.dumps(cp,ensure_ascii=False,sort_keys=True),checkpoint_digest(cp))).rowcount==1
+
+    def claim_verification_recovery(self, policy):
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            row=db.execute("SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()
+            mission=self._with_cognition(db,self._row(row))
+            if not policy.execution_enabled or not mission or not mission["task_ledger"]:
+                return None
+            no=mission["task_ledger"][-1]["task_no"]
+            old=next((r for r in mission.get("verification_recoveries",[]) if r["task_no"]==no),None)
+            if old and old["state"]!="ready":
+                return None
+            cp=verification_recovery_candidate(mission,json.loads(row[0]),
+                    legacy_paths=old["request"]["legacy_paths"] if old else None)
+            if not cp or (old and cp!=old["request"]):
+                if old:
+                    db.execute("""UPDATE mission_verification_recovery SET state='discarded',reason='checkpoint_changed',ended_at=?
+                        WHERE mission_id=? AND task_no=? AND state='ready'""",(now,mission["mission_id"],no))
+                return None
+            if old:
+                db.execute("""UPDATE mission_verification_recovery SET state='claimed',claimed_at=?
+                    WHERE mission_id=? AND task_no=? AND state='ready'""",(now,mission["mission_id"],no))
+            else:
+                db.execute("""INSERT INTO mission_verification_recovery
+                    (mission_id,task_no,recovery_id,request_body,request_sha256,state,claimed_at)
+                    VALUES (?,?,?,?,?,'claimed',?)""",(mission["mission_id"],no,uuid.uuid4().hex,
+                        json.dumps(cp,ensure_ascii=False,sort_keys=True),checkpoint_digest(cp),now))
+            return self._with_cognition(db,self._row(row))
+
+    def finish_verification_recovery(self, mission_id, recovery_id, policy, *,
+                                     evidence=None, reason="verification_failed", permitted=True,
+                                     remote_confirmed=False):
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            row=db.execute("SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
+                           (mission_id,)).fetchone()
+            mission=self._with_cognition(db,self._row(row))
+            if not mission:
+                return False
+            attempt=next((r for r in mission.get("verification_recoveries",[]) if r["recovery_id"]==recovery_id),None)
+            if not attempt or attempt["state"]!="claimed":
+                return False
+            cp=attempt["request"]
+            state="failed"
+            effective=None
+            clean=None
+            reasons=("remote_mismatch","verification_denied","workspace_unavailable","local_not_passed",
+                     "artifact_unavailable","verification_failed","unexpected_error")
+            reason=reason if reason in reasons else "unexpected_error"
+            if (not permitted or not policy.execution_enabled or
+                    verification_recovery_candidate(mission,json.loads(row[0]),legacy_paths=cp["legacy_paths"])!=cp):
+                state,reason="discarded","grant_or_checkpoint_changed"
+            elif evidence is not None:
+                # Failure observations cannot advance the checkpoint, even
+                # if the suite passed before the final remote check failed.
+                clean=normalize_observation(cp,evidence)
+                accepted=normalize_evidence(cp,evidence) if remote_confirmed is True else None
+                if accepted is not None:
+                    last=mission["task_ledger"][-1]
+                    effective=effective_result(cp,last["result"],last["lineage"],accepted,recovery_id)
+                    changed=db.execute("""UPDATE mission_integration SET head_sha=?,event_id=?,work_id=?,
+                        state='observed_head',observed_at=? WHERE mission_id=? AND branch=? AND head_sha=? AND state='unverified'""",
+                        (cp["commit_sha"],cp["original_event_id"],cp["work_id"],effective["observed_at"],
+                         mission_id,cp["branch"],cp["parent_sha"])).rowcount
+                    if changed!=1:
+                        raise ValueError("recovery integration changed")
+                    state,reason="observed",None
+            db.execute("""UPDATE mission_verification_recovery SET state=?,reason=?,ended_at=?,evidence_body=?,
+                effective_body=?,effective_sha256=? WHERE mission_id=? AND recovery_id=? AND state='claimed'""",
+                (state,reason,now,json.dumps(clean,ensure_ascii=False,sort_keys=True) if clean else None,
+                 json.dumps(effective,ensure_ascii=False,sort_keys=True) if effective else None,
+                 checkpoint_digest(effective) if effective else None,mission_id,recovery_id))
+            return state=="observed"
+
+    def recover_verification_attempts(self):
+        with closing(self.journal._connect()) as db,db:
+            self.journal._check_identity(db)
+            db.execute("""UPDATE mission_verification_recovery SET state='interrupted',reason='restart_after_claim',ended_at=?
+                WHERE state='claimed'""",(int(self.clock()),))
+
     def claim_native_review(self, policy):
         with closing(self.journal._connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
@@ -725,7 +850,7 @@ class MissionStore:
                 return None
             if db.execute("""UPDATE mission_native_tasks SET review_state='claimed',
                 review_claimed_at=?,review_event_id=?,review_checkpoint_body=?
-                WHERE mission_id=? AND task_no=? AND state='returned' AND review_state IS NULL""",
+                WHERE mission_id=? AND task_no=? AND state IN ('returned','interrupted') AND review_state IS NULL""",
                 (now,cp["event_id"],json.dumps(cp,ensure_ascii=False,sort_keys=True),
                  mission["mission_id"],cp["task_no"])).rowcount!=1:
                 return None
