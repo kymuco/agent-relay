@@ -32,6 +32,9 @@ from mission_autonomous import AUTONOMOUS_GRANT, evaluate_autonomous
 from mission_cognition import parse_decision
 from mission_regression import initialize_regression, read_regression, candidates as regression_candidates, REASONS as REGRESSION_REASONS
 from mission_snapshot import initialize_snapshot, read_snapshots, candidate as snapshot_candidate, REASONS as SNAPSHOT_REASONS
+from mission_post_verification import (initialize as initialize_post_verification, read_grant as read_post_verification,
+    expired_checkpoint, make_grant as make_post_grant, insert_grant as insert_post_grant,
+    live_checkpoint as post_test_candidate)
 from mission_test_evidence import (initialize as initialize_test_evidence, read_rows as read_test_evidence,
     candidate as test_candidate, normalize as normalize_test_observation, REASONS as TEST_REASONS)
 from mission_source_evidence import (initialize as initialize_source_evidence, read_rows as read_source_evidence,
@@ -185,6 +188,7 @@ class MissionStore:
             initialize_snapshot(db)
             initialize_source_evidence(db)
             initialize_test_evidence(db)
+            initialize_post_verification(db)
             initialize_goal(db)
             initialize_goal_history(db)
             initialize_completion(db)
@@ -276,6 +280,8 @@ class MissionStore:
                                   (policy.chat_id,message_id)).fetchone()):
                 raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM mission_review_recovery WHERE mode='manual' AND chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
+                raise MissionRejected("source_already_used")
+            if db.execute("SELECT 1 FROM mission_post_verification WHERE chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
                 raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM mission_test_evidence WHERE chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
                 raise MissionRejected("source_already_used")
@@ -485,6 +491,9 @@ class MissionStore:
             source_rows=read_source_evidence(db,mission["mission_id"])
             if source_rows:
                 mission["source_evidence"]=source_rows
+            post_grant=read_post_verification(db,mission["mission_id"])
+            if post_grant:
+                mission["post_verification"]=post_grant
             test_rows=read_test_evidence(db,mission["mission_id"])
             if test_rows:
                 mission["test_evidence"]=test_rows
@@ -903,12 +912,12 @@ class MissionStore:
             db.execute("""UPDATE mission_source_evidence SET state='interrupted',reason='restart_after_claim',ended_at=?
                 WHERE state='claimed'""",(int(self.clock()),))
 
-    def claim_test_evidence(self,mid,*,owner_user_id,message_id,policy,projects,denial=None):
+    def claim_test_evidence(self,mid,*,owner_user_id,message_id,policy,projects,denial=None,post=False):
         def reject(reason):
             if denial is not None:
                 denial.append(reason)
             return None
-        if (not isinstance(mid,str) or not re.fullmatch(r"[0-9a-f]{32}",mid)
+        if (type(post) is not bool or not isinstance(mid,str) or not re.fullmatch(r"[0-9a-f]{32}",mid)
                 or type(owner_user_id) is not int or type(message_id) is not int or message_id<=0):
             return reject("invalid_request")
         with closing(self.journal._connect()) as db,db:
@@ -916,8 +925,9 @@ class MissionStore:
             self.journal._check_identity(db)
             now=int(self.clock())
             self._refresh(db,policy,now)
-            m=self._with_cognition(db,self._row(db.execute(
-                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
+            raw=db.execute("SELECT grant_body,status,ended_at,end_reason FROM missions ORDER BY seq DESC LIMIT 1").fetchone() if post else db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()
+            m=self._with_cognition(db,self._row(raw))
             if not m or m["mission_id"]!=mid:
                 row=db.execute("SELECT grant_body,status,end_reason FROM missions WHERE mission_id=?",(mid,)).fetchone()
                 if row and json.loads(row[0]).get("owner_user_id")==owner_user_id and owner_user_id in policy.owners:
@@ -929,17 +939,23 @@ class MissionStore:
                 return reject("local_unittest_project_not_enabled")
             if m.get("test_evidence"):
                 return reject("test_evidence_already_claimed")
-            cp=test_candidate(m,policy,owner_user_id)
+            if post and m.get("post_verification"):
+                return reject("post_verification_already_authorized")
+            cp=expired_checkpoint(m,policy,owner_user_id,now) if post else test_candidate(m,policy,owner_user_id)
             if not cp:
                 return reject("stopping_grant_or_test_checkpoint_not_ready")
             for table in ("missions","mission_reviews","mission_cognition_recovery",
                           "mission_continuation_preview","mission_second_task","mission_renewals",
                           "mission_accumulated_reviews","mission_verification_recovery",
                           "mission_goal_evaluations","mission_goal_history","mission_completion_attempts",
-                          "mission_review_recovery","mission_source_evidence","mission_test_evidence"):
+                          "mission_review_recovery","mission_source_evidence","mission_test_evidence","mission_post_verification"):
                 if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                               (policy.chat_id,message_id)).fetchone():
                     return reject("source_message_already_used")
+            if post:
+                g=insert_post_grant(db,make_post_grant(m,cp,raw[0],owner=owner_user_id,
+                    chat=policy.chat_id,message=message_id,now=now))
+                cp={**cp,"post_verification_sha256":g["grant_sha256"]}
             db.execute("""INSERT INTO mission_test_evidence
                 (mission_id,task_no,chat_id,message_id,owner_user_id,request_body,request_sha256,state,claimed_at)
                 VALUES (?,?,?,?,?,?,?,'claimed',?)""",(mid,cp["task_no"],policy.chat_id,message_id,owner_user_id,
@@ -959,8 +975,10 @@ class MissionStore:
                 return False
             m=self._with_cognition(db,self._row(db.execute(
                 "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",(mid,)).fetchone()))
-            if (not permitted or not m or m["project"] not in projects
-                    or test_candidate(m,policy,row[2])!=cp):
+            latest=db.execute("SELECT mission_id FROM missions ORDER BY seq DESC LIMIT 1").fetchone()
+            expected=(post_test_candidate(m,policy,row[2],now) if "post_verification_sha256" in cp
+                and latest==(mid,) else test_candidate(m,policy,row[2]))
+            if (not permitted or not m or m["project"] not in projects or expected!=cp):
                 state,reason,observation="discarded","grant_or_checkpoint_changed",None
             elif not normalize_test_observation(cp,observation):
                 state,reason,observation="unavailable",(

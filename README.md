@@ -1901,3 +1901,19 @@ are not replayed automatically. `test-evidence [page]` displays ten test IDs per
 page; observed rerun evidence V01 enriches the goal contract without automatic
 re-evaluation. Completion is blocked if an explicit rerun was attempted but is
 not a current passed observation. No deadline extension.
+
+### NA-07.8.2.2.1 — Post-Mission Verification, test-only v1
+
+`/mission@ragnacobot post-test-acquire <mission_id>` explicitly authorizes
+one existing Local Runner unittest rerun of the latest expired stopping mission
+(expired by deadline only). The Host atomically records a separate immutable
+60-minute grant and the one-shot test claim, binding original grant digest,
+owner/chat/generation, exact stopping checkpoint and new authorization message.
+The original mission remains expired; its grant and budgets are not renewed.
+Remote/workspace checks, configured unittest scope, cancellation and result
+fencing remain enforced. No automatic replay after interruption or expiry.
+`post-verification` reports the grant and attempt state. Ordinary `test-acquire`
+still requires an active mission. No Developer, writes, merge, reactivation,
+additional source/scope acquisition, goal assessment or completion authority is
+introduced by this test-only version. Later verification lanes require their own
+explicit admission. Test details retain the post-verification grant identity.

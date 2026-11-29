@@ -31,7 +31,8 @@ from mission_regression import observe as observe_regression, regression_status
 from mission_verification import verification_status
 from mission_snapshot import observe as observe_snapshot, snapshot_status, read_head as completion_read_head
 from mission_source_evidence import observe as observe_source_evidence, status as source_evidence_status
-from mission_test_evidence import status as test_evidence_status
+from mission_test_evidence import status as test_evidence_status, claim_live as test_evidence_claim_live
+from mission_post_verification import status as post_verification_status
 from mission_continuation import digest as mission_evidence_digest
 from mission_manifest import manifest_status
 from mission_goal_evaluation import contract_status as goal_contract_status, evaluation_status as goal_evaluation_status
@@ -1862,12 +1863,16 @@ class AgentRelay:
                 reply=goal_contract_status(self.missions.latest(self._mission_policy()))
             elif verb == 'manifest' and not argument:
                 reply=manifest_status(self.missions.latest(self._mission_policy()))
-            elif verb == 'test-acquire':
+            elif verb == 'post-verification' and not argument:
+                policy=self._mission_policy()
+                reply=post_verification_status(self.missions.latest(policy),policy,int(time.time()))
+            elif verb in ('test-acquire','post-test-acquire'):
                 mid=argument.strip()
                 if not re.fullmatch(r'[0-9a-f]{32}',mid):
                     raise MissionRejected('test_acquire_requires_mission_id')
                 generation=self.control.generation() if expected_generation is None else expected_generation
-                reply=self._start_test_evidence(mid,sender['id'],message['message_id'],generation)
+                reply=self._start_test_evidence(mid,sender['id'],message['message_id'],generation,
+                    post=verb=='post-test-acquire')
             elif verb == 'test-evidence':
                 page=argument.strip()
                 if page and not re.fullmatch(r'[1-9][0-9]?',page):
@@ -2077,7 +2082,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-evidence · test-acquire <mission_id> · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-evidence · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -4034,9 +4039,8 @@ class AgentRelay:
             if self._shutdown.is_set() or not self._run_permitted(generation):
                 return False
             current=self.missions.latest(self._mission_policy(generation))
-            return bool(current and current["status"]=="active" and current["mission_id"]==cp["mission_id"]
-                and project in self._test_evidence_projects()
-                and any(r["request"]==cp and r["state"]=="claimed" for r in current.get("test_evidence",[])))
+            return bool(project in self._test_evidence_projects() and test_evidence_claim_live(
+                current,cp,self._mission_policy(generation),int(time.time())))
         try:
             if not permitted():
                 return
@@ -4097,7 +4101,7 @@ class AgentRelay:
             finally:
                 self._native_worker_lock.release()
 
-    def _start_test_evidence(self,mid,owner,message_id,generation):
+    def _start_test_evidence(self,mid,owner,message_id,generation,*,post=False):
         if (not self._run_permitted(generation) or self.work is None
                 or not self.config.mission_execution_enabled or self.config.action_mode!="execute"
                 or self.config.work_executor!="github"):
@@ -4114,7 +4118,7 @@ class AgentRelay:
             denial=[]
             cp=self.control.admit(generation,lambda:self.missions.claim_test_evidence(
                 mid,owner_user_id=owner,message_id=message_id,policy=self._mission_policy(generation),
-                projects=self._test_evidence_projects(),denial=denial))
+                projects=self._test_evidence_projects(),denial=denial,post=post))
             if cp is None:
                 reason=denial[0] if denial else "control_generation_changed"
                 LOG.info("NA-07.8.2.2 · test evidence admission blocked · %s",reason)
@@ -4122,7 +4126,8 @@ class AgentRelay:
             self._start_managed_thread(threading.Thread(target=self._run_test_evidence,args=(cp,generation),
                 daemon=True,name="AgentRelayTestEvidence"))
             launched=True
-            return "Test Evidence · claimed · one local unittest rerun; статус: /mission@"+self.bot_username+" test-evidence"
+            return ("Post-Mission Verification · claimed · one local unittest rerun · 60 min; "
+                if post else "Test Evidence · claimed · one local unittest rerun; ")+ "статус: /mission@"+self.bot_username+" test-evidence"
         finally:
             if not launched:
                 try:

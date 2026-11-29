@@ -1,3 +1,5 @@
 chatgpt-web-adapter @ git+https://github.com/kymuco/chatgpt-web-adapter.git@d030a1eeff0b2272d18f0b3e3ab4da215565544b
 pypdf>=5,<7
 python-docx>=1.1,<2
+# Pin the transitive python-docx dependency to the last CI-verified wheel release.
+lxml==6.2.0

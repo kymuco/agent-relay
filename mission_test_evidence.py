@@ -93,12 +93,30 @@ def read_rows(db,mid):
     return out
 
 
+def bound_request(m,request):
+    cp=checkpoint(m)
+    if "post_verification_sha256" in request:
+        from mission_post_verification import bound_checkpoint
+        return bound_checkpoint(m,cp)
+    return cp
+
+
+def claim_live(m,cp,policy,now):
+    if (not m or m["mission_id"]!=cp["mission_id"]
+            or not any(r["request"]==cp and r["state"]=="claimed" for r in m.get("test_evidence",[]))):
+        return False
+    if "post_verification_sha256" in cp:
+        from mission_post_verification import live_checkpoint
+        return live_checkpoint(m,policy,m["owner_user_id"],now)==cp
+    return m["status"]=="active" and now<m["expires_at"] and candidate(m,policy,m["owner_user_id"])==cp
+
+
 def current_bundle(m):
     rows=m.get("test_evidence",[]) if m else []
     if not rows:
         return None
     r=rows[-1]
-    if (r["state"]!="observed" or r["request"]!=checkpoint(m)
+    if (r["state"]!="observed" or r["request"]!=bound_request(m,r["request"])
             or r["owner_user_id"]!=m.get("owner_user_id") or r["chat_id"]!=m.get("chat_id")
             or normalize(r["request"],r["observation"])!=r["observation"]
             or digest(r["observation"])!=r["observation_sha256"]):
@@ -122,7 +140,7 @@ def status(m,page=1):
             return "Test Evidence · not_observed\nCheckpoint: "+reason
     lines=["Test Evidence · "+(r["state"] if r else "observed")+" · "+provenance]
     if r:
-        lines.append("Checkpoint: "+("matches" if r["request"]==checkpoint(m) else "stale"))
+        lines.append("Checkpoint: "+("matches" if r["request"]==bound_request(m,r["request"]) else "stale"))
         if r["reason"]:
             lines.append("Reason: "+r["reason"])
     if e and e.get("test_details"):
