@@ -1762,3 +1762,19 @@ claimed attempts are interrupted rather than replayed, and old snapshots stay
 historical. No worker/cognition budget debit, authority change or formal finish.
 Two matching ref reads are not an atomic lock or a current HEAD guarantee.
 Read-only command: /mission@ragnacobot snapshot.
+
+### NA-07.6.5.4 — Accumulated Evidence Manifest
+
+Deterministic versioned projection of the durable ledger and Host observations.
+Binds goal/criteria, task identity, lineage, verification and recovery history,
+regression observations and final snapshot through canonical SHA-256 digests.
+Cross-checks regression requests against verified task identities, adjacent tree
+leaf digests, snapshot checkpoint/HEAD/base/final tree and required Git blobs.
+Separates conflicts from coverage gaps. Historical failures remain historical;
+only the latest admitted verification route determines its verification gaps.
+Unknown optional CI/local evidence is explicitly a limitation, not a failure.
+The same persisted facts regenerate the same manifest digest after restart.
+No additional database, remote reads, worker/model calls or authority. Digests
+are not signatures or semantic evidence. Consistency means no detected conflict,
+not proof of complete evidence or goal satisfaction. No formal finish.
+Read-only command: /mission@ragnacobot manifest.

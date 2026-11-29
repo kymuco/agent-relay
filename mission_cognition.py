@@ -87,6 +87,8 @@ def review_prompt(mission: dict, agent_name: str) -> str:
     context["verification_continuity"]=compact_verification(mission)
     from mission_snapshot import compact_snapshot
     context["project_snapshot"]=compact_snapshot(mission)
+    from mission_manifest import compact_manifest
+    context["evidence_manifest"]=compact_manifest(mission)
     context.update(agent_name=agent_name,event="mission.work_result",
                    initial_decision=mission["cognition"]["decision"],
                    remaining={kind: mission["max_"+kind]-mission["used_"+kind]
@@ -134,6 +136,8 @@ def accumulated_review_prompt(mission: dict, agent_name: str) -> str:
     context["verification_continuity"]=compact_verification(mission)
     from mission_snapshot import compact_snapshot
     context["project_snapshot"]=compact_snapshot(mission)
+    from mission_manifest import compact_manifest
+    context["evidence_manifest"]=compact_manifest(mission)
     context.update(agent_name=agent_name,event="mission.accumulated_review",
         execution_enabled=False,goal_evaluated=False,
         history=[
@@ -154,6 +158,9 @@ def accumulated_review_prompt(mission: dict, agent_name: str) -> str:
         "Assess every original criterion using the accumulated history and latest verified checkpoint. "
         "Do not treat an earlier failure as a current failure if the later exact-SHA evidence supersedes it. "
         "Earlier successful tests do not prove the latest SHA. Distinguish Host test results from worker claims. "
+        "Evidence manifest is a deterministic cross-check of stored Host records, not goal evaluation. "
+        "Consistency means no detected contradiction, not completeness; coverage gaps remain unknown or unmet. "
+        "Historical failed tests are not automatically current failures. No manifest can authorize execution. "
         "Project snapshot is a historical double-read HEAD observation, not a live lock. "
         "A stale, unavailable or mismatched snapshot cannot establish current repository state. "
         "Git tree metadata does not prove source semantics or goal completion. "
