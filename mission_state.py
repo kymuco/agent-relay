@@ -19,6 +19,7 @@ from mission_results import bind_result
 from mission_cognition import FORMAT_CODES, FAILURE_CODES
 from mission_continuation import checkpoint, remaining, evaluate_continuation
 from mission_accumulated import accumulated_checkpoint
+from mission_ledger import initialize_task_ledger, read_task_ledger
 from mission_cognition import parse_decision
 
 
@@ -158,6 +159,7 @@ class MissionStore:
             # Earlier one-shot dispatches charged one turn, but did not record invocation.
             db.execute("""INSERT OR IGNORE INTO mission_worker_turns
                           SELECT mission_id,1,'legacy_reserved' FROM mission_dispatch""")
+            initialize_task_ledger(db)
 
     @staticmethod
     def _row(row):
@@ -393,6 +395,7 @@ class MissionStore:
                 mission["accumulated_review"] = dict(checkpoint=json.loads(body),state=state,
                     decision=json.loads(decision) if decision else None,reason=reason)
                 mission["used_decisions"] += int(claimed is not None)
+            mission["task_ledger"] = read_task_ledger(db,mission["mission_id"])
         return mission
 
     def arm_accumulated_review(self, mission_id: str, *, owner_user_id: int,

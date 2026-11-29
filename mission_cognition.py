@@ -118,10 +118,10 @@ def accumulated_review_prompt(mission: dict, agent_name: str) -> str:
     context.update(agent_name=agent_name,event="mission.accumulated_review",
         execution_enabled=False,goal_evaluated=False,
         history=[
-            {"task_no":1,"decision":mission["cognition"]["decision"],
-             "result":mission["work_result"],"review":mission["review"]},
-            {"task_no":2,"decision":mission["continuation_preview"]["decision"],
-             "result":mission["second_task"]["result"]}],
+            {"task_no":t["task_no"],"decision":t["decision"],"result":t["result"],
+             "review":t["review"],"depends_on_task_no":t["depends_on_task_no"],
+             "base_sha":t["base_sha"],"worker_attempts":t["worker_attempts"]}
+            for t in mission["task_ledger"] if t["task_no"] in (1,2)],
         recoveries=mission.get("recoveries",[]),renewal=mission.get("renewal"),
         remaining={kind:mission["max_"+kind]-mission["used_"+kind]
                    for kind in ("decisions","tasks","worker_turns")})

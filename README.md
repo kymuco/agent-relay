@@ -1549,3 +1549,27 @@ is persisted independently of earlier reviews. Revocation, expiry,
 checkpoint mismatch and interrupted claims fail closed; no automatic
 retry. Unverified second commits and expired missions after task 2
 remain recovery work for later stages.
+
+### NA-07.6.3.4.2 — Generalized Task Ledger (read model)
+
+    /mission@ragnacobot ledger
+    /mission@ragnacobot ledger 2
+
+A unified ordered read model exposes task identity (mission ID + ordinal),
+predecessor, proposal, branch/base, lifecycle, work/event IDs, exact terminal
+result, lineage proof, review and worker reservations. The SQLite
+mission_task_ledger and mission_task_attempt_ledger views migrate the first
+two legacy slots logically, without copying, mutating or deleting the
+original evidence. Subsequent legacy transitions appear in the same
+transaction snapshot. Unknown initial reservation timestamps stay unknown.
+Ready second tasks are not charged. The accumulated review now consumes
+the common read model for its existing two-task scope. Older reviews and
+their checkpoint digests remain valid.
+
+Native schema slots 3..30 and per-task attempts are present for the next
+stage (within the existing mission limits). There is deliberately no
+runtime writer, admission or execution route for native tasks yet. Old
+budget counters and grant checks remain authoritative; ledger counts
+are observational and status reports discrepancies. Ledger pages are
+read-only, six entries per page; no model calls, no external actions,
+no third task or formal completion. No new settings.

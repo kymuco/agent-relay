@@ -25,6 +25,7 @@ from agent_events import EventJournal
 from decision_scheduler import DecisionScheduler
 from mission_state import MissionStore, MissionPolicy, MissionRejected, parse_request as parse_mission_request
 from mission_cognition import MissionCognition, failure_code
+from mission_ledger import ledger_counts, ledger_status
 from mission_admission import AdmissionFacts
 from local_codex import (WorkState, parse_projects, parse_work_command,
                          parse_orchestrator_decision, work_prompt)
@@ -1752,6 +1753,12 @@ class AgentRelay:
                     policy=self._mission_policy(generation)))
                 reply = ('Разрешена ровно одна следующая задача по сохранённому допуску и SHA.'
                          if changed else 'Продолжение не разрешено: состояние, владелец, допуск, бюджет или предыдущий запуск.')
+            elif verb == 'ledger':
+                if argument and not re.fullmatch(r'[1-9][0-9]?',argument.strip()):
+                    raise MissionRejected('ledger_requires_page_number')
+                mission = self.missions.latest(self._mission_policy())
+                reply = ('Миссий пока нет.' if mission is None else
+                         ledger_status(mission['task_ledger'],int(argument) if argument else 1))
             elif verb == 'status' and not argument:
                 mission = self.missions.latest(self._mission_policy())
                 reply = ('Миссий пока нет.' if mission is None else
@@ -1789,6 +1796,11 @@ class AgentRelay:
                     if mission.get('execution_grant'):
                         dispatch = mission.get('dispatch')
                         reply += f"\nРезерв бюджета: задачи {mission['used_tasks']}/{mission['max_tasks']}, исполнители {mission['used_worker_turns']}/{mission['max_worker_turns']}"
+                        counts = ledger_counts(mission['task_ledger'])
+                        reply += f"\nTask Ledger: {counts['entries']} · задачи {counts['tasks']} · исполнители {counts['worker_turns']}"
+                        if (counts['tasks'],counts['worker_turns']) != (mission['used_tasks'],mission['used_worker_turns']):
+                            reply += '\nTask Ledger: расхождение учёта (диагностика).'
+
                         if dispatch:
                             reply += f"\nЗапуск: {dispatch['state']} · Work #{dispatch['work_id']} · {dispatch['work_status'] or '-'}\nВетка: {dispatch['branch']}"
                         else:
@@ -1896,7 +1908,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
