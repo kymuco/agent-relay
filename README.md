@@ -1847,3 +1847,18 @@ exhaustion. `goal-evaluation C03` shows the full reason for a single criterion.
 Only the latest valid assessment can pass completion admission. A blocked HEAD
 or missing evidence is diagnostic, not an authorization for new work. Continuing
 development after propose_finish requires a separate future admission design.
+
+### NA-07.8.1 — accumulated cognition recovery
+
+`/mission@ragnacobot retry-accumulated <mission_id> <task_no>` explicitly permits
+one new read-only accumulated decision for the latest failed-format checkpoint
+(task 2..30) within the live original grant and remaining cognition budget.
+New start-autonomous-complete grants opt in to one automatic format retry per
+checkpoint; existing grants are not broadened. Original failed review, source,
+checkpoint and digest remain archived. No additional Developer invocation for
+that same task. Historical admission validation counts the extra charged attempt
+at its exact ledger prefix. The retry has its own identity; late original
+responses cannot complete it. Transport failures and claimed restart interruption
+are not automatically retried. Strict parsing remains; accumulated task format
+errors distinguish excessive length, empty task, invalid type and unexpected task.
+A successful recovered decision is subject to all ordinary dispatch/HEAD gates.

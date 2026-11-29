@@ -70,7 +70,7 @@ def autonomous_accumulated_checkpoint(mission):
     budget=candidate.get("budget") or {}
     if (any(budget.get(k)!=mission[k] for k in ("max_tasks","max_worker_turns","max_decisions"))
             or budget.get("used_tasks")!=1 or budget.get("used_worker_turns")!=1
-            or budget.get("used_decisions")!=mission["used_decisions"]-int(
+            or budget.get("used_decisions")!=mission["used_decisions"]-int(bool((last.get("review") or {}).get("recovery")))-int(
                 (last.get("review") or {}).get("claimed_at") is not None)):
         return None
     history=[first,{**last,"review":None}]

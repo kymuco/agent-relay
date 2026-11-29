@@ -15,6 +15,8 @@ MAX_TURNS = 200
 
 
 def initialize_task_ledger(db):
+    from mission_review_recovery import initialize
+    initialize(db)
     # The automatic reservation cites the original grant, not a fabricated
     # second human message or continuation-preview observation.
     db.execute("""CREATE TABLE IF NOT EXISTS mission_autonomous_dispatch (
@@ -160,7 +162,8 @@ def read_task_ledger(db, mission_id: str) -> list[dict]:
             raise ValueError("invalid recovery overlay")
         t.update(result=effective,state="returned",work_status="completed",
                  recovery=effective["recovery"]["recovery_id"])
-    return ledger
+    from mission_review_recovery import attach
+    return attach(db,mission_id,ledger)
 
 
 def ledger_counts(ledger: list[dict]) -> dict:
@@ -194,6 +197,8 @@ def ledger_status(ledger: list[dict], page: int = 1) -> str:
             lines.append(f"Local: {local['status']} · {local['tests_run']} · exit={local['exit_code']}")
         if ci:
             lines.append("CI: "+ci["status"])
+        if review.get("recovery"):
+            lines.append("Review recovery: "+review["recovery"]["original"]["reason"]+" → "+review["state"]+" · "+review["recovery"]["mode"])
         if t.get("recovery"):
             lines.append("Verification recovery: observed · original terminal preserved.")
         if proof and not result:

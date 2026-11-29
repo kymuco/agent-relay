@@ -116,6 +116,7 @@ def native_admissions_valid(mission, ledger):
     initial_budget=first_candidate.get("budget") or {}
     if type(initial_budget.get("used_decisions")) is not int:
         return False
+    from mission_review_recovery import extra_debits
     for index in range(1,len(ledger)):
         t,previous=ledger[index],ledger[index-1]
         c=t.get("admission") or {}
@@ -139,9 +140,9 @@ def native_admissions_valid(mission, ledger):
         budget=c.get("budget") or {}
         if (any(budget.get(k)!=mission[k] for k in ("max_tasks","max_worker_turns","max_decisions"))
                 or budget.get("used_tasks")!=index or budget.get("used_worker_turns")!=index
-                or budget.get("used_decisions")!=initial_budget["used_decisions"]+index-1):
+                or budget.get("used_decisions")!=initial_budget["used_decisions"]+index-1+extra_debits(ledger[:index])):
             return False
-    return mission["used_decisions"]-mission.get("goal_evaluation_used_decisions",0)==initial_budget["used_decisions"]+len(ledger)-2+int(
+    return mission["used_decisions"]-mission.get("goal_evaluation_used_decisions",0)==initial_budget["used_decisions"]+len(ledger)-2+extra_debits(ledger)+int(
         (ledger[-1].get("review") or {}).get("claimed_at") is not None)
 
 

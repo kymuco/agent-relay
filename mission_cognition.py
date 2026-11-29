@@ -9,7 +9,7 @@ from github_work import strict_object, response_conversation_id
 
 FORMAT_CODES = frozenset({
     "format_length", "format_json", "format_fields", "format_action",
-    "format_reason", "format_task",
+    "format_reason", "format_task", "task_too_long", "task_empty", "task_invalid_type", "task_unexpected",
 })
 FAILURE_CODES = FORMAT_CODES | frozenset({
     "turn_failed", "identity_failed", "transport_failed",
@@ -24,7 +24,7 @@ class CognitionFailure(ValueError):
         super().__init__(self.code)
 
 
-def parse_decision(text: str) -> dict:
+def parse_decision(text: str, *, detailed=False) -> dict:
     if not isinstance(text, str) or len(text) > 10000:
         raise CognitionFailure("format_length")
     try:
@@ -38,10 +38,17 @@ def parse_decision(text: str) -> dict:
         raise CognitionFailure("format_action")
     if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 1000:
         raise CognitionFailure("format_reason")
-    if (not isinstance(task, str)
-            or (action == "propose_task" and not 1 <= len(task.strip()) <= 1600)
-            or (action != "propose_task" and task.strip())):
-        raise CognitionFailure("format_task")
+    error=None
+    if not isinstance(task,str):
+        error="task_invalid_type"
+    elif action=="propose_task" and not task.strip():
+        error="task_empty"
+    elif action=="propose_task" and len(task.strip())>1600:
+        error="task_too_long"
+    elif action!="propose_task" and task.strip():
+        error="task_unexpected"
+    if error:
+        raise CognitionFailure(error if detailed else "format_task")
     return {"action": action, "reason": reason.strip(), "task": task.strip()}
 
 
@@ -121,7 +128,7 @@ def review_prompt(mission: dict, agent_name: str) -> str:
         "otherwise identify the gap and propose a bounded next task, wait or escalate. "
         "Do not claim the mission has been formally completed. No new task or finish will execute in this stage. "
         "Return exactly one JSON object with action (propose_task, wait, propose_finish, escalate), "
-        "reason (nonempty, <=1000 characters), task (<=1600 characters, nonempty only for propose_task). "
+        "reason (nonempty, <=1000 characters), task (<=1600 characters, aim under 1000; empty string unless propose_task). "
         "Use the human's language. Context JSON:\n" + json.dumps(context,ensure_ascii=False))
 
 
@@ -194,6 +201,13 @@ class MissionCognition:
         if accumulated:
             prompt = accumulated_review_prompt(mission,self.agent_name)
             purpose = "mission.review.accumulated"
+            latest=(mission["task_ledger"][-1].get("review") or {}).get("recovery")
+            if latest:
+                purpose += ".recovery"
+                prompt += ("\n[Host: bounded format recovery only.] Previous decision rejected: "
+                    +latest["original"]["reason"]+". Recompute from current evidence. "
+                    "Use exactly action, reason, task. Aim for reason under 500 and task under 900 characters. "
+                    "For non-propose_task return an empty task. No tools or external actions.")
         continuation = mission.get("continuation_preview")
         if review and continuation and continuation.get("state") == "claimed" and continuation.get("mode") == "replan":
             purpose = "mission.continuation.preview"
@@ -229,7 +243,7 @@ class MissionCognition:
                 self.registry.remember("mission", returned)
         except Exception as exc:
             raise CognitionFailure("identity_failed") from exc
-        return parse_decision(getattr(result, "text", None))
+        return parse_decision(getattr(result, "text", None),detailed=accumulated)
 
 
     def goal_turn(self,mission):

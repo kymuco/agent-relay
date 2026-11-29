@@ -1714,7 +1714,7 @@ class AgentRelay:
                     if autonomous:
                         reply += '\nАвтономное разрешение: bounded_sequential. Последующие задачи и накопительные оценки запускаются автоматически в пределах бюджета.'
                     if auto_completion:
-                        reply += '\nДополнительно разрешены оценка цели, один ограниченный повтор при ошибке формата и завершение после полной проверки Host в пределах исходного срока и бюджета.'
+                        reply += '\nДополнительно разрешены оценка цели, один ограниченный повтор её формата и один повтор формата каждой накопительной оценки и завершение после полной проверки Host в пределах исходного срока и бюджета.'
                 elif mission and preview:
                     reply += '\nNA-07.5.1: предварительная проверка допуска, без исполнения.'
             elif verb == 'review':
@@ -1825,6 +1825,18 @@ class AgentRelay:
                     owner_user_id=sender['id'],message_id=message['message_id'],policy=self._mission_policy(generation)))
                 reply=('Разрешена одна оценка цели, без Developer и завершения миссии.'
                        if armed else 'Оценка не допущена: проверьте активность миссии, propose_finish, бюджет, свидетельства и предыдущую попытку.')
+            elif verb == 'retry-accumulated':
+                parts=argument.split()
+                if len(parts)!=2 or not re.fullmatch(r'[0-9a-f]{32}',parts[0]) or not re.fullmatch(r'[0-9]{1,2}',parts[1]):
+                    raise MissionRejected('retry_accumulated_requires_mission_and_task')
+                if self.mission_cognition is None or not self.config.mission_execution_enabled:
+                    raise MissionRejected('mission_cognition_not_enabled')
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                armed=self.control.admit(generation,lambda:self.missions.arm_accumulated_retry(
+                    parts[0],int(parts[1]),owner_user_id=sender['id'],message_id=message['message_id'],
+                    policy=self._mission_policy(generation)))
+                reply=('Разрешён один повтор накопительной оценки, без повторного Developer.'
+                       if armed else 'Повтор накопительной оценки не допущен.')
             elif verb == 'retry-goal':
                 if self.mission_cognition is None or not self.config.mission_execution_enabled:
                     raise MissionRejected('goal_evaluation_not_enabled')
@@ -2041,7 +2053,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -3767,7 +3779,10 @@ class AgentRelay:
         attempt = (mission['accumulated_review'] if native_task_no is None
                    else mission['task_ledger'][-1]['review'])
         event_id = attempt['checkpoint']['event_id']
+        retry_id=(attempt.get('recovery') or {}).get('retry_id')
         def finish(policy, **kw):
+            if retry_id:
+                kw['retry_id']=retry_id
             if native_task_no is None:
                 return self.missions.finish_accumulated_review(mission['mission_id'],event_id,policy,**kw)
             return self.missions.finish_native_review(mission['mission_id'],native_task_no,event_id,policy,**kw)
@@ -3781,7 +3796,8 @@ class AgentRelay:
                     acc=(ledger[-1].get('review') or {}) if ledger and ledger[-1]['task_no']==native_task_no else {}
                 if (current and current['mission_id'] == mission['mission_id']
                         and current['status'] == 'active' and acc.get('state') == 'claimed'
-                        and acc.get('checkpoint') == attempt['checkpoint']):
+                        and acc.get('checkpoint') == attempt['checkpoint']
+                        and (acc.get('recovery') or {}).get('retry_id')==retry_id):
                     decision = self.mission_cognition.turn(mission,accumulated=True)
         except Exception as exc:
             reason = failure_code(exc)

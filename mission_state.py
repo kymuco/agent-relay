@@ -25,6 +25,8 @@ from mission_finish import (AUTO_COMPLETION, MANUAL_SECONDS, REMOTE_MAX_AGE,
 from mission_goal_evaluation import GoalEvaluationError, parse_evaluation
 from mission_continuation import checkpoint, remaining, evaluate_continuation
 from mission_accumulated import accumulated_checkpoint
+from mission_review_recovery import (initialize as initialize_review_recovery, candidate as review_retry_candidate,
+    arm as arm_review_retry, retry_id as review_retry_id, extra_debits as review_extra_debits, AUTO_REVIEW_RETRY)
 from mission_ledger import initialize_task_ledger, read_task_ledger
 from mission_autonomous import AUTONOMOUS_GRANT, evaluate_autonomous
 from mission_cognition import parse_decision
@@ -173,6 +175,7 @@ class MissionStore:
             db.execute("""INSERT OR IGNORE INTO mission_worker_turns
                           SELECT mission_id,1,'legacy_reserved' FROM mission_dispatch""")
             initialize_task_ledger(db)
+            initialize_review_recovery(db)
             initialize_post_commit(db)
             initialize_regression(db)
             initialize_snapshot(db)
@@ -266,6 +269,8 @@ class MissionStore:
                     or db.execute("SELECT 1 FROM mission_accumulated_reviews WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()):
                 raise MissionRejected("source_already_used")
+            if db.execute("SELECT 1 FROM mission_review_recovery WHERE mode='manual' AND chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
+                raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM mission_goal_history WHERE chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
                 raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM mission_goal_evaluations WHERE chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
@@ -299,6 +304,7 @@ class MissionStore:
             if auto_completion:
                 grant["completion_policy"] = dict(AUTO_COMPLETION)
                 grant["goal_retry_policy"] = dict(AUTO_GOAL_RETRY)
+                grant["accumulated_retry_policy"] = dict(AUTO_REVIEW_RETRY)
             body = json.dumps(grant, ensure_ascii=False, sort_keys=True)
             db.execute("""INSERT INTO missions(mission_id, chat_id, message_id, grant_body, status)
                           VALUES (?, ?, ?, ?, 'active')""",
@@ -445,6 +451,11 @@ class MissionStore:
                     decision=json.loads(decision) if decision else None,reason=reason)
                 mission["used_decisions"] += int(claimed is not None)
             mission["task_ledger"] = read_task_ledger(db,mission["mission_id"])
+            if mission.get("accumulated_review") and len(mission["task_ledger"])>=2:
+                retry=(mission["task_ledger"][1].get("review") or {}).get("recovery")
+                if retry:
+                    mission["accumulated_review"]["recovery"]=retry
+            mission["used_decisions"]+=review_extra_debits(mission["task_ledger"])
             if mission.get("autonomous_grant")==AUTONOMOUS_GRANT:
                 native=[t for t in mission["task_ledger"] if t["source"]=="native"]
                 mission["used_tasks"] += sum(t["task_charged"] for t in native)
@@ -901,6 +912,34 @@ class MissionStore:
                 VALUES (?,?,?,?,?,'ready')""",(mission_id,policy.chat_id,message_id,owner_user_id,
                 json.dumps(cp,ensure_ascii=False,sort_keys=True))).rowcount == 1
 
+    def arm_accumulated_retry(self,mid,task_no,*,owner_user_id,message_id,policy):
+        if (not isinstance(mid,str) or not re.fullmatch(r"[0-9a-f]{32}",mid)
+                or type(task_no) is not int or not 2<=task_no<=30
+                or type(owner_user_id) is not int or type(message_id) is not int or message_id<=0):
+            return False
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            m=self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
+            if not m or m["mission_id"]!=mid or m["owner_user_id"]!=owner_user_id:
+                return False
+            t=review_retry_candidate(m,policy)
+            if not t or t["task_no"]!=task_no:
+                return False
+            for table in ("missions","mission_reviews","mission_cognition_recovery",
+                          "mission_continuation_preview","mission_second_task","mission_renewals",
+                          "mission_accumulated_reviews","mission_verification_recovery",
+                          "mission_goal_evaluations","mission_goal_history","mission_completion_attempts",
+                          "mission_review_recovery"):
+                if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
+                              (policy.chat_id,message_id)).fetchone():
+                    return False
+            arm_review_retry(db,m,t,mode="manual",message_id=message_id,now=now)
+            return True
+
     def claim_accumulated_review(self, policy: MissionPolicy) -> dict | None:
         with closing(self.journal._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -927,7 +966,17 @@ class MissionStore:
                 return self._with_cognition(db,self._row(db.execute(
                     "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
                     (mission["mission_id"],)).fetchone()))
-            if attempt.get("state") != "ready" or mission.get("autonomous_grant"):
+            if mission.get("autonomous_grant"):
+                t=review_retry_candidate(mission,policy,automatic=True)
+                if t and t["task_no"]==2:
+                    arm_review_retry(db,mission,t,mode="automatic",message_id=mission["message_id"],now=now)
+                    mission=self._with_cognition(db,self._row(db.execute(
+                        "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
+                        (mission["mission_id"],)).fetchone()))
+                    attempt=mission["accumulated_review"]
+                if len(mission["task_ledger"])!=2 or not attempt.get("recovery"):
+                    return None
+            if attempt.get("state") != "ready":
                 return None
             if (accumulated_checkpoint(mission) != attempt["checkpoint"]
                     or mission["used_decisions"] >= mission["max_decisions"]):
@@ -937,10 +986,12 @@ class MissionStore:
                 return None
             db.execute("""UPDATE mission_accumulated_reviews SET state='claimed',claimed_at=?
                 WHERE mission_id=? AND state='ready'""",(now,mission["mission_id"]))
-            return self._with_cognition(db,mission)
+            return self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
+                (mission["mission_id"],)).fetchone()))
 
     def finish_accumulated_review(self, mission_id: str, event_id: str, policy: MissionPolicy,
-                                  *, decision=None, reason="turn_failed", permitted=True) -> bool:
+                                  *, decision=None, reason="turn_failed", permitted=True, retry_id=None) -> bool:
         reason = reason if reason in FAILURE_CODES else "turn_failed"
         with closing(self.journal._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -951,7 +1002,8 @@ class MissionStore:
                 "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
                 (mission_id,)).fetchone()))
             attempt = (mission or {}).get("accumulated_review") or {}
-            if attempt.get("state") != "claimed" or attempt["checkpoint"]["event_id"] != event_id:
+            if (attempt.get("state") != "claimed" or attempt["checkpoint"]["event_id"] != event_id
+                    or review_retry_id(attempt)!=retry_id):
                 return False
             body = None
             if (not permitted or not policy.execution_enabled
@@ -1267,14 +1319,28 @@ class MissionStore:
                     or any(r["state"] in ("ready","claimed") for r in mission.get("recoveries",[]))):
                 return None
             ledger=mission["task_ledger"]
-            if len(ledger)<3 or ledger[-1].get("review") is not None:
+            if len(ledger)<3:
+                return None
+            t=review_retry_candidate(mission,policy,automatic=True)
+            if t:
+                arm_review_retry(db,mission,t,mode="automatic",message_id=mission["message_id"],now=now)
+                mission=self._with_cognition(db,self._row(db.execute(
+                    "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
+                    (mission["mission_id"],)).fetchone()))
+                ledger=mission["task_ledger"]
+            review=ledger[-1].get("review")
+            if review is not None and (review.get("state")!="ready" or not review.get("recovery")):
                 return None
             cp=accumulated_checkpoint(mission)
+            if review is not None and cp!=review.get("checkpoint"):
+                db.execute("""UPDATE mission_native_tasks SET review_state='discarded',review_reason='checkpoint_changed'
+                    WHERE mission_id=? AND task_no=? AND review_state='ready'""",(mission["mission_id"],ledger[-1]["task_no"]))
+                return None
             if not cp or cp.get("task_no")!=ledger[-1]["task_no"]:
                 return None
             if db.execute("""UPDATE mission_native_tasks SET review_state='claimed',
                 review_claimed_at=?,review_event_id=?,review_checkpoint_body=?
-                WHERE mission_id=? AND task_no=? AND state IN ('returned','interrupted') AND review_state IS NULL""",
+                WHERE mission_id=? AND task_no=? AND state IN ('returned','interrupted') AND (review_state IS NULL OR review_state='ready')""",
                 (now,cp["event_id"],json.dumps(cp,ensure_ascii=False,sort_keys=True),
                  mission["mission_id"],cp["task_no"])).rowcount!=1:
                 return None
@@ -1283,7 +1349,7 @@ class MissionStore:
                 (mission["mission_id"],)).fetchone()))
 
     def finish_native_review(self, mission_id, task_no, event_id, policy, *,
-                             decision=None,reason="turn_failed",permitted=True):
+                             decision=None,reason="turn_failed",permitted=True,retry_id=None):
         reason=reason if reason in FAILURE_CODES else "turn_failed"
         with closing(self.journal._connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
@@ -1296,7 +1362,8 @@ class MissionStore:
             if not ledger or ledger[-1]["task_no"]!=task_no:
                 return False
             review=ledger[-1].get("review") or {}
-            if review.get("state")!="claimed" or review.get("event_id")!=event_id:
+            if (review.get("state")!="claimed" or review.get("event_id")!=event_id
+                    or review_retry_id(review)!=retry_id):
                 return False
             body=None
             if (not permitted or not policy.execution_enabled
