@@ -1665,8 +1665,9 @@ class AgentRelay:
         try:
             if self.missions is None:
                 reply = 'Миссии отключены.'
-            elif verb in ('start', 'start-admission', 'start-execute', 'start-execute-review', 'start-integrate'):
-                integrate = verb == 'start-integrate'
+            elif verb in ('start', 'start-admission', 'start-execute', 'start-execute-review', 'start-integrate', 'start-autonomous'):
+                autonomous = verb == 'start-autonomous'
+                integrate = verb == 'start-integrate' or autonomous
                 review = verb == 'start-execute-review' or integrate
                 execute = verb in ('start-execute', 'start-execute-review') or integrate
                 preview = verb == 'start-admission' or execute
@@ -1682,7 +1683,8 @@ class AgentRelay:
                     request, owner_user_id=sender['id'], message_id=message['message_id'], policy=policy,
                     arm_cognition=self.config.mission_cognition_enabled is True,
                     admission_preview=preview, execution_grant=execute, arm_review=review,
-                    integration=integrate, format_recovery=self.config.mission_cognition_enabled is True))
+                    integration=integrate, format_recovery=self.config.mission_cognition_enabled is True,
+                    autonomous=autonomous))
                 reply = ('Миссия не создана: ассистент остановлен или поколение изменилось.' if mission is None else
                          'Миссия сохранена: ' + mission['mission_id'] + '\nПроект: ' + mission['project'] +
                          ('\nПервый когнитивный ход ожидает запуска.'
@@ -1693,6 +1695,8 @@ class AgentRelay:
                         reply += '\nNA-07.5.4: разрешена одна автоматическая оценка результата без нового исполнения.'
                     if integrate:
                         reply += '\nВетка миссии (запланирована): ' + mission['integration']['branch']
+                    if autonomous:
+                        reply += '\nАвтономное разрешение: bounded_sequential. Сейчас доступен только первый запуск и его оценка; последующие задачи — предварительный допуск без исполнения.'
                 elif mission and preview:
                     reply += '\nNA-07.5.1: предварительная проверка допуска, без исполнения.'
             elif verb == 'review':
@@ -1753,6 +1757,19 @@ class AgentRelay:
                     policy=self._mission_policy(generation)))
                 reply = ('Разрешена ровно одна следующая задача по сохранённому допуску и SHA.'
                          if changed else 'Продолжение не разрешено: состояние, владелец, допуск, бюджет или предыдущий запуск.')
+            elif verb == 'autonomous-preview' and not argument:
+                generation = self.control.generation() if expected_generation is None else expected_generation
+                result = self.control.admit(generation,lambda: self.missions.autonomous_preview(
+                    self._mission_policy(generation),self._continuation_facts()))
+                if result is None:
+                    reply = 'Автономный допуск недоступен: остановка или изменение поколения.'
+                else:
+                    reply = 'Autonomous preview: ' + result['outcome'] + ' · ' + result['reason']
+                    if result.get('task_no'):
+                        reply += '\nTask: ' + str(result['task_no']) + '\nParent SHA: ' + result['base_sha']
+                    if result.get('decision'):
+                        reply += '\nПредложение: ' + result['decision']['task']
+                    reply += '\nУдалённая ветка не перепроверялась. Исполнение не разрешено этим допуском.'
             elif verb == 'ledger':
                 if argument and not re.fullmatch(r'[1-9][0-9]?',argument.strip()):
                     raise MissionRejected('ledger_requires_page_number')
@@ -1776,6 +1793,8 @@ class AgentRelay:
                     reply += '\nСрок разрешения (UTC): ' + time.strftime('%Y-%m-%d %H:%M:%S',time.gmtime(mission['expires_at']))
                     if mission.get('renewal'):
                         reply += '\nРазрешение обновлено; исходный grant сохранён.'
+                if mission and mission.get('autonomous_grant'):
+                    reply += '\nAutonomous grant: bounded_sequential · дальнейшее исполнение ещё отключено.'
                 if mission and mission.get('cognition'):
                     cognition = mission['cognition']
                     reply += f"\nКогнитивные ходы: {mission['used_decisions']}/{mission['max_decisions']} · {cognition['state']}"
@@ -1908,7 +1927,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:

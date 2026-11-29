@@ -58,6 +58,8 @@ def mission_prompt(mission: dict, agent_name: str) -> str:
                    verified_mission_results=[], execution_enabled=False)
     if mission.get("integration"):
         context["integration"] = mission["integration"]
+    if mission.get("autonomous_grant"):
+        context["autonomous_grant"] = mission["autonomous_grant"]
     return (
         "[AgentRelay / NA-07.4 autonomous mission observation]\n"
         "You are the named agent's mission planning lane, not the Telegram chat or Developer. "
@@ -86,6 +88,8 @@ def review_prompt(mission: dict, agent_name: str) -> str:
                    execution_enabled=False)
     if mission.get("integration"):
         context["integration"] = mission["integration"]
+    if mission.get("autonomous_grant"):
+        context["autonomous_grant"] = mission["autonomous_grant"]
     return (
         "[AgentRelay / NA-07.5.4 post-result observation]\n"
         "Evaluate ONLY this mission against its criteria using the supplied Host evidence. "

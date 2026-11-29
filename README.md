@@ -1573,3 +1573,26 @@ budget counters and grant checks remain authoritative; ledger counts
 are observational and status reports discrepancies. Ledger pages are
 read-only, six entries per page; no model calls, no external actions,
 no third task or formal completion. No new settings.
+
+### NA-07.6.3.4.3 — Autonomous Continuation Grant (preview only)
+
+    /mission@ragnacobot start-autonomous demo 1440 20 10 20 | goal | criteria
+    /mission@ragnacobot autonomous-preview
+
+New explicit owner opt-in only. Immutable bounded_sequential grant in the
+original mission body, with the same owner, chat, generation, deadline,
+repository, isolated integration branch, criteria and budgets. One direct
+GitHub Developer turn per task, no merge, peer delegation or formal finish.
+Existing start-integrate grants are not upgraded. The existing first-task
+execution and first-result review run as before. The next-task evaluator
+reads the common ledger, requires a gap-free verified historical lineage,
+matching returned work, event, proposal, and observed review, exact
+budget accounting and one reserved future review decision. A stopping
+decision is not permission to create another task; repeated task text
+is rejected. A candidate binds the grant, full ledger digest, counters,
+prior event and exact parent. Preview is read-only (except existing
+expiry refresh); it never claims a remote observation or reserves work.
+Manual continuation and first-checkpoint renewal are not supported on
+this new grant type yet. Automatic continuation, native task writes,
+remote preflight/dispatch and formal goal evaluation are later stages.
+This is an authority envelope, not a semantic sandbox for model text.

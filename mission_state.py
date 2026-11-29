@@ -20,6 +20,7 @@ from mission_cognition import FORMAT_CODES, FAILURE_CODES
 from mission_continuation import checkpoint, remaining, evaluate_continuation
 from mission_accumulated import accumulated_checkpoint
 from mission_ledger import initialize_task_ledger, read_task_ledger
+from mission_autonomous import AUTONOMOUS_GRANT, evaluate_autonomous
 from mission_cognition import parse_decision
 
 
@@ -202,8 +203,13 @@ class MissionStore:
                policy: MissionPolicy, arm_cognition: bool = False,
                admission_preview: bool = False, execution_grant: bool = False,
                arm_review: bool = False, integration: bool = False,
-               format_recovery: bool = False) -> dict:
+               format_recovery: bool = False, autonomous: bool = False) -> dict:
         request.validate()
+        if type(autonomous) is not bool:
+            raise MissionRejected("invalid_autonomous_flag")
+        if autonomous and not (integration and arm_review and execution_grant
+                and admission_preview and arm_cognition and policy.execution_enabled):
+            raise MissionRejected("autonomous_requires_integrated_execution")
         if integration and not arm_review:
             raise MissionRejected("integration_requires_review_and_execution")
         if arm_review and (not execution_grant or request.max_decisions < 2):
@@ -261,6 +267,8 @@ class MissionStore:
                 grant["base_required"] = True
                 grant["integration_branch"] = ("agentrelay/" + self.journal.agent_id
                                                 + "/mission-" + grant["mission_id"])
+            if autonomous:
+                grant["autonomous_grant"] = dict(AUTONOMOUS_GRANT)
             body = json.dumps(grant, ensure_ascii=False, sort_keys=True)
             db.execute("""INSERT INTO missions(mission_id, chat_id, message_id, grant_body, status)
                           VALUES (?, ?, ?, ?, 'active')""",
@@ -287,6 +295,17 @@ class MissionStore:
             return self._with_cognition(db, self._row(db.execute(
                 "SELECT grant_body, status, ended_at, end_reason FROM missions ORDER BY seq DESC LIMIT 1"
             ).fetchone()))
+
+    def autonomous_preview(self, policy: MissionPolicy, facts: AdmissionFacts) -> dict:
+        """Read-only preview under the same transaction as current policy refresh."""
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now = int(self.clock())
+            self._refresh(db,policy,now)
+            mission = self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions ORDER BY seq DESC LIMIT 1").fetchone()))
+            return evaluate_autonomous(mission,policy,facts,now=now)
 
     def _with_cognition(self, db, mission):
         if mission is not None:
@@ -511,6 +530,7 @@ class MissionStore:
                     or mission["generation"] != policy.generation
                     or policy.projects.get(mission["project"]) != mission["repository"]
                     or not policy.execution_enabled or mission.get("second_task")
+                    or mission.get("autonomous_grant")
                     or any(r["state"] in ("ready","claimed") for r in mission.get("recoveries",[]))
                     or mission.get("cognition",{}).get("state") != "observed"
                     or mission.get("review",{}).get("state") != "observed"):
@@ -548,7 +568,7 @@ class MissionStore:
 
     @staticmethod
     def _second_candidate(mission, facts):
-        if not mission or not remaining(mission):
+        if not mission or mission.get("autonomous_grant") or not remaining(mission):
             return None
         attempt = mission.get("continuation_preview") or {}
         old = attempt.get("result") or {}
@@ -655,7 +675,8 @@ class MissionStore:
                 "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=? AND status='active'",
                 (mission_id,)).fetchone()))
             cp = checkpoint(mission)
-            if (not cp or not policy.execution_enabled or mission["owner_user_id"] != owner_user_id
+            if (not cp or not policy.execution_enabled or mission.get("autonomous_grant")
+                    or mission["owner_user_id"] != owner_user_id
                     or not remaining(mission,replan=cp["review_action"] == "escalate")):
                 return False
             for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task","mission_renewals","mission_accumulated_reviews"):
