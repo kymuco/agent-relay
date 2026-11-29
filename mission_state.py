@@ -903,10 +903,14 @@ class MissionStore:
             db.execute("""UPDATE mission_source_evidence SET state='interrupted',reason='restart_after_claim',ended_at=?
                 WHERE state='claimed'""",(int(self.clock()),))
 
-    def claim_test_evidence(self,mid,*,owner_user_id,message_id,policy,projects):
+    def claim_test_evidence(self,mid,*,owner_user_id,message_id,policy,projects,denial=None):
+        def reject(reason):
+            if denial is not None:
+                denial.append(reason)
+            return None
         if (not isinstance(mid,str) or not re.fullmatch(r"[0-9a-f]{32}",mid)
                 or type(owner_user_id) is not int or type(message_id) is not int or message_id<=0):
-            return None
+            return reject("invalid_request")
         with closing(self.journal._connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
             self.journal._check_identity(db)
@@ -914,11 +918,20 @@ class MissionStore:
             self._refresh(db,policy,now)
             m=self._with_cognition(db,self._row(db.execute(
                 "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
-            if not m or m["mission_id"]!=mid or m["project"] not in projects:
-                return None
+            if not m or m["mission_id"]!=mid:
+                row=db.execute("SELECT grant_body,status,end_reason FROM missions WHERE mission_id=?",(mid,)).fetchone()
+                if row and json.loads(row[0]).get("owner_user_id")==owner_user_id and owner_user_id in policy.owners:
+                    return reject("mission_"+row[1]+("_"+row[2] if row[2] else ""))
+                return reject("active_mission_not_found")
+            if m["owner_user_id"]!=owner_user_id or owner_user_id not in policy.owners:
+                return reject("owner_mismatch")
+            if m["project"] not in projects:
+                return reject("local_unittest_project_not_enabled")
+            if m.get("test_evidence"):
+                return reject("test_evidence_already_claimed")
             cp=test_candidate(m,policy,owner_user_id)
-            if not cp or m.get("test_evidence"):
-                return None
+            if not cp:
+                return reject("stopping_grant_or_test_checkpoint_not_ready")
             for table in ("missions","mission_reviews","mission_cognition_recovery",
                           "mission_continuation_preview","mission_second_task","mission_renewals",
                           "mission_accumulated_reviews","mission_verification_recovery",
@@ -926,7 +939,7 @@ class MissionStore:
                           "mission_review_recovery","mission_source_evidence","mission_test_evidence"):
                 if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                               (policy.chat_id,message_id)).fetchone():
-                    return None
+                    return reject("source_message_already_used")
             db.execute("""INSERT INTO mission_test_evidence
                 (mission_id,task_no,chat_id,message_id,owner_user_id,request_body,request_sha256,state,claimed_at)
                 VALUES (?,?,?,?,?,?,?,'claimed',?)""",(mid,cp["task_no"],policy.chat_id,message_id,owner_user_id,

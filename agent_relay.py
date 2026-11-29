@@ -4111,11 +4111,14 @@ class AgentRelay:
         try:
             if self.work.admission_snapshot().get("status") in ("queued","running"):
                 return "Test Evidence · blocked · executor_busy"
+            denial=[]
             cp=self.control.admit(generation,lambda:self.missions.claim_test_evidence(
                 mid,owner_user_id=owner,message_id=message_id,policy=self._mission_policy(generation),
-                projects=self._test_evidence_projects()))
+                projects=self._test_evidence_projects(),denial=denial))
             if cp is None:
-                return "Test Evidence · blocked · checkpoint_or_scope_not_ready_or_already_claimed"
+                reason=denial[0] if denial else "control_generation_changed"
+                LOG.info("NA-07.8.2.2 · test evidence admission blocked · %s",reason)
+                return "Test Evidence · blocked · "+reason
             self._start_managed_thread(threading.Thread(target=self._run_test_evidence,args=(cp,generation),
                 daemon=True,name="AgentRelayTestEvidence"))
             launched=True

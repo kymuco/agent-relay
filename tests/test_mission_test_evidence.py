@@ -136,6 +136,22 @@ class MissionTestEvidenceTests(unittest.TestCase):
             self.assertIn("Checkpoint: matches",status(after))
             self.assertIsNone(self.claim(message=98851))
 
+    def test_claim_denial_explains_expiry_scope_and_owner(self):
+        m=self.store.latest(self.policy)
+        def claim(owner,projects):
+            denial=[]
+            result=self.store.claim_test_evidence(m["mission_id"],owner_user_id=owner,
+                message_id=98899,policy=self.policy,projects=projects,denial=denial)
+            self.assertIsNone(result)
+            self.assertEqual(len(denial),1)
+            return denial[0]
+        self.assertEqual(claim(-1,{"demo"}),"owner_mismatch")
+        self.assertEqual(claim(m["owner_user_id"],set()),"local_unittest_project_not_enabled")
+        self.store.clock=lambda:m["expires_at"]
+        self.assertEqual(claim(m["owner_user_id"],{"demo"}),"mission_expired_deadline_reached")
+        self.assertEqual(self.store.latest(self.policy)["status"],"expired")
+        self.assertFalse(self.store.latest(self.policy).get("test_evidence"))
+
     def test_checkpoint_diagnoses_missing_source_and_wrong_sha(self):
         m=self.store.latest(self.policy)
         cp=self.cp()
