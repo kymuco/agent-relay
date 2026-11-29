@@ -1794,3 +1794,18 @@ entailment. Unknown may cite missing evidence or no references. A valid result
 is assessment-only, including when all criteria are marked satisfied. No model
 call, storage, scheduler, new grant, completion admission, or formal finish.
 Read-only command: /mission@ragnacobot goal-contract.
+
+### NA-07.7.2 — Goal Evaluation Cognition
+
+Existing autonomous missions require explicit owner /mission@ragnacobot
+ evaluate-goal after a verified propose_finish checkpoint and settled regression
+and snapshot observations. A durable ready/claimed attempt binds exact contract,
+manifest, intent, event and budget; claim charges one existing cognition decision.
+Only one attempt per mission in this stage. Claimed attempts are interrupted on
+restart and never replayed. The existing mission CWA lane receives one canonical
+read-only assessment prompt; strict validation occurs against current Host data
+at persistence, with generation/expiry/checkpoint fencing. Review decisions and
+bounded failure diagnostics are now typed evidence; recorded decisions are not
+proof of their truth. No Developer, merge, new grant, or completion transition.
+Historical task admission accounting excludes the separate evaluation debit;
+total budget still includes it. Read result: /mission@ragnacobot goal-evaluation.

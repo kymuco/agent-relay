@@ -141,7 +141,7 @@ def native_admissions_valid(mission, ledger):
                 or budget.get("used_tasks")!=index or budget.get("used_worker_turns")!=index
                 or budget.get("used_decisions")!=initial_budget["used_decisions"]+index-1):
             return False
-    return mission["used_decisions"]==initial_budget["used_decisions"]+len(ledger)-2+int(
+    return mission["used_decisions"]-mission.get("goal_evaluation_used_decisions",0)==initial_budget["used_decisions"]+len(ledger)-2+int(
         (ledger[-1].get("review") or {}).get("claimed_at") is not None)
 
 

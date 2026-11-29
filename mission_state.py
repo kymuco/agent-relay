@@ -17,6 +17,8 @@ from agent_events import EventJournal
 from mission_admission import AdmissionFacts, evaluate_admission
 from mission_results import bind_result
 from mission_cognition import FORMAT_CODES, FAILURE_CODES
+from mission_goal_state import initialize_goal, read_goal, goal_candidate
+from mission_goal_evaluation import GoalEvaluationError, parse_evaluation
 from mission_continuation import checkpoint, remaining, evaluate_continuation
 from mission_accumulated import accumulated_checkpoint
 from mission_ledger import initialize_task_ledger, read_task_ledger
@@ -170,6 +172,7 @@ class MissionStore:
             initialize_post_commit(db)
             initialize_regression(db)
             initialize_snapshot(db)
+            initialize_goal(db)
 
     @staticmethod
     def _row(row):
@@ -253,6 +256,8 @@ class MissionStore:
                                   (policy.chat_id,message_id)).fetchone()
                     or db.execute("SELECT 1 FROM mission_accumulated_reviews WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()):
+                raise MissionRejected("source_already_used")
+            if db.execute("SELECT 1 FROM mission_goal_evaluations WHERE chat_id=? AND message_id=?", (policy.chat_id,message_id)).fetchone():
                 raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM missions WHERE status='active'").fetchone():
                 raise MissionRejected("mission_already_active")
@@ -440,6 +445,11 @@ class MissionStore:
             snapshots = read_snapshots(db,mission["mission_id"])
             if snapshots:
                 mission["project_snapshots"] = snapshots
+            goal_eval=read_goal(db,mission["mission_id"])
+            if goal_eval:
+                mission["goal_evaluation"]=goal_eval
+                mission["goal_evaluation_used_decisions"]=int(goal_eval["claimed_at"] is not None)
+                mission["used_decisions"]+=mission["goal_evaluation_used_decisions"]
             post_commits = read_post_commits(db,mission["mission_id"])
             if post_commits:
                 mission["post_commits"] = post_commits
@@ -456,6 +466,87 @@ class MissionStore:
                         request=request,state=state,claimed_at=claimed,ended_at=ended,reason=reason,
                         evidence=json.loads(evidence) if evidence else None))
         return mission
+
+    def arm_goal_evaluation(self, *, owner_user_id, message_id, policy):
+        if type(owner_user_id) is not int or type(message_id) is not int or message_id<=0:
+            return False
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            self._refresh(db,policy,int(self.clock()))
+            mission=self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
+            cp=goal_candidate(mission,policy)
+            if not cp or mission["owner_user_id"]!=owner_user_id or mission.get("goal_evaluation"):
+                return False
+            for table in ("missions","mission_reviews","mission_cognition_recovery",
+                          "mission_continuation_preview","mission_second_task","mission_renewals",
+                          "mission_accumulated_reviews","mission_verification_recovery","mission_goal_evaluations"):
+                if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
+                              (policy.chat_id,message_id)).fetchone():
+                    return False
+            return db.execute("""INSERT OR IGNORE INTO mission_goal_evaluations
+                (mission_id,chat_id,message_id,owner_user_id,request_body,request_sha256,state)
+                VALUES (?,?,?,?,?,?,'ready')""",(cp["mission_id"],policy.chat_id,message_id,owner_user_id,
+                json.dumps(cp,ensure_ascii=False,sort_keys=True),checkpoint_digest(cp))).rowcount==1
+
+    def claim_goal_evaluation(self,policy):
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            mission=self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
+            a=(mission or {}).get("goal_evaluation") or {}
+            if a.get("state")!="ready":
+                return None
+            if goal_candidate(mission,policy)!=a["request"]:
+                db.execute("""UPDATE mission_goal_evaluations SET state='discarded',ended_at=?,
+                    reason='grant_or_checkpoint_changed' WHERE mission_id=? AND state='ready'""",(now,mission["mission_id"]))
+                return None
+            db.execute("""UPDATE mission_goal_evaluations SET state='claimed',claimed_at=?
+                WHERE mission_id=? AND state='ready'""",(now,mission["mission_id"]))
+            return self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
+                (mission["mission_id"],)).fetchone()))
+
+    def finish_goal_evaluation(self,mid,request,policy,*,text=None,reason="turn_failed",permitted=True):
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            mission=self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",(mid,)).fetchone()))
+            a=(mission or {}).get("goal_evaluation") or {}
+            if a.get("state")!="claimed" or a["request"]!=request:
+                return False
+            result=None
+            if not permitted or goal_candidate(mission,policy,claimed=True)!=request:
+                state,reason="discarded","grant_or_checkpoint_changed"
+            elif text is None:
+                state,reason="failed",reason if reason in FAILURE_CODES else "turn_failed"
+            else:
+                try:
+                    result=parse_evaluation(text,mission)
+                    state,reason="observed",None
+                except GoalEvaluationError as exc:
+                    state,reason="failed",str(exc)
+            return db.execute("""UPDATE mission_goal_evaluations SET state=?,ended_at=?,reason=?,
+                evaluation_body=?,evaluation_sha256=? WHERE mission_id=? AND state='claimed'""",
+                (state,now,reason,json.dumps(result,ensure_ascii=False,sort_keys=True) if result else None,
+                 checkpoint_digest(result) if result else None,mid)).rowcount==1
+
+    def recover_goal_evaluation(self,*,enabled):
+        with closing(self.journal._connect()) as db,db:
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            db.execute("""UPDATE mission_goal_evaluations SET state='interrupted',ended_at=?,
+                reason='restart_after_claim' WHERE state='claimed'""",(now,))
+            if not enabled:
+                db.execute("""UPDATE mission_goal_evaluations SET state='discarded',ended_at=?,
+                    reason='cognition_disabled' WHERE state='ready'""",(now,))
 
     def claim_regression(self, policy):
         """At most one read-only observation per verified task, no budget debit."""

@@ -230,3 +230,29 @@ class MissionCognition:
         except Exception as exc:
             raise CognitionFailure("identity_failed") from exc
         return parse_decision(getattr(result, "text", None))
+
+
+    def goal_turn(self,mission):
+        """One canonical response on the existing mission lane, no action parser."""
+        from mission_goal_evaluation import goal_prompt
+        cid=self.registry.get("mission")
+        params={"conversation":cid} if cid else {}
+        prompt=goal_prompt(mission)
+        try:
+            result=self.send(prompt,purpose="mission.goal_evaluation",client=self.client,
+                             verify_final_text=True,**params)
+        except Exception as exc:
+            stage=getattr(exc,"request_stage",None)
+            code=("canonical_response_failed" if stage in ("canonical_final_text","conversation_fetch")
+                  else "transport_failed" if stage in ("transport","transport_timeout","conversation_stream")
+                  or isinstance(exc,(OSError,TimeoutError)) else "send_failed")
+            raise CognitionFailure(code) from exc
+        try:
+            returned=response_conversation_id(result)
+            if cid and returned!=cid:
+                raise ValueError("Mission response belongs to another conversation")
+            if not cid:
+                self.registry.remember("mission",returned)
+        except Exception as exc:
+            raise CognitionFailure("identity_failed") from exc
+        return getattr(result,"text",None)
