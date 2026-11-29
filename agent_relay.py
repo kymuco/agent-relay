@@ -669,6 +669,7 @@ class AgentRelay:
             self.missions.recover_recovery(enabled=config.mission_cognition_enabled)
             self.missions.recover_continuation_previews(enabled=config.mission_cognition_enabled and config.mission_execution_enabled)
             self.missions.recover_second_tasks(enabled=config.mission_execution_enabled)
+            self.missions.recover_accumulated_reviews(enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
         self.work_repos = (parse_repositories(config.work_repos)
                            if config.work_enabled and config.work_executor == 'github' else {})
         self.feedback_projects = parse_feedback_projects(config.work_feedback_projects, {
@@ -1720,6 +1721,15 @@ class AgentRelay:
                     policy=self._mission_policy(generation)))
                 reply = ('Разрешена одна предварительная оценка продолжения по точному SHA. Без нового Developer.'
                          if changed else 'Предварительный допуск не разрешён: состояние, владелец, база, бюджет или предыдущая попытка.')
+            elif verb == 'review-accumulated':
+                if self.mission_cognition is None or self.config.mission_execution_enabled is not True:
+                    raise MissionRejected('accumulated_review_not_enabled')
+                generation = self.control.generation() if expected_generation is None else expected_generation
+                changed = self.control.admit(generation,lambda: self.missions.arm_accumulated_review(
+                    argument.strip(),owner_user_id=sender['id'],message_id=message['message_id'],
+                    policy=self._mission_policy(generation)))
+                reply = ('Разрешена одна накопительная оценка двух результатов. Без нового Developer и завершения миссии.'
+                         if changed else 'Накопительная оценка не разрешена: состояние, владелец, checkpoint, бюджет или предыдущая попытка.')
             elif verb == 'renew':
                 if self.mission_cognition is None or self.config.mission_execution_enabled is not True:
                     raise MissionRejected('renewal_not_enabled')
@@ -1866,14 +1876,27 @@ class AgentRelay:
                         failure = evidence.get('failure_evidence')
                         if failure:
                             reply += f"\nДиагностика задачи 2: {failure['capture']} · записей {len(failure['failures'])}"
-                    reply += '\nСледующая когнитивная оценка и третья задача пока не разрешены.'
+                    acc = mission.get('accumulated_review')
+                    if acc:
+                        reply += '\nAccumulated review: ' + acc['state']
+                        decision = acc.get('decision')
+                        if decision:
+                            reply += '\nНакопительное решение (не исполнено): ' + decision['action']
+                            reply += '\n' + decision['reason'][:1000]
+                            if decision['task']:
+                                reply += '\nПредложение следующей задачи: ' + decision['task'][:1600]
+                        elif acc.get('reason'):
+                            reply += '\nПричина: ' + acc['reason']
+                        reply += '\nТретья задача и формальное завершение не разрешены.'
+                    else:
+                        reply += '\nСледующая когнитивная оценка и третья задача пока не разрешены.'
             elif verb == 'revoke':
                 changed = self.missions.revoke(argument.strip(), owner_user_id=sender['id'],
                                                policy=self._mission_policy())
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -3541,6 +3564,54 @@ class AgentRelay:
                 finally:
                     self._native_worker_lock.release()
 
+    def _run_accumulated_review(self, mission: dict, generation: int) -> None:
+        attempt = mission['accumulated_review']
+        event_id = attempt['checkpoint']['event_id']
+        decision,reason = None,'turn_failed'
+        try:
+            if self._run_permitted(generation):
+                current = self.missions.latest(self._mission_policy(generation))
+                acc = (current or {}).get('accumulated_review') or {}
+                if (current and current['mission_id'] == mission['mission_id']
+                        and current['status'] == 'active' and acc.get('state') == 'claimed'
+                        and acc.get('checkpoint') == attempt['checkpoint']):
+                    decision = self.mission_cognition.turn(mission,accumulated=True)
+        except Exception as exc:
+            reason = failure_code(exc)
+            LOG.warning('NA-07.6.3.4.1 accumulated review failed (%s)',reason)
+        try:
+            if not self._shutdown.is_set():
+                saved = self.control.admit(generation,lambda: self.missions.finish_accumulated_review(
+                    mission['mission_id'],event_id,self._mission_policy(generation),
+                    decision=decision,reason=reason))
+                if saved:
+                    LOG.info('NA-07.6.3.4.1 · accumulated review recorded (no execution)')
+                    return
+            self.missions.finish_accumulated_review(mission['mission_id'],event_id,self._mission_policy(),
+                permitted=False)
+        except (OSError,sqlite3.Error,ValueError) as exc:
+            LOG.warning('NA-07.6.3.4.1 accumulated review unavailable (%s); no replay',type(exc).__name__)
+
+    def _tick_accumulated_review(self) -> None:
+        if (self.missions is None or self.mission_cognition is None
+                or not self.config.mission_execution_enabled or self._shutdown.is_set() or self.control.paused):
+            return
+        if self._mission_thread is not None and self._mission_thread.is_alive():
+            return
+        if self._native_worker_lock.locked():
+            return
+        generation = self.control.generation()
+        try:
+            mission = self.control.admit(generation,lambda: self.missions.claim_accumulated_review(
+                self._mission_policy(generation)))
+            if mission is None:
+                return
+            self._mission_thread = threading.Thread(target=self._run_accumulated_review,
+                args=(mission,generation),daemon=True,name='AgentRelayAccumulatedReview')
+            self._start_managed_thread(self._mission_thread)
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            LOG.warning('NA-07.6.3.4.1 accumulated review deferred or interrupted (%s)',type(exc).__name__)
+
     def _collect_mission_results(self) -> None:
         if self.missions is None or self.work is None:
             return
@@ -3642,6 +3713,7 @@ class AgentRelay:
                 self._tick_mission_recovery()
                 self._tick_continuation_preview()
                 self._tick_second_task()
+                self._tick_accumulated_review()
                 updates = self.api.call('getUpdates', {
                     'offset': self.cursor.offset,
                     'timeout': 30,

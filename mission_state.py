@@ -18,6 +18,8 @@ from mission_admission import AdmissionFacts, evaluate_admission
 from mission_results import bind_result
 from mission_cognition import FORMAT_CODES, FAILURE_CODES
 from mission_continuation import checkpoint, remaining, evaluate_continuation
+from mission_accumulated import accumulated_checkpoint
+from mission_cognition import parse_decision
 
 
 class MissionRejected(ValueError):
@@ -148,6 +150,11 @@ class MissionStore:
                 generation INTEGER NOT NULL, renewed_at INTEGER NOT NULL,
                 previous_expires_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
                 preview_body TEXT NOT NULL, UNIQUE(chat_id,message_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_accumulated_reviews (
+                mission_id TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                owner_user_id INTEGER NOT NULL, checkpoint_body TEXT NOT NULL, state TEXT NOT NULL,
+                claimed_at INTEGER, ended_at INTEGER, decision_body TEXT, reason TEXT,
+                UNIQUE(chat_id,message_id))""")
             # Earlier one-shot dispatches charged one turn, but did not record invocation.
             db.execute("""INSERT OR IGNORE INTO mission_worker_turns
                           SELECT mission_id,1,'legacy_reserved' FROM mission_dispatch""")
@@ -226,6 +233,8 @@ class MissionStore:
                     or db.execute("SELECT 1 FROM mission_second_task WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()
                     or db.execute("SELECT 1 FROM mission_renewals WHERE chat_id=? AND message_id=?",
+                                  (policy.chat_id,message_id)).fetchone()
+                    or db.execute("SELECT 1 FROM mission_accumulated_reviews WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()):
                 raise MissionRejected("source_already_used")
             if db.execute("SELECT 1 FROM missions WHERE status='active'").fetchone():
@@ -377,7 +386,105 @@ class MissionStore:
                 mission["renewal"] = dict(seq=seq,renewed_at=at,previous_expires_at=old,expires_at=new)
                 if mission.get("continuation_preview"):
                     mission["continuation_preview"]["result"] = json.loads(body)
+            acc = db.execute("""SELECT checkpoint_body,state,claimed_at,decision_body,reason
+                FROM mission_accumulated_reviews WHERE mission_id=?""",(mission["mission_id"],)).fetchone()
+            if acc:
+                body,state,claimed,decision,reason = acc
+                mission["accumulated_review"] = dict(checkpoint=json.loads(body),state=state,
+                    decision=json.loads(decision) if decision else None,reason=reason)
+                mission["used_decisions"] += int(claimed is not None)
         return mission
+
+    def arm_accumulated_review(self, mission_id: str, *, owner_user_id: int,
+                               message_id: int, policy: MissionPolicy) -> bool:
+        """One explicit read-only review of the verified second checkpoint."""
+        if (not isinstance(mission_id,str) or not re.fullmatch(r"[0-9a-f]{32}",mission_id)
+                or type(owner_user_id) is not int or owner_user_id not in policy.owners
+                or type(message_id) is not int or message_id <= 0):
+            raise MissionRejected("invalid_accumulated_review_source")
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            self._refresh(db,policy,int(self.clock()))
+            mission = self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=? AND status='active'",
+                (mission_id,)).fetchone()))
+            cp = accumulated_checkpoint(mission)
+            if (not policy.execution_enabled or not cp or mission["owner_user_id"] != owner_user_id
+                    or mission["used_decisions"] >= mission["max_decisions"]):
+                return False
+            for table in ("missions","mission_reviews","mission_cognition_recovery",
+                          "mission_continuation_preview","mission_second_task","mission_renewals",
+                          "mission_accumulated_reviews"):
+                if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
+                              (policy.chat_id,message_id)).fetchone():
+                    return False
+            return db.execute("""INSERT OR IGNORE INTO mission_accumulated_reviews
+                (mission_id,chat_id,message_id,owner_user_id,checkpoint_body,state)
+                VALUES (?,?,?,?,?,'ready')""",(mission_id,policy.chat_id,message_id,owner_user_id,
+                json.dumps(cp,ensure_ascii=False,sort_keys=True))).rowcount == 1
+
+    def claim_accumulated_review(self, policy: MissionPolicy) -> dict | None:
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now = int(self.clock())
+            self._refresh(db,policy,now)
+            mission = self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
+            attempt = (mission or {}).get("accumulated_review") or {}
+            if not policy.execution_enabled or attempt.get("state") != "ready":
+                return None
+            if (accumulated_checkpoint(mission) != attempt["checkpoint"]
+                    or mission["used_decisions"] >= mission["max_decisions"]):
+                db.execute("""UPDATE mission_accumulated_reviews SET state='discarded',ended_at=?,
+                    reason='checkpoint_or_budget_changed' WHERE mission_id=? AND state='ready'""",
+                    (now,mission["mission_id"]))
+                return None
+            db.execute("""UPDATE mission_accumulated_reviews SET state='claimed',claimed_at=?
+                WHERE mission_id=? AND state='ready'""",(now,mission["mission_id"]))
+            return self._with_cognition(db,mission)
+
+    def finish_accumulated_review(self, mission_id: str, event_id: str, policy: MissionPolicy,
+                                  *, decision=None, reason="turn_failed", permitted=True) -> bool:
+        reason = reason if reason in FAILURE_CODES else "turn_failed"
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now = int(self.clock())
+            self._refresh(db,policy,now)
+            mission = self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
+                (mission_id,)).fetchone()))
+            attempt = (mission or {}).get("accumulated_review") or {}
+            if attempt.get("state") != "claimed" or attempt["checkpoint"]["event_id"] != event_id:
+                return False
+            body = None
+            if (not permitted or not policy.execution_enabled
+                    or accumulated_checkpoint(mission) != attempt["checkpoint"]
+                    or mission["used_decisions"] > mission["max_decisions"]):
+                state,reason = "discarded","grant_or_checkpoint_changed"
+            elif decision is None:
+                state = "failed"
+            else:
+                try:
+                    body = json.dumps(parse_decision(json.dumps(decision,ensure_ascii=False)),ensure_ascii=False)
+                    state,reason = "observed",None
+                except (TypeError,ValueError):
+                    state,reason = "failed","format_json"
+            return db.execute("""UPDATE mission_accumulated_reviews SET state=?,ended_at=?,
+                decision_body=?,reason=? WHERE mission_id=? AND state='claimed'""",
+                (state,now,body,reason,mission_id)).rowcount == 1
+
+    def recover_accumulated_reviews(self, *, enabled: bool):
+        with closing(self.journal._connect()) as db, db:
+            self.journal._check_identity(db)
+            now = int(self.clock())
+            db.execute("""UPDATE mission_accumulated_reviews SET state='interrupted',ended_at=?,
+                reason='restart_after_claim' WHERE state='claimed'""",(now,))
+            if not enabled:
+                db.execute("""UPDATE mission_accumulated_reviews SET state='discarded',ended_at=?,
+                    reason='cognition_disabled' WHERE state='ready'""",(now,))
 
     def renew(self, mission_id: str, minutes: int, *, owner_user_id: int,
               message_id: int, policy: MissionPolicy) -> dict | None:
@@ -406,7 +513,7 @@ class MissionStore:
                     or mission.get("review",{}).get("state") != "observed"):
                 return None
             for table in ("missions","mission_reviews","mission_cognition_recovery",
-                          "mission_continuation_preview","mission_second_task","mission_renewals"):
+                          "mission_continuation_preview","mission_second_task","mission_renewals","mission_accumulated_reviews"):
                 if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                               (policy.chat_id,message_id)).fetchone():
                     return None
@@ -470,7 +577,7 @@ class MissionStore:
             if (not policy.execution_enabled or not candidate or mission["owner_user_id"] != owner_user_id
                     or mission.get("second_task")):
                 return False
-            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task","mission_renewals"):
+            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task","mission_renewals","mission_accumulated_reviews"):
                 if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                               (policy.chat_id,message_id)).fetchone():
                     return False
@@ -548,7 +655,7 @@ class MissionStore:
             if (not cp or not policy.execution_enabled or mission["owner_user_id"] != owner_user_id
                     or not remaining(mission,replan=cp["review_action"] == "escalate")):
                 return False
-            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task","mission_renewals"):
+            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task","mission_renewals","mission_accumulated_reviews"):
                 if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                               (policy.chat_id,message_id)).fetchone():
                     return False
@@ -718,7 +825,7 @@ class MissionStore:
                     or review.get("event_id") != mission["work_result"]["event_id"]
                     or mission["used_decisions"] >= mission["max_decisions"]):
                 return False
-            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task","mission_renewals"):
+            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview","mission_second_task","mission_renewals","mission_accumulated_reviews"):
                 if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                               (policy.chat_id,message_id)).fetchone():
                     return False
@@ -843,6 +950,8 @@ class MissionStore:
                     or db.execute("SELECT 1 FROM mission_second_task WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()
                     or db.execute("SELECT 1 FROM mission_renewals WHERE chat_id=? AND message_id=?",
+                                  (policy.chat_id,message_id)).fetchone()
+                    or db.execute("SELECT 1 FROM mission_accumulated_reviews WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone()):
                 return False
             return db.execute("""INSERT OR IGNORE INTO mission_reviews

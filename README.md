@@ -1532,3 +1532,20 @@ operation at renewal. The prior remote observation timestamp is preserved;
 continue-execute is still required and rechecks the actual remote head before
 Developer. This narrow first-checkpoint renewal does not yet recover arbitrary
 interrupted missions or renew live missions.
+
+### NA-07.6.3.4.1 — Accumulated Cognition
+
+    /mission@ragnacobot review-accumulated <mission_id>
+
+Original owner, active mission, exactly two returned tasks with matching
+terminal evidence and a verified two-commit lineage. One read-only CWA turn
+on the existing mission lane, charged at durable claim. Both results,
+original criteria, earlier decisions, remaining budget, renewal metadata
+and exact lineage are provided chronologically. Earlier failures are
+historical, not a substitute for latest-SHA evidence. Worker summaries
+and artifact metadata are not semantic verification. No fresh remote
+read, test run, third task or formal completion. The accumulated decision
+is persisted independently of earlier reviews. Revocation, expiry,
+checkpoint mismatch and interrupted claims fail closed; no automatic
+retry. Unverified second commits and expired missions after task 2
+remain recovery work for later stages.
