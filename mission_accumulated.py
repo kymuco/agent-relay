@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 
 from mission_continuation import digest
-from mission_autonomous import AUTONOMOUS_GRANT, _verified_history
+from mission_autonomous import AUTONOMOUS_GRANT, _verified_history, native_admissions_valid
 
 
 def autonomous_accumulated_checkpoint(mission):
@@ -25,8 +25,19 @@ def autonomous_accumulated_checkpoint(mission):
             or mission.get("integration_branch")!="agentrelay/"+mission["agent_id"]+"/mission-"+mission["mission_id"]):
         return None
     ledger=_verified_history(mission,require_latest_review=False)
-    if ledger is None or len(ledger)!=2:
+    if ledger is None or len(ledger)<2:
         return None
+    if len(ledger)>2:
+        if not native_admissions_valid(mission,ledger):
+            return None
+        last=ledger[-1]
+        history=ledger[:-1]+[{**last,"review":None}]
+        return dict(mission_id=mission["mission_id"],generation=mission["generation"],
+            repository=mission["repository"],branch=last["branch"],event_id=last["event_id"],
+            work_id=last["work_id"],head_sha=last["result"]["commit_sha"],authority="autonomous_grant",
+            task_no=last["task_no"],evidence_sha256=digest({"history":history,
+                "integration":mission["integration"],"grant":mission["autonomous_grant"],
+                "goal":mission["goal"],"criteria":mission["criteria"]}))
     first,last=ledger
     candidate=mission.get("autonomous_dispatch") or {}
     second=mission.get("second_task") or {}

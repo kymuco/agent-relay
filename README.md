@@ -1632,3 +1632,21 @@ The existing accumulated cognition lane, strict decision schema, generation
 fence and restart/no-replay semantics are reused. Legacy missions still
 require the explicit review-accumulated command. No third execution, formal
 finish, automatic retry or fresh remote verification is added here.
+
+### NA-07.6.3.4.4.3 — Autonomous Loop Control
+
+For bounded_sequential grants, tasks 3..30 now use native ledger rows and
+immutable per-task admission records. Each task reserves one worker turn
+and each returned verified result may claim one accumulated observation.
+All prior task admissions bind the exact ledger prefix and grant; current
+budget, last review, parent, branch and remote verification gate execution.
+First/second task and legacy manual workflows remain unchanged. No repeated
+reservation after a crash, no formal finish, no merge or peer delegation.
+A stop/wait/escalate/finish proposal, invalid/unverified checkpoint, or
+exhausted budget prevents more dispatch. Native task result binding uses
+the same event cursor transaction and exact branch/SHA verification.
+The existing persistent cognition lane sees chronological full task evidence.
+No automatic retry or repair of unverified commits; interrupted reservations
+remain charged. A stopped proposal leaves the mission active until revoked,
+expired or future formal goal evaluation. Existing autonomous grants apply
+within their original limits; non-autonomous grants are not widened.

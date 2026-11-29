@@ -106,6 +106,45 @@ def _verified_history(mission, *, require_latest_review=True):
     return ledger
 
 
+def native_admissions_valid(mission, ledger):
+    """Verify immutable reservations against their exact historical ledger prefix."""
+    if len(ledger)<3:
+        return True
+    first_candidate=ledger[1].get("admission") or {}
+    if first_candidate!=mission.get("autonomous_dispatch"):
+        return False
+    initial_budget=first_candidate.get("budget") or {}
+    if type(initial_budget.get("used_decisions")) is not int:
+        return False
+    for index in range(1,len(ledger)):
+        t,previous=ledger[index],ledger[index-1]
+        c=t.get("admission") or {}
+        if (t.get("authority")!="autonomous_grant" or c.get("schema_version")!=1
+                or c.get("outcome")!="eligible_preview"
+                or c.get("reason")!="requires_fresh_remote_and_dispatch_admission"
+                or c.get("execution_enabled") is not False or c.get("remote_checked") is not False
+                or c.get("task_no")!=index+1 or c.get("mission_id")!=mission["mission_id"]
+                or c.get("generation")!=mission["generation"] or c.get("expires_at")!=mission["expires_at"]
+                or c.get("repository")!=mission["repository"] or c.get("branch")!=t["branch"]
+                or c.get("base_sha")!=t["base_sha"] or c.get("previous_event_id")!=previous["event_id"]
+                or c.get("previous_work_id")!=previous["work_id"] or c.get("decision")!=t["decision"]
+                or c.get("grant_sha256")!=digest(mission["autonomous_grant"])
+                or c.get("history_sha256")!=digest(ledger[:index])
+                or c.get("proposal_sha256")!=t["proposal_sha256"]):
+            return False
+        identity={k:v for k,v in c.items() if k not in (
+            "schema_version","outcome","reason","execution_enabled","remote_checked","proposal_sha256")}
+        if digest(identity)!=c["proposal_sha256"]:
+            return False
+        budget=c.get("budget") or {}
+        if (any(budget.get(k)!=mission[k] for k in ("max_tasks","max_worker_turns","max_decisions"))
+                or budget.get("used_tasks")!=index or budget.get("used_worker_turns")!=index
+                or budget.get("used_decisions")!=initial_budget["used_decisions"]+index-1):
+            return False
+    return mission["used_decisions"]==initial_budget["used_decisions"]+len(ledger)-2+int(
+        (ledger[-1].get("review") or {}).get("claimed_at") is not None)
+
+
 def evaluate_autonomous(mission, policy, facts, *, now: int):
     """Only a historical readiness decision. No current remote-head claim."""
     def outcome(state,reason,**extra):
@@ -132,7 +171,7 @@ def evaluate_autonomous(mission, policy, facts, *, now: int):
     if not mission.get("task_ledger"):
         return outcome("wait","initial_task_not_returned")
     ledger=_verified_history(mission)
-    if ledger is None:
+    if ledger is None or not native_admissions_valid(mission,ledger):
         return outcome("wait","checkpoint_not_ready_or_unverified")
     last=ledger[-1]
     decision=last["review"]["decision"]

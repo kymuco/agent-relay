@@ -3,8 +3,8 @@
 Legacy dispatch/results/reviews remain the source of truth for tasks 1 and 2.
 SQL views are a non-copying migration: historical and new legacy transitions
 are visible immediately, without dual writes or backfilling invented facts.
-The native tables reserve a general schema for future tasks. This stage has
-NO runtime writer for those tables and grants no additional execution.
+Native tasks 3..30 share the same ledger with immutable per-task admissions.
+The ledger remains observational; only MissionStore reserves execution.
 """
 from __future__ import annotations
 
@@ -21,6 +21,9 @@ def initialize_task_ledger(db):
         mission_id TEXT NOT NULL, task_no INTEGER NOT NULL CHECK(task_no=2),
         candidate_body TEXT NOT NULL, reserved_at INTEGER NOT NULL,
         PRIMARY KEY(mission_id,task_no))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS mission_native_admissions (
+        mission_id TEXT NOT NULL, task_no INTEGER NOT NULL CHECK(task_no BETWEEN 3 AND 30),
+        candidate_body TEXT NOT NULL, PRIMARY KEY(mission_id,task_no))""")
     # IDs are (mission_id, task_no), not a mutable WorkState counter.
     db.execute("""CREATE TABLE IF NOT EXISTS mission_native_tasks (
         mission_id TEXT NOT NULL,
@@ -102,6 +105,9 @@ def read_task_ledger(db, mission_id: str) -> list[dict]:
     automatic = {n:json.loads(body) for n,body in db.execute(
         "SELECT task_no,candidate_body FROM mission_autonomous_dispatch WHERE mission_id=?",
         (mission_id,)).fetchall()}
+    automatic.update({n:json.loads(body) for n,body in db.execute(
+        "SELECT task_no,candidate_body FROM mission_native_admissions WHERE mission_id=?",
+        (mission_id,)).fetchall()})
     ledger = []
     for row in rows:
         no = row["task_no"]

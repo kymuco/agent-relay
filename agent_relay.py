@@ -670,6 +670,7 @@ class AgentRelay:
             self.missions.recover_recovery(enabled=config.mission_cognition_enabled)
             self.missions.recover_continuation_previews(enabled=config.mission_cognition_enabled and config.mission_execution_enabled)
             self.missions.recover_second_tasks(enabled=config.mission_execution_enabled)
+            self.missions.recover_native_tasks()
             self.missions.recover_accumulated_reviews(enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
         self.work_repos = (parse_repositories(config.work_repos)
                            if config.work_enabled and config.work_executor == 'github' else {})
@@ -1696,7 +1697,7 @@ class AgentRelay:
                     if integrate:
                         reply += '\nВетка миссии (запланирована): ' + mission['integration']['branch']
                     if autonomous:
-                        reply += '\nАвтономное разрешение: bounded_sequential. Вторая задача и её накопительная оценка запускаются автоматически; третья задача пока отключена.'
+                        reply += '\nАвтономное разрешение: bounded_sequential. Последующие задачи и накопительные оценки запускаются автоматически в пределах бюджета.'
                 elif mission and preview:
                     reply += '\nNA-07.5.1: предварительная проверка допуска, без исполнения.'
             elif verb == 'review':
@@ -1782,9 +1783,9 @@ class AgentRelay:
                          f"Миссия {mission['mission_id']} · {mission['status']} · {mission['project']}\n"
                          f"Лимиты: решения {mission['max_decisions']}, задачи {mission['max_tasks']}, "
                          f"ходы исполнителей {mission['max_worker_turns']}\n" +
-                         ('Автономный второй запуск: исходное разрешение; третья задача не разрешена.'
+                         ('Автономный последовательный цикл: исходное разрешение.'
                           if mission.get('autonomous_dispatch') else
-                          'Автономная миссия: до двух запусков на текущем этапе.'
+                          'Автономная миссия: ограниченный последовательный цикл.'
                           if mission.get('autonomous_grant') else
                           'Второй запуск: отдельное разрешение; третья задача не разрешена.'
                           if mission.get('second_task') else
@@ -1798,9 +1799,20 @@ class AgentRelay:
                     if mission.get('renewal'):
                         reply += '\nРазрешение обновлено; исходный grant сохранён.'
                 if mission and mission.get('autonomous_grant'):
-                    reply += '\nAutonomous grant: bounded_sequential · второй запуск и накопительная оценка автоматические.'
+                    reply += '\nAutonomous grant: bounded_sequential · непрерывный ограниченный цикл.'
                     if mission.get('autonomous_dispatch'):
-                        reply += '\nAutonomous dispatch: зарезервирован по исходному grant и первому review.'
+                        reply += '\nAutonomous dispatch: по исходному grant.'
+                    ledger=mission['task_ledger']
+                    if ledger:
+                        last=ledger[-1]
+                        current_review=last.get('review') or {}
+                        action=(current_review.get('decision') or {}).get('action','-')
+                        reply += f"\nПоследняя задача: {last['task_no']} · Work #{last['work_id'] or '-'} · {last['state']} · {last['work_status'] or '-'}"
+                        reply += f"\nПоследнее решение: {current_review.get('state','-')} / {action}"
+                        if action in ('propose_finish','wait','escalate'):
+                            reply += '\nЦикл остановлен по последнему решению; формальное завершение не утверждается.'
+                        if last['task_no']>2 and current_review.get('decision'):
+                            reply += '\n'+current_review['decision']['reason'][:1000]
                 if mission and mission.get('cognition'):
                     cognition = mission['cognition']
                     reply += f"\nКогнитивные ходы: {mission['used_decisions']}/{mission['max_decisions']} · {cognition['state']}"
@@ -1924,9 +1936,10 @@ class AgentRelay:
                                 reply += '\nПредложение следующей задачи: ' + decision['task'][:1600]
                         elif acc.get('reason'):
                             reply += '\nПричина: ' + acc['reason']
-                        reply += '\nТретья задача и формальное завершение не разрешены.'
+                        reply += ('\nФормальное завершение не разрешено.' if mission.get('autonomous_grant')
+                                  else '\nТретья задача и формальное завершение не разрешены.')
                     elif mission.get('autonomous_dispatch'):
-                        reply += '\nНакопительная оценка ожидает допуска; третья задача пока не разрешена.'
+                        reply += '\nНакопительная оценка ожидает допуска.'
                     else:
                         reply += '\nСледующая когнитивная оценка и третья задача пока не разрешены.'
             elif verb == 'revoke':
@@ -2382,7 +2395,7 @@ class AgentRelay:
                          *, branch: str | None = None, human_request: str = '',
                          delegation: str = 'coordinated', mission_id: str | None = None,
                          fresh_branch: bool = False, continuation_base: str = "",
-                         predecessor: dict | None = None) -> None:
+                         predecessor: dict | None = None, native_task_no: int | None = None) -> None:
         """Background GitHub work, bounded amendments, and verified remote SHA."""
         if self.work is None or self._background is None:
             return
@@ -2393,6 +2406,13 @@ class AgentRelay:
             current = self.missions.latest(self._mission_policy(generation))
             if continuation_base:
                 second = (current or {}).get('second_task') or {}
+                if native_task_no is not None:
+                    ledger=(current or {}).get('task_ledger') or []
+                    if (not current or not current.get('autonomous_grant') or not ledger
+                            or ledger[-1]['task_no']!=native_task_no
+                            or ledger[-1].get('authority')!='autonomous_grant'):
+                        return False
+                    second=ledger[-1]
                 return bool(current and current['mission_id'] == mission_id and current['status'] == 'active'
                     and current.get('execution_grant') is True and second.get('state') == 'bound'
                     and second.get('work_id') == work_id and second.get('branch') == branch
@@ -2502,7 +2522,9 @@ class AgentRelay:
                     on_phase=(lambda phase: self.progress.update(work_id, phase))
                              if self.progress is not None else None)
                 if mission_id is not None and report is not None:
-                    self.missions.record_worker_return(mission_id, **({'second': True} if continuation_base else {}))
+                    self.missions.record_worker_return(mission_id, **(
+                        {'task_no':native_task_no} if native_task_no is not None else
+                        {'second': True} if continuation_base else {}))
                 if report is None or not permitted():
                     return
                 verified = False  # Never carry verification across a new report.
@@ -3545,8 +3567,9 @@ class AgentRelay:
             return
         generation = self.control.generation()
         mission,work_id,launched = None,None,False
+        task,task_no,predecessor = None,2,None
         def reserve():
-            nonlocal mission,work_id
+            nonlocal mission,work_id,task,task_no,predecessor
             if self._shutdown.is_set():
                 return False
             policy = self._mission_policy(generation)
@@ -3556,34 +3579,46 @@ class AgentRelay:
             if mission is None:
                 mission = self.missions.reserve_autonomous_second(policy,facts)
             if mission is None:
+                mission = self.missions.reserve_native_task(policy,facts)
+                if mission is not None:
+                    task_no=mission['task_ledger'][-1]['task_no']
+            if mission is None:
                 return False
-            task = mission['second_task']
+            task = mission['second_task'] if task_no==2 else mission['task_ledger'][-1]
+            predecessor = mission['work_result'] if task_no==2 else mission['task_ledger'][-2]['result']
             work_id = self.work.start(mission['project'],repository=mission['repository'],
                 branch=task['branch'],proposal_id=task['proposal_sha256'],task=task['task'],
                 delegation='direct',mission_id=mission['mission_id'])
-            return work_id is not None and self.missions.bind_second_task(mission['mission_id'],task['branch'],work_id)
+            return work_id is not None and (
+                self.missions.bind_second_task(mission['mission_id'],task['branch'],work_id) if task_no==2 else
+                self.missions.bind_native_task(mission['mission_id'],task_no,task['branch'],work_id))
+        def finish_reserved(status=None):
+            if task_no==2:
+                self.missions.finish_second_task(mission['mission_id'],work_status=status)
+            else:
+                self.missions.finish_native_task(mission['mission_id'],task_no,work_status=status)
         def run_reserved():
             try:
-                task = mission['second_task']
                 if not self._run_permitted(generation):
                     return
                 if self.progress is not None:
                     try:
                         self.progress.begin(work_id,mission['project'],task['task'],
-                            reply_message_id=task['message_id'],repo=mission['repository'])
+                            reply_message_id=task.get('message_id',mission['message_id']),repo=mission['repository'])
                     except Exception as exc:
                         LOG.warning('Mission continuation card unavailable (%s)',type(exc).__name__)
                 self._run_github_work((work_id,mission['project'],task['task']),generation,
                     branch=task['branch'],delegation='direct',mission_id=mission['mission_id'],
-                    continuation_base=task['base_sha'],predecessor=mission['work_result'],
+                    continuation_base=task['base_sha'],predecessor=predecessor,
+                    **({'native_task_no':task_no} if task_no>2 else {}),
                     human_request=json.dumps({'goal':mission['goal'],'criteria':mission['criteria'],
                         'repository':mission['repository'],'scope':mission['scope'],
-                        'previous_result_DATA_ONLY':mission['work_result']},ensure_ascii=False))
+                        'previous_result_DATA_ONLY':predecessor},ensure_ascii=False))
             finally:
                 try:
                     self.work.stop(expected_id=work_id)
                     snap = self.work.feedback_snapshot(work_id)
-                    self.missions.finish_second_task(mission['mission_id'],work_status=snap['status'] if snap else None)
+                    finish_reserved(snap['status'] if snap else None)
                 except Exception as exc:
                     LOG.warning('Mission continuation terminal record unavailable (%s); no replay',type(exc).__name__)
                 finally:
@@ -3593,7 +3628,9 @@ class AgentRelay:
                 self._start_managed_thread(threading.Thread(target=run_reserved,daemon=True,
                     name=f'AgentRelayMissionSecond-{work_id}'))
                 launched = True
-                if mission.get('autonomous_dispatch'):
+                if task_no>2:
+                    LOG.info('NA-07.6.3.4.4.3 · autonomous task %s work #%s reserved',task_no,work_id)
+                elif mission.get('autonomous_dispatch'):
                     LOG.info('NA-07.6.3.4.4.1 · autonomous second work #%s reserved',work_id)
                 else:
                     LOG.info('NA-07.6.3.3 · mission second work #%s reserved',work_id)
@@ -3605,18 +3642,26 @@ class AgentRelay:
                     if work_id is not None:
                         self.work.stop(expected_id=work_id)
                     if mission is not None:
-                        self.missions.finish_second_task(mission['mission_id'])
+                        finish_reserved()
                 finally:
                     self._native_worker_lock.release()
 
-    def _run_accumulated_review(self, mission: dict, generation: int) -> None:
-        attempt = mission['accumulated_review']
+    def _run_accumulated_review(self, mission: dict, generation: int, native_task_no=None) -> None:
+        attempt = (mission['accumulated_review'] if native_task_no is None
+                   else mission['task_ledger'][-1]['review'])
         event_id = attempt['checkpoint']['event_id']
+        def finish(policy, **kw):
+            if native_task_no is None:
+                return self.missions.finish_accumulated_review(mission['mission_id'],event_id,policy,**kw)
+            return self.missions.finish_native_review(mission['mission_id'],native_task_no,event_id,policy,**kw)
         decision,reason = None,'turn_failed'
         try:
             if self._run_permitted(generation):
                 current = self.missions.latest(self._mission_policy(generation))
                 acc = (current or {}).get('accumulated_review') or {}
+                if native_task_no is not None:
+                    ledger=(current or {}).get('task_ledger') or []
+                    acc=(ledger[-1].get('review') or {}) if ledger and ledger[-1]['task_no']==native_task_no else {}
                 if (current and current['mission_id'] == mission['mission_id']
                         and current['status'] == 'active' and acc.get('state') == 'claimed'
                         and acc.get('checkpoint') == attempt['checkpoint']):
@@ -3626,17 +3671,17 @@ class AgentRelay:
             LOG.warning('NA-07.6.3.4.1 accumulated review failed (%s)',reason)
         try:
             if not self._shutdown.is_set():
-                saved = self.control.admit(generation,lambda: self.missions.finish_accumulated_review(
-                    mission['mission_id'],event_id,self._mission_policy(generation),
-                    decision=decision,reason=reason))
+                saved = self.control.admit(generation,lambda: finish(
+                    self._mission_policy(generation),decision=decision,reason=reason))
                 if saved:
-                    if mission.get('autonomous_dispatch'):
+                    if native_task_no is not None:
+                        LOG.info('NA-07.6.3.4.4.3 · autonomous task %s review recorded (no execution)',native_task_no)
+                    elif mission.get('autonomous_dispatch'):
                         LOG.info('NA-07.6.3.4.4.2 · autonomous accumulated review recorded (no execution)')
                     else:
                         LOG.info('NA-07.6.3.4.1 · accumulated review recorded (no execution)')
                     return
-            self.missions.finish_accumulated_review(mission['mission_id'],event_id,self._mission_policy(),
-                permitted=False)
+            finish(self._mission_policy(),permitted=False)
         except (OSError,sqlite3.Error,ValueError) as exc:
             LOG.warning('NA-07.6.3.4.1 accumulated review unavailable (%s); no replay',type(exc).__name__)
 
@@ -3652,10 +3697,17 @@ class AgentRelay:
         try:
             mission = self.control.admit(generation,lambda: self.missions.claim_accumulated_review(
                 self._mission_policy(generation)))
+            native_task_no=None
+            if mission is None:
+                mission=self.control.admit(generation,lambda: self.missions.claim_native_review(
+                    self._mission_policy(generation)))
+                if mission is not None:
+                    native_task_no=mission['task_ledger'][-1]['task_no']
             if mission is None:
                 return
             self._mission_thread = threading.Thread(target=self._run_accumulated_review,
-                args=(mission,generation),daemon=True,name='AgentRelayAccumulatedReview')
+                args=(mission,generation) if native_task_no is None else (mission,generation,native_task_no),
+                daemon=True,name='AgentRelayAccumulatedReview')
             self._start_managed_thread(self._mission_thread)
         except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
             LOG.warning('NA-07.6.3.4.1 accumulated review deferred or interrupted (%s)',type(exc).__name__)

@@ -125,7 +125,7 @@ def accumulated_review_prompt(mission: dict, agent_name: str) -> str:
             {"task_no":t["task_no"],"decision":t["decision"],"result":t["result"],
              "review":t["review"],"depends_on_task_no":t["depends_on_task_no"],
              "base_sha":t["base_sha"],"worker_attempts":t["worker_attempts"]}
-            for t in mission["task_ledger"] if t["task_no"] in (1,2)],
+            for t in mission["task_ledger"] if mission.get("autonomous_grant") or t["task_no"] in (1,2)],
         recoveries=mission.get("recoveries",[]),renewal=mission.get("renewal"),
         autonomous_grant=mission.get("autonomous_grant"),
         autonomous_dispatch=mission.get("autonomous_dispatch"),
@@ -145,7 +145,7 @@ def accumulated_review_prompt(mission: dict, agent_name: str) -> str:
         "If evidence reasonably supports completion, propose_finish with criterion-specific grounds and limitations. "
         "If a meaningful gap remains, propose a concrete bounded next task, wait, or escalate; "
         "do not invent extra requirements or consume budget merely because it remains. "
-        "No third task or formal goal certification is authorized. All decisions are proposals only. "
+        "No tool action or formal goal certification is authorized by this cognition turn. All decisions are proposals only. "
         "Return ONLY one JSON object with action (propose_task, wait, propose_finish, escalate), "
         "reason (nonempty <=1000 characters; aim under 650), task (<=1600 characters, nonempty only for propose_task). "
         "Use the human's language. No code fences or additional fields. Context JSON:\n"

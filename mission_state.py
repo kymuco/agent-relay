@@ -415,6 +415,12 @@ class MissionStore:
                     decision=json.loads(decision) if decision else None,reason=reason)
                 mission["used_decisions"] += int(claimed is not None)
             mission["task_ledger"] = read_task_ledger(db,mission["mission_id"])
+            if mission.get("autonomous_grant")==AUTONOMOUS_GRANT:
+                native=[t for t in mission["task_ledger"] if t["source"]=="native"]
+                mission["used_tasks"] += sum(t["task_charged"] for t in native)
+                mission["used_worker_turns"] += sum(len(t["worker_attempts"]) for t in native)
+                mission["used_decisions"] += sum((t.get("review") or {}).get("claimed_at") is not None
+                                                for t in native)
             automatic = db.execute("""SELECT candidate_body FROM mission_autonomous_dispatch
                 WHERE mission_id=? AND task_no=2""",(mission["mission_id"],)).fetchone()
             if automatic:
@@ -631,6 +637,127 @@ class MissionStore:
                 VALUES (?,?,?,?,?,?,?,?,'ready')""",(mission_id,policy.chat_id,message_id,owner_user_id,
                     candidate["proposal_sha256"],candidate["branch"],candidate["base_sha"],
                     candidate["decision"]["task"])).rowcount == 1
+
+    def reserve_native_task(self, policy: MissionPolicy, facts: AdmissionFacts) -> dict | None:
+        """Atomically reserve N+1 from the original grant, never a retry."""
+        if not policy.execution_enabled:
+            return None
+        with closing(self.journal._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            mission=self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
+            if (not mission or mission.get("autonomous_grant")!=AUTONOMOUS_GRANT
+                    or any(r["state"] in ("ready","claimed") for r in mission.get("recoveries",[]))):
+                return None
+            candidate=evaluate_autonomous(mission,policy,facts,now=now)
+            if candidate["outcome"]!="eligible_preview" or not 3<=candidate["task_no"]<=30:
+                return None
+            latest_review=mission["task_ledger"][-1].get("review") or {}
+            cp=accumulated_checkpoint(mission)
+            if not cp or cp!=latest_review.get("checkpoint"):
+                return None
+            mid,n=mission["mission_id"],candidate["task_no"]
+            db.execute("""INSERT INTO mission_native_tasks
+                (mission_id,task_no,depends_on_task_no,branch,proposal_sha256,base_sha,decision_body,state,reserved_at)
+                VALUES (?,?,?,?,?,?,?,'reserved',?)""",(mid,n,n-1,candidate["branch"],
+                candidate["proposal_sha256"],candidate["base_sha"],
+                json.dumps(candidate["decision"],ensure_ascii=False,sort_keys=True),now))
+            db.execute("INSERT INTO mission_native_admissions VALUES (?,?,?)",
+                (mid,n,json.dumps(candidate,ensure_ascii=False,sort_keys=True)))
+            db.execute("INSERT INTO mission_native_task_attempts VALUES (?,?,?,'reserved')",(mid,n,n))
+            return self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",(mid,)).fetchone()))
+
+    def bind_native_task(self, mission_id, task_no, branch, work_id):
+        if type(task_no) is not int or not 3<=task_no<=30 or type(work_id) is not int or work_id<=0:
+            return False
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            if db.execute("SELECT 1 FROM mission_task_ledger WHERE work_id=?",(work_id,)).fetchone():
+                return False
+            return db.execute("""UPDATE mission_native_tasks SET state='bound',work_id=?
+                WHERE mission_id=? AND task_no=? AND branch=? AND state='reserved'""",
+                (work_id,mission_id,task_no,branch)).rowcount==1
+
+    def finish_native_task(self, mission_id, task_no, *, work_status=None):
+        with closing(self.journal._connect()) as db,db:
+            self.journal._check_identity(db)
+            db.execute("""UPDATE mission_native_tasks SET state=?,work_status=?
+                WHERE mission_id=? AND task_no=? AND state IN ('reserved','bound')""",
+                ("returned" if work_status in ("completed","needs_review","failed","stopped","interrupted")
+                 else "interrupted",work_status,mission_id,task_no))
+
+    def recover_native_tasks(self):
+        with closing(self.journal._connect()) as db,db:
+            self.journal._check_identity(db)
+            db.execute("UPDATE mission_native_tasks SET state='interrupted' WHERE state IN ('reserved','bound')")
+            db.execute("""UPDATE mission_native_tasks SET review_state='interrupted',review_reason='restart_after_claim'
+                WHERE review_state='claimed'""")
+
+    def claim_native_review(self, policy):
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            mission=self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
+            if (not policy.execution_enabled or not mission or mission.get("autonomous_grant")!=AUTONOMOUS_GRANT
+                    or mission["used_decisions"]>=mission["max_decisions"]
+                    or any(r["state"] in ("ready","claimed") for r in mission.get("recoveries",[]))):
+                return None
+            ledger=mission["task_ledger"]
+            if len(ledger)<3 or ledger[-1].get("review") is not None:
+                return None
+            cp=accumulated_checkpoint(mission)
+            if not cp or cp.get("task_no")!=ledger[-1]["task_no"]:
+                return None
+            if db.execute("""UPDATE mission_native_tasks SET review_state='claimed',
+                review_claimed_at=?,review_event_id=?,review_checkpoint_body=?
+                WHERE mission_id=? AND task_no=? AND state='returned' AND review_state IS NULL""",
+                (now,cp["event_id"],json.dumps(cp,ensure_ascii=False,sort_keys=True),
+                 mission["mission_id"],cp["task_no"])).rowcount!=1:
+                return None
+            return self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
+                (mission["mission_id"],)).fetchone()))
+
+    def finish_native_review(self, mission_id, task_no, event_id, policy, *,
+                             decision=None,reason="turn_failed",permitted=True):
+        reason=reason if reason in FAILURE_CODES else "turn_failed"
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            self._refresh(db,policy,int(self.clock()))
+            mission=self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
+                (mission_id,)).fetchone()))
+            ledger=(mission or {}).get("task_ledger") or []
+            if not ledger or ledger[-1]["task_no"]!=task_no:
+                return False
+            review=ledger[-1].get("review") or {}
+            if review.get("state")!="claimed" or review.get("event_id")!=event_id:
+                return False
+            body=None
+            if (not permitted or not policy.execution_enabled
+                    or accumulated_checkpoint(mission)!=review["checkpoint"]
+                    or mission["used_decisions"]>mission["max_decisions"]):
+                state,reason="discarded","grant_or_checkpoint_changed"
+            elif decision is None:
+                state="failed"
+            else:
+                try:
+                    body=json.dumps(parse_decision(json.dumps(decision,ensure_ascii=False)),ensure_ascii=False)
+                    state,reason="observed",None
+                except (TypeError,ValueError):
+                    state,reason="failed","format_json"
+            return db.execute("""UPDATE mission_native_tasks SET review_state=?,review_decision_body=?,review_reason=?
+                WHERE mission_id=? AND task_no=? AND review_state='claimed' AND review_event_id=?""",
+                (state,body,reason,mission_id,task_no,event_id)).rowcount==1
 
     def reserve_autonomous_second(self, policy: MissionPolicy, facts: AdmissionFacts) -> dict | None:
         """Reserve exactly task 2 from the initial autonomous grant, no model call.
@@ -872,6 +999,19 @@ class MissionStore:
                     AND t.state='bound' AND w.state='report_returned'
                     AND i.head_sha=t.base_sha AND l.commit_sha=t.base_sha AND i.branch=t.branch""",
                     (mission_id,work_id,branch)).fetchone()
+            if not row:
+                row = db.execute("""SELECT m.grant_body,t.base_sha,l.tree_sha FROM missions m
+                    JOIN mission_native_tasks t ON t.mission_id=m.mission_id
+                    JOIN mission_native_admissions a ON a.mission_id=t.mission_id AND a.task_no=t.task_no
+                    JOIN mission_integration i ON i.mission_id=m.mission_id
+                    JOIN mission_lineage l ON l.mission_id=m.mission_id AND l.work_id=i.work_id
+                    JOIN mission_native_task_attempts w ON w.mission_id=t.mission_id AND w.task_no=t.task_no
+                    WHERE m.mission_id=? AND m.status='active' AND t.work_id=? AND t.branch=?
+                    AND t.state='bound' AND w.turn_no=t.task_no AND w.state='report_returned'
+                    AND i.head_sha=t.base_sha AND l.commit_sha=t.base_sha AND i.branch=t.branch""",
+                    (mission_id,work_id,branch)).fetchone()
+                if row and json.loads(row[0]).get("autonomous_grant")!=AUTONOMOUS_GRANT:
+                    return False
             if not row:
                 return False
             grant,base,base_tree = json.loads(row[0]),row[1],row[2]
@@ -1137,9 +1277,15 @@ class MissionStore:
                 body, branch, digest, work_id = row
                 second = db.execute("""SELECT branch,proposal_sha256,work_id,base_sha FROM mission_second_task
                     WHERE mission_id=? AND work_id=?""",(mid,event["work_id"])).fetchone()
+                native = db.execute("""SELECT branch,proposal_sha256,work_id,base_sha,task_no
+                    FROM mission_native_tasks WHERE mission_id=? AND work_id=?""",(mid,event["work_id"])).fetchone()
                 if second:
                     branch,digest,work_id,second_base = second
+                elif native:
+                    branch,digest,work_id,second_base,native_no = native
                 grant = json.loads(body)
+                if native and grant.get("autonomous_grant")!=AUTONOMOUS_GRANT:
+                    continue
                 dispatch = dict(branch=branch,proposal_sha256=digest,work_id=work_id)
                 result = bind_result(event, grant, dispatch, snapshots.get(event["event_id"]))
                 if result is None:
@@ -1154,8 +1300,9 @@ class MissionStore:
                     if lineage_ok:
                         result["lineage"] = dict(parent_sha=proof[0],commit_sha=proof[1],
                                                  tree_sha=proof[2],verified_at=proof[3])
-                if second:
-                    inserted = db.execute("""UPDATE mission_second_task SET event_id=?,result_body=?
+                if second or native:
+                    table="mission_native_tasks" if native else "mission_second_task"
+                    inserted = db.execute(f"""UPDATE {table} SET event_id=?,result_body=?
                         WHERE mission_id=? AND work_id=? AND event_id IS NULL""",
                         (event["event_id"],json.dumps(result,ensure_ascii=False,sort_keys=True),mid,work_id)).rowcount
                     count += inserted
@@ -1214,7 +1361,17 @@ class MissionStore:
                     WHERE m.mission_id=? AND m.status='active' AND t.work_id=? AND t.state='bound'
                     AND i.head_sha=t.base_sha AND i.branch=t.branch""",(mission_id,work_id)).fetchone()
                 if not second:
-                    return False
+                    native=db.execute("""SELECT m.grant_body,t.task_no FROM missions m
+                        JOIN mission_native_tasks t ON t.mission_id=m.mission_id
+                        JOIN mission_native_admissions a ON a.mission_id=t.mission_id AND a.task_no=t.task_no
+                        JOIN mission_integration i ON i.mission_id=m.mission_id
+                        WHERE m.mission_id=? AND m.status='active' AND t.work_id=? AND t.state='bound'
+                        AND i.head_sha=t.base_sha AND i.branch=t.branch""",(mission_id,work_id)).fetchone()
+                    if not native or json.loads(native[0]).get("autonomous_grant")!=AUTONOMOUS_GRANT:
+                        return False
+                    return db.execute("""UPDATE mission_native_task_attempts SET state='invocation_started'
+                        WHERE mission_id=? AND task_no=? AND turn_no=? AND state='reserved'""",
+                        (mission_id,native[1],native[1])).rowcount==1
                 return db.execute("""UPDATE mission_worker_turns SET state='invocation_started'
                     WHERE mission_id=? AND turn_no=2 AND state='reserved'""",(mission_id,)).rowcount == 1
             if json.loads(live[0]).get("base_required") is True and not db.execute(
@@ -1224,9 +1381,14 @@ class MissionStore:
             return db.execute("""UPDATE mission_worker_turns SET state='invocation_started'
                 WHERE mission_id=? AND turn_no=1 AND state='reserved'""", (mission_id,)).rowcount == 1
 
-    def record_worker_return(self, mission_id: str, *, second: bool = False):
+    def record_worker_return(self, mission_id: str, *, second: bool = False, task_no: int | None = None):
         with closing(self.journal._connect()) as db, db:
             self.journal._check_identity(db)
+            if task_no is not None:
+                db.execute("""UPDATE mission_native_task_attempts SET state='report_returned'
+                    WHERE mission_id=? AND task_no=? AND turn_no=? AND state='invocation_started'""",
+                    (mission_id,task_no,task_no))
+                return
             db.execute("""UPDATE mission_worker_turns SET state='report_returned'
                 WHERE mission_id=? AND turn_no=? AND state='invocation_started'""", (mission_id,2 if second else 1))
 
