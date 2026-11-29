@@ -1,0 +1,206 @@
+"""NA-07.7.1: versioned goal-evaluation contract, not a cognition or finish gate.
+
+All evidence is data. A valid answer is a structured model assessment, not
+proof of semantic correctness. This module has no I/O, grants or side effects.
+"""
+from __future__ import annotations
+
+import re
+
+from github_work import strict_object
+from mission_continuation import digest
+from mission_manifest import build_manifest
+from mission_verification import verification_history
+
+STATUSES=("satisfied","partial","unsatisfied","unknown")
+MAX_RESPONSE_BYTES=24000
+MAX_REFS=12
+MAX_REASON=800
+
+
+class GoalEvaluationError(ValueError):
+    """Fixed diagnostic codes only; never echo an untrusted answer."""
+
+
+def build_contract(mission):
+    if not mission:
+        return None
+    criteria=mission.get("criteria")
+    goal=mission.get("goal")
+    if (not isinstance(criteria,list) or not 1<=len(criteria)<=8
+            or any(not isinstance(c,str) or not 1<=len(c.strip())<=400 for c in criteria)
+            or not isinstance(goal,str) or not 1<=len(goal.strip())<=1200):
+        raise GoalEvaluationError("invalid_original_intent")
+    manifest=build_manifest(mission)
+    if manifest is None:
+        return None
+    evidence=[]
+    def add(identifier,kind,state,source,facts,record):
+        evidence.append(dict(evidence_id=identifier,kind=kind,state=state,
+            source=source,facts=facts,record_sha256=digest(record) if record is not None else None))
+
+    ledger=mission.get("task_ledger",[])
+    regression={r["request"]["task_no"]:r for r in mission.get("regression_evidence",[])}
+    history=verification_history(mission)
+    for t,m,v in zip(ledger,manifest["tasks"],history):
+        n=t["task_no"]
+        prefix=f"T{n:02d}"
+        outer=t.get("result") or {}
+        verified=m["lineage_verified"]
+        add(prefix+".lineage","lineage","observed" if verified else "unknown","host_ledger",
+            dict(task_no=n,parent_sha=m["parent_sha"],commit_sha=m["commit_sha"],
+                 work_status=m["work_status"],event_id=m["event_id"],work_id=m["work_id"]),
+            t.get("lineage") if verified else None)
+        for j,o in enumerate(v["observations"],1):
+            p=f"{prefix}.O{j}"
+            bound=bool(verified and o["state"]=="observed" and o["commit_sha"]==m["commit_sha"])
+            for kind,key in (("local_execution","local"),("cloud_ci","ci")):
+                record=o[key] if bound else None
+                add(p+"."+key,kind,"observed" if record else "unknown","host_"+o["provenance"],
+                    dict(commit_sha=o["commit_sha"] if bound else None,observation=record),record)
+            artifacts=o["artifacts"] if bound else []
+            # The digest covers the entire validated bundle; the catalog shows
+            # a bounded sample only. A missing sample is not proof of absence.
+            add(p+".artifacts","artifact_metadata","observed" if artifacts else "unknown",
+                "host_"+o["provenance"],dict(commit_sha=o["commit_sha"] if bound else None,
+                    total=len(artifacts),sample=artifacts[:8],sample_truncated=len(artifacts)>8),
+                artifacts if artifacts else None)
+            add(p+".plan","verification_plan","observed" if bound and o["plan"] else "unknown",
+                "host_admission",dict(commit_sha=o["commit_sha"] if bound else None,
+                    plan=o["plan"] if bound else None),o["plan"] if bound else None)
+        reg=regression.get(n)
+        reg_conflict=any(x["task_no"]==n and x["code"].startswith(("regression_","duplicate_regression"))
+                         for x in manifest["conflicts"])
+        obs=reg.get("observation") if reg and reg["state"]=="observed" and verified and not reg_conflict else None
+        add(prefix+".regression","git_tree_comparison","observed" if obs else "unknown","host_git_metadata",
+            dict(parent_sha=m["parent_sha"],commit_sha=m["commit_sha"],
+                 groups={g:dict(counts=x["counts"],samples=x["samples"][:4],
+                               sample_truncated=len(x["samples"])>4)
+                         for g,x in obs["groups"].items()} if obs else None),
+            obs)
+        if v["recovery_attempts"]:
+            add(prefix+".recovery","recovery_history","observed","host_recovery_ledger",
+                dict(attempts=v["recovery_attempts"]),v["recovery_attempts"])
+        # Worker statements are never promoted to independently observed facts.
+        raw=outer.get("result") or {}
+        summary=raw.get("developer_summary")
+        if isinstance(summary,str) and summary.strip():
+            add(prefix+".worker","worker_report","reported","developer",
+                dict(commit_sha=outer.get("commit_sha"),summary=summary[:1200],
+                     truncated=len(summary)>1200),summary)
+    s=manifest["snapshot"]
+    snapshots=mission.get("project_snapshots",[])
+    if s and snapshots:
+        row=snapshots[-1]
+        obs=row.get("observation")
+        usable=bool(s["matches_latest_checkpoint"] and s["state"]=="observed" and obs
+            and not any(x["code"].startswith("snapshot_") for x in manifest["conflicts"]))
+        facts=dict(commit_sha=s["commit_sha"],head_state=s["head_state"],
+                   matches_latest_checkpoint=s["matches_latest_checkpoint"])
+        if usable:
+            facts.update(groups={g:x["counts"] for g,x in obs["comparison"]["groups"].items()},
+                required_artifact_count=len(obs["required_artifacts"]),
+                required_artifact_sample=obs["required_artifacts"][:8],
+                sample_truncated=len(obs["required_artifacts"])>8)
+        add("S01","project_snapshot","observed" if usable else "unknown","host_git_metadata",facts,obs if usable else None)
+    else:
+        add("S01","project_snapshot","unknown","host_git_metadata",{},None)
+    # Coverage diagnostics may justify uncertainty, but never by themselves
+    # substantiate a positive or negative semantic claim about the source.
+    add("M01","manifest_diagnostics","context","host_manifest",
+        dict(consistency=manifest["consistency"],coverage=manifest["coverage"],
+             conflicts=manifest["conflicts"],gaps=manifest["gaps"],limitations=manifest["limitations"]),manifest)
+    body=dict(schema_version=1,mission_id=manifest["mission_id"],generation=manifest["generation"],
+        repository=manifest["repository"],branch=manifest["branch"],head_sha=manifest["recorded_head_sha"],
+        manifest_sha256=manifest["manifest_sha256"],intent_sha256=manifest["intent_sha256"],
+        goal=goal,criteria=[dict(criterion_id=f"C{i:02d}",text=c,text_sha256=digest(c))
+                           for i,c in enumerate(criteria,1)],
+        evidence=evidence,statuses=list(STATUSES),max_evidence_refs=MAX_REFS,max_reason_chars=MAX_REASON,
+        execution_authorized=False,formal_finish_authorized=False)
+    return {**body,"contract_sha256":digest(body)}
+
+
+def parse_evaluation(text,mission):
+    """Validate against a fresh Host-derived contract, never one echoed by a model.
+
+    Missing evidence cannot become observed by being cited. Evidence presence
+    is structural, not a proof that the reason actually follows from it.
+    """
+    if not isinstance(text,str):
+        raise GoalEvaluationError("format_length")
+    try:
+        size=len(text.encode("utf-8"))
+    except UnicodeError as exc:
+        raise GoalEvaluationError("format_json") from exc
+    if not 1<=size<=MAX_RESPONSE_BYTES:
+        raise GoalEvaluationError("format_length")
+    try:
+        data=strict_object(text)
+    except (ValueError,RecursionError) as exc:
+        raise GoalEvaluationError("format_json") from exc
+    contract=build_contract(mission)
+    if contract is None:
+        raise GoalEvaluationError("contract_unavailable")
+    if (set(data)!={"schema_version","manifest_sha256","contract_sha256","criteria"}
+            or type(data["schema_version"]) is not int or data["schema_version"]!=1):
+        raise GoalEvaluationError("format_fields")
+    if (data["manifest_sha256"]!=contract["manifest_sha256"]
+            or data["contract_sha256"]!=contract["contract_sha256"]):
+        raise GoalEvaluationError("contract_mismatch")
+    expected=[c["criterion_id"] for c in contract["criteria"]]
+    catalog={e["evidence_id"]:e for e in contract["evidence"]}
+    items=data["criteria"]
+    if not isinstance(items,list) or len(items)!=len(expected):
+        raise GoalEvaluationError("criterion_coverage")
+    normalized={}
+    for item in items:
+        if not isinstance(item,dict) or set(item)!={"criterion_id","status","reason","evidence_ids"}:
+            raise GoalEvaluationError("criterion_fields")
+        cid,status,reason,refs=(item[k] for k in ("criterion_id","status","reason","evidence_ids"))
+        if not isinstance(cid,str) or cid not in expected or cid in normalized:
+            raise GoalEvaluationError("criterion_identity")
+        if not isinstance(status,str) or status not in STATUSES:
+            raise GoalEvaluationError("criterion_status")
+        if (not isinstance(reason,str) or not 1<=len(reason.strip())<=MAX_REASON
+                or len(reason)>MAX_REASON or any(ord(c)<32 and c not in "\n\t" for c in reason)):
+            raise GoalEvaluationError("criterion_reason")
+        try:
+            reason.encode("utf-8")
+        except UnicodeError as exc:
+            raise GoalEvaluationError("criterion_reason") from exc
+        if (not isinstance(refs,list) or len(refs)>MAX_REFS
+                or any(not isinstance(r,str) or r not in catalog for r in refs)
+                or len(set(refs))!=len(refs)):
+            raise GoalEvaluationError("evidence_identity")
+        # Unknown may cite missing records or no evidence. Other assessments
+        # need at least one observed Host record, not only a worker statement.
+        # This does not establish semantic entailment or authorize completion.
+        if status!="unknown" and not any(catalog[r]["state"]=="observed" for r in refs):
+            raise GoalEvaluationError("observed_evidence_required")
+        normalized[cid]=dict(criterion_id=cid,status=status,reason=reason.strip(),evidence_ids=sorted(refs))
+    rows=[normalized[cid] for cid in expected]
+    out=dict(schema_version=1,mission_id=contract["mission_id"],manifest_sha256=contract["manifest_sha256"],
+        contract_sha256=contract["contract_sha256"],criteria=rows,
+        counts={s:sum(row["status"]==s for row in rows) for s in STATUSES},
+        all_satisfied=all(row["status"]=="satisfied" for row in rows),
+        assessment_only=True,execution_authorized=False,formal_finish_authorized=False)
+    return {**out,"evaluation_sha256":digest(out)}
+
+
+def contract_status(mission):
+    c=build_contract(mission)
+    if c is None:
+        return "Миссий пока нет."
+    counts={s:sum(e["state"]==s for e in c["evidence"]) for s in ("observed","unknown","reported","context")}
+    lines=["Goal Evaluation Contract · v1 · read-only",
+           "Manifest digest: "+c["manifest_sha256"],
+           "Contract digest: "+c["contract_sha256"],
+           f"Criteria: {len(c['criteria'])} · evaluation: not_started",
+           f"Evidence: {counts['observed']} observed / {counts['unknown']} unknown / {counts['reported']} reported / {counts['context']} context",
+           "Statuses: "+", ".join(STATUSES)]
+    for criterion in c["criteria"]:
+        text=criterion["text"]
+        lines.append(criterion["criterion_id"]+" · "+text[:240]+("…" if len(text)>240 else ""))
+    lines.append("Evidence IDs (first 24): "+", ".join(e["evidence_id"] for e in c["evidence"][:24]))
+    lines.append("Модель не вызывалась. Контракт не является оценкой, разрешением на исполнение или завершение.")
+    return "\n".join(lines)

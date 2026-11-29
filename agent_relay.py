@@ -31,6 +31,7 @@ from mission_regression import observe as observe_regression, regression_status
 from mission_verification import verification_status
 from mission_snapshot import observe as observe_snapshot, snapshot_status
 from mission_manifest import manifest_status
+from mission_goal_evaluation import contract_status as goal_contract_status
 from mission_admission import AdmissionFacts
 from local_codex import (WorkState, parse_projects, parse_work_command,
                          parse_orchestrator_decision, work_prompt)
@@ -1793,6 +1794,8 @@ class AgentRelay:
                     message_id=message['message_id'],policy=self._mission_policy(generation)))
                 reply=('Разрешена одна повторная проверка существующего SHA, без Developer и нового коммита.'
                        if armed else 'Восстановление не допущено: проверьте исходное разрешение, SHA, историю и план проверки.')
+            elif verb == 'goal-contract' and not argument:
+                reply=goal_contract_status(self.missions.latest(self._mission_policy()))
             elif verb == 'manifest' and not argument:
                 reply=manifest_status(self.missions.latest(self._mission_policy()))
             elif verb == 'snapshot' and not argument:
@@ -1989,7 +1992,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · manifest · snapshot · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · autonomous-preview · goal-contract · manifest · snapshot · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:

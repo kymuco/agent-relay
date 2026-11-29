@@ -1778,3 +1778,19 @@ No additional database, remote reads, worker/model calls or authority. Digests
 are not signatures or semantic evidence. Consistency means no detected conflict,
 not proof of complete evidence or goal satisfaction. No formal finish.
 Read-only command: /mission@ragnacobot manifest.
+
+### NA-07.7.1 — Goal Evaluation Contract
+
+Read-only deterministic v1 contract bound to the current persisted evidence
+manifest and original goal/criteria. Criteria retain original order and text
+with C01..C08 identities and text digests. Typed evidence catalog distinguishes
+Host observations, missing observations, worker reports and manifest context.
+Records carry digests; bounded samples are not exhaustive content evidence.
+The strict response parser rebuilds the contract from Host data, rejects stale
+manifest/contract digests, unknown or duplicate criteria/evidence IDs, missing
+criteria, invalid statuses, and over-limit responses. Non-unknown assessments
+must cite at least one observed Host record; citation validity is not semantic
+entailment. Unknown may cite missing evidence or no references. A valid result
+is assessment-only, including when all criteria are marked satisfied. No model
+call, storage, scheduler, new grant, completion admission, or formal finish.
+Read-only command: /mission@ragnacobot goal-contract.
