@@ -2,7 +2,7 @@
 from __future__ import annotations
 import json
 from mission_continuation import digest
-from mission_source_evidence import candidate as source_candidate, checkpoint as source_checkpoint, current_bundle
+from mission_source_evidence import candidate as source_candidate, checkpoint as source_checkpoint, current_bundle as current_source_bundle
 from mission_verification import verification_history
 from local_workspace import workspace_record
 from local_execution import execution_record
@@ -22,26 +22,37 @@ def initialize(db):
         PRIMARY KEY(mission_id,task_no),UNIQUE(chat_id,message_id))""")
 
 
-def checkpoint(m):
+def _checkpoint(m):
     if not m:
-        return None
+        return None,"mission_missing"
     cp=source_checkpoint(m)
-    source=current_bundle(m)
-    if not cp or not source:
-        return None
+    if not cp:
+        return None,"source_checkpoint_unavailable"
+    source=current_source_bundle(m)
+    if not source:
+        return None,"source_bundle_unavailable_or_stale"
     history=verification_history(m)
+    if not history or not history[-1]["observations"]:
+        return None,"verification_history_unavailable"
     o=history[-1]["observations"][-1]
     plan=o["plan"] or {}
-    if (o["commit_sha"]!=cp["commit_sha"] or plan.get("admission")!="admitted"
-            or plan.get("route") not in ("local","hybrid") or plan.get("preset")!="unittest"
-            or (o["local"] or {}).get("preset")!="unittest"):
-        return None
+    if o["commit_sha"]!=cp["commit_sha"]:
+        return None,"verification_sha_mismatch"
+    if (plan.get("admission")!="admitted" or plan.get("route") not in ("local","hybrid")
+            or plan.get("preset")!="unittest"):
+        return None,"original_unittest_plan_not_admitted"
+    if (o["local"] or {}).get("preset")!="unittest":
+        return None,"original_unittest_execution_unavailable"
     return dict(schema_version=1,mission_id=cp["mission_id"],generation=cp["generation"],
         project=m["project"],repository=cp["repository"],branch=cp["branch"],task_no=cp["task_no"],
         work_id=cp["work_id"],event_id=cp["event_id"],commit_sha=cp["commit_sha"],
         commit_tree=cp["commit_tree"],parent_sha=cp["parent_sha"],manifest_sha256=cp["manifest_sha256"],
         source_bundle_sha256=source["observation_sha256"],preset="unittest",
-        original_execution_sha256=digest(o["local"]))
+        original_execution_sha256=digest(o["local"])),"checkpoint_ready"
+
+
+def checkpoint(m):
+    return _checkpoint(m)[0]
 
 
 def candidate(m,policy,owner):
@@ -107,7 +118,8 @@ def status(m,page=1):
         e=history[-1]["observations"][-1]["local"] if history else None
         provenance="native_execution"
         if not e or not e.get("test_details"):
-            return "Test Evidence · not_observed"
+            _,reason=_checkpoint(m)
+            return "Test Evidence · not_observed\nCheckpoint: "+reason
     lines=["Test Evidence · "+(r["state"] if r else "observed")+" · "+provenance]
     if r:
         lines.append("Checkpoint: "+("matches" if r["request"]==checkpoint(m) else "stale"))

@@ -9,7 +9,7 @@ from dataclasses import replace
 
 from local_execution import run_local_tests, execution_record
 from test_execution_evidence import normalize_rows, from_output
-from mission_test_evidence import normalize,status
+from mission_test_evidence import normalize,status,checkpoint,current_bundle
 from mission_continuation import digest
 from mission_goal_evaluation import build_contract
 from mission_state import MissionStore
@@ -110,6 +110,45 @@ class MissionTestEvidenceTests(unittest.TestCase):
         return self.store.claim_test_evidence(self.m["mission_id"],message_id=message,
             owner_user_id=self.m["owner_user_id"] if owner is None else owner,policy=self.policy,
             projects={"demo"} if projects is None else projects)
+
+    def test_real_checkpoint_uses_source_bundle_not_test_bundle(self):
+        cp=self.cp()
+        m=self.store.latest(self.policy)
+        source_cp={k:v for k,v in cp.items() if k not in
+            ("project","source_bundle_sha256","preset","original_execution_sha256")}
+        source={"observation_sha256":cp["source_bundle_sha256"]}
+        o={"commit_sha":cp["commit_sha"],"plan":{"admission":"admitted",
+            "route":"local","preset":"unittest"},
+            "local":{"preset":"unittest","status":"passed","tests_run":87}}
+        expected={**cp,"original_execution_sha256":digest(o["local"])}
+        with patch("mission_test_evidence.source_checkpoint",return_value=source_cp), \
+             patch("mission_test_evidence.current_source_bundle",return_value=source), \
+             patch("mission_test_evidence.verification_history",return_value=[{"observations":[o]}]), \
+             patch("mission_test_evidence.source_candidate",return_value=source_cp):
+            self.assertEqual(checkpoint(m),expected)
+            self.assertIsNone(current_bundle(m))
+            self.assertEqual(self.claim(),expected)
+            self.assertTrue(self.store.finish_test_evidence(expected,self.policy,projects={"demo"},
+                observation=self.observation(expected)))
+            after=self.store.latest(self.policy)
+            self.assertEqual(checkpoint(after),expected)
+            self.assertIsNotNone(current_bundle(after))
+            self.assertIn("Checkpoint: matches",status(after))
+            self.assertIsNone(self.claim(message=98851))
+
+    def test_checkpoint_diagnoses_missing_source_and_wrong_sha(self):
+        m=self.store.latest(self.policy)
+        cp=self.cp()
+        with patch("mission_test_evidence.source_checkpoint",return_value=cp), \
+             patch("mission_test_evidence.current_source_bundle",return_value=None):
+            self.assertIsNone(checkpoint(m))
+            self.assertIn("source_bundle_unavailable_or_stale",status(m))
+        with patch("mission_test_evidence.source_checkpoint",return_value=cp), \
+             patch("mission_test_evidence.current_source_bundle",return_value={"observation_sha256":"a"*64}), \
+             patch("mission_test_evidence.verification_history",return_value=[{"observations":[
+                 {"commit_sha":"f"*40,"plan":None,"local":None}]}]):
+            self.assertIsNone(checkpoint(m))
+            self.assertIn("verification_sha_mismatch",status(m))
 
     def test_rerun_history_is_distinct_and_enriches_contract(self):
         self.assertTrue(self.arm())
