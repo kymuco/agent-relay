@@ -17,7 +17,8 @@ from urllib.request import Request, build_opener
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
-_MAX = 5
+_MAX = 5  # Untrusted Developer report, ordinary work/repair.
+MAX_MISSION_ARTIFACTS = 30 * _MAX  # Host-owned aggregate, not a report limit.
 _MAX_BODY = 4 * 1024 * 1024
 _SOURCE = "github_repository"
 _ACTIONS = "github_actions"
@@ -62,8 +63,9 @@ def _request_key(item: dict) -> tuple[str, str]:
     return item["source"], item["path"] if item["source"] == _SOURCE else item["name"]
 
 
-def parse_artifact_requests(value: Any) -> list[dict]:
-    if not isinstance(value, list) or len(value) > _MAX:
+def parse_artifact_requests(value: Any, *, mission_aggregate: bool = False) -> list[dict]:
+    limit = MAX_MISSION_ARTIFACTS if mission_aggregate else _MAX
+    if not isinstance(value, list) or len(value) > limit:
         raise ValueError("artifacts must be a bounded array")
     result = []
     seen = set()
@@ -93,6 +95,8 @@ def parse_artifact_requests(value: Any) -> list[dict]:
             raise ValueError("duplicate artifact locator")
         seen.add(duplicate_key)
         result.append(dict(item))
+    if mission_aggregate and sum(r["source"] != _SOURCE for r in result) > _MAX:
+        raise ValueError("too many non-repository artifacts")
     return result
 
 
@@ -114,6 +118,28 @@ def merge_required(previous: list[dict], current: list[dict]) -> list[dict]:
         merged = {_request_key(r): r for r in (required + [r for r in merged.values()
                                                      if not r["required"]])[:_MAX]}
     return parse_artifact_requests(list(merged.values()))
+
+
+def merge_mission_required(previous: list[dict], current: list[dict]) -> list[dict]:
+    """Host-only accumulation of required repository files across mission tasks.
+
+    A fresh Developer declaration is still limited to five. Only required
+    repository locators are inherited, never prior availability or bytes.
+    The current exact SHA must be independently checked for every locator.
+    """
+    inherited = parse_artifact_requests(previous, mission_aggregate=True)
+    if any(r["source"] != _SOURCE or not r["required"] for r in inherited):
+        raise ValueError("invalid inherited mission artifact")
+    merged = {_request_key(r): dict(r) for r in parse_artifact_requests(current)}
+    for item in inherited:
+        key = _request_key(item)
+        if key in merged:
+            merged[key]["required"] = True
+        else:
+            merged[key] = dict(item)
+    if len(merged) > MAX_MISSION_ARTIFACTS:
+        raise ValueError("mission artifact aggregate limit exceeded")
+    return parse_artifact_requests(list(merged.values()), mission_aggregate=True)
 
 
 def _artifact_id(repo: str, sha: str, path: str, source: str = _SOURCE) -> str:
@@ -194,10 +220,10 @@ def register_artifacts(requests: list[dict], repo: str, sha: str, *,
                        enabled: bool, verified_final: bool,
                        permitted: Callable[[], bool], branch: str = '',
                        ci: dict | None = None, workspace=None, execution=None,
-                       local_outputs=None) -> list[dict] | None:
+                       local_outputs=None, mission_aggregate: bool = False) -> list[dict] | None:
     """None means stopped. Required unavailable results can never count as delivered."""
     from feedback_loop import read_commit_identity
-    requests = parse_artifact_requests(requests)
+    requests = parse_artifact_requests(requests, mission_aggregate=mission_aggregate)
     if not _valid_repo(repo) or not isinstance(sha, str) or not _SHA.fullmatch(sha):
         raise ValueError("invalid artifact repository or commit")
     if not permitted():
@@ -284,7 +310,7 @@ def register_artifacts(requests: list[dict], repo: str, sha: str, *,
 def artifact_records(data: Any, repo: str, sha: str) -> list[dict]:
     """Validate persisted evidence; derive identity/filename, never trust saved URLs."""
     if (not _valid_repo(repo) or not isinstance(sha, str) or not _SHA.fullmatch(sha)
-            or not isinstance(data, list) or len(data) > _MAX):
+            or not isinstance(data, list) or len(data) > MAX_MISSION_ARTIFACTS):
         return []
     result, seen = [], set()
     for item in data:
@@ -343,6 +369,8 @@ def artifact_records(data: Any, repo: str, sha: str) -> list[dict]:
                        "commit_sha": sha, "filename": filename,
                        "status": status, "reason": reason, "git_blob_sha": blob,
                        "size": size, "observed_at": stamp})
+    if sum(r["source"] != _SOURCE for r in result) > _MAX:
+        return []
     return result
 
 

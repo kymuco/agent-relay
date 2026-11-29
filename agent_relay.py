@@ -46,7 +46,7 @@ from verification_routing import (capabilities as verification_capabilities, adm
 from local_diagnostics import (parse_diagnostic_projects, should_diagnose,
                                diagnose_local_failure, diagnostic_label)
 from work_feedback import context_prompt, scoped, render_read, TERMINAL
-from artifact_registry import (parse_artifact_projects, merge_required, register_artifacts,
+from artifact_registry import (parse_artifact_projects, merge_required, merge_mission_required, register_artifacts,
                                artifact_label)
 from native_artifacts import NativeArtifactRegistry, deliver_native, receipt_context, native_filenames
 from artifact_recovery import recover_turn, recovery_eligible
@@ -2560,7 +2560,9 @@ class AgentRelay:
                 if previous_sha and report.commit_sha == previous_sha:
                     raise ValueError('Developer claimed a revision without a new commit')
                 previous_sha = report.commit_sha
+                stage = 'artifact declarations'
                 artifact_requests = merge_required(artifact_requests, report.artifacts or [])
+                stage = 'verification admission'
                 verification = admit_plan(report.verification, report.commit_sha, caps)
                 if continuation_base:
                     prior = (predecessor or {}).get('result') or {}
@@ -2573,7 +2575,9 @@ class AgentRelay:
                     inherited = [{k:a[k] for k in ('source','path','required','delivery')}
                         for a in prior.get('artifacts',[]) if a.get('source') == 'github_repository'
                         and a.get('required') is True and all(k in a for k in ('source','path','required','delivery'))]
-                    artifact_requests = merge_required(inherited, artifact_requests)
+                    stage = 'mission artifact accumulation'
+                    artifact_requests = merge_mission_required(inherited, artifact_requests)
+                stage = 'verified result checkpoint'
                 verification_note = 'Remote Git branch and SHA independently verified.'
                 if not permitted():
                     return
@@ -2851,7 +2855,8 @@ class AgentRelay:
                                         or self.work.pending_snapshot()), permitted=permitted,
                     branch=report.branch, ci=ci if verification and verification['admission'] == 'admitted'
                     and verification['route'] in ('cloud', 'hybrid') else None,
-                    workspace=workspace, execution=execution, local_outputs=local_outputs)
+                    workspace=workspace, execution=execution, local_outputs=local_outputs,
+                    **({'mission_aggregate': True} if mission_id is not None and continuation_base else {}))
                 if artifacts is None or not permitted():
                     return
                 LOG.info('GitHub-задача #%s · artifacts=%s · available=%s', work_id,

@@ -124,7 +124,9 @@ def work_keyboard(work_id: int, detail: bool, result: dict[str, Any],
     if link:
         rows.append([{"text": "GitHub", "url": link}])
     if phase in ("completed", "needs_review"):
-        for artifact in result_artifacts(result):
+        # Keep Telegram keyboards bounded; full immutable locators are in
+        # the existing downloadable journal, not lost from the result.
+        for artifact in result_artifacts(result)[:10]:
             url = artifact_url(artifact)
             if url:
                 rows.append([{"text": "📎 " + artifact["filename"][:56], "url": url}])
@@ -223,7 +225,9 @@ def render_work_card(record: dict[str, Any], *, detail: bool = False) -> str:
         lines.append(_h(feedback, 800 if detail else 200))
     if outputs:
         lines.extend(["", "<b>Артефакты (метаданные GitHub):</b>"])
-        for item in outputs:
+        if len(outputs) > 10:
+            lines.append(f"Всего: {len(outputs)} · первые 10; полный список в журнале.")
+        for item in outputs[:10]:
             locator, sep, metadata = artifact_label(item).partition(" · ")
             lines.append("<code>" + _h(locator, 180) + "</code>" +
                          (" · " + _h(metadata, 250) if sep else ""))

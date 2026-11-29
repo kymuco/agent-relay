@@ -1650,3 +1650,23 @@ No automatic retry or repair of unverified commits; interrupted reservations
 remain charged. A stopped proposal leaves the mission active until revoked,
 expired or future formal goal evaluation. Existing autonomous grants apply
 within their original limits; non-autonomous grants are not widened.
+
+### NA-07.6.3.4.4.4.1 — Artifact Scaling
+
+Worker reports and ordinary revision merges remain limited to five
+declarations. Mission continuations use a separate Host-only aggregate
+(maximum 150 locators = 30 tasks × 5 declarations). Only required
+repository paths from the previous verified result are inherited;
+Actions/local outputs are not carried to a different SHA. The fresh
+report retains its original five-item validation. All accumulated
+repository metadata is re-observed at the exact new verified SHA;
+availability, links and test outcomes are never inherited. Persisted
+artifact validators accept the bounded aggregate, with at most five
+non-repository records, while retaining per-item identity checks.
+No required path is silently dropped on overflow. Telegram cards and
+keyboards show at most ten artifact entries; the full result and
+downloadable work journal retain the complete bounded list.
+Post-lineage stages distinguish declarations, verification admission,
+mission accumulation and result checkpoint. This change does not replay
+a failed work, recover old results, or alter mission budgets/permissions.
+Durable post-commit checkpoints and verification recovery are later steps.
