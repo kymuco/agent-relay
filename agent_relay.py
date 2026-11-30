@@ -31,6 +31,7 @@ from mission_regression import observe as observe_regression, regression_status
 from mission_verification import verification_status
 from mission_snapshot import observe as observe_snapshot, snapshot_status, read_head as completion_read_head
 from mission_source_evidence import observe as observe_source_evidence, status as source_evidence_status
+from mission_scope_evidence import observe as observe_scope_evidence, status as scope_evidence_status, claim_live as scope_evidence_claim_live
 from mission_test_evidence import status as test_evidence_status, claim_live as test_evidence_claim_live
 from mission_post_verification import status as post_verification_status
 from mission_continuation import digest as mission_evidence_digest
@@ -688,6 +689,7 @@ class AgentRelay:
             self.missions.recover_regression()
             self.missions.recover_snapshot()
             self.missions.recover_source_evidence()
+            self.missions.recover_scope_evidence()
             self.missions.recover_test_evidence()
             self.missions.recover_goal_evaluation(enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
             self.missions.recover_completion()
@@ -1878,6 +1880,17 @@ class AgentRelay:
                 if page and not re.fullmatch(r'[1-9][0-9]?',page):
                     raise MissionRejected('test_evidence_requires_page')
                 reply=test_evidence_status(self.missions.latest(self._mission_policy()),int(page) if page else 1)
+            elif verb == 'scope-acquire':
+                mid=argument.strip()
+                if not re.fullmatch(r'[0-9a-f]{32}',mid):
+                    raise MissionRejected('scope_acquire_requires_mission_id')
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                reply=self._start_scope_evidence(mid,sender['id'],message['message_id'],generation)
+            elif verb == 'scope-evidence':
+                page=argument.strip()
+                if page and not re.fullmatch(r'[1-9][0-9]?',page):
+                    raise MissionRejected('scope_evidence_requires_page')
+                reply=scope_evidence_status(self.missions.latest(self._mission_policy()),int(page) if page else 1)
             elif verb == 'source-acquire':
                 mid=argument.strip()
                 if not re.fullmatch(r'[0-9a-f]{32}',mid):
@@ -2082,7 +2095,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-evidence · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-evidence · scope-acquire <mission_id> · scope-evidence [page] · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -4134,6 +4147,68 @@ class AgentRelay:
                     if cp is not None:
                         self.missions.finish_test_evidence(cp,self._mission_policy(),
                             projects=self._test_evidence_projects(),permitted=False)
+                finally:
+                    self._native_worker_lock.release()
+
+    def _run_scope_evidence(self,cp,generation):
+        observation,reason=None,"unexpected_error"
+        def permitted():
+            if self._shutdown.is_set() or not self._run_permitted(generation):
+                return False
+            current=self.missions.latest(self._mission_policy(generation))
+            return bool(current and current["project"] in self.artifact_projects
+                and scope_evidence_claim_live(current,cp,self._mission_policy(generation),int(time.time())))
+        try:
+            observation,reason=observe_scope_evidence(cp,permitted=permitted)
+        except Exception as exc:
+            LOG.warning("Scope evidence unavailable (%s)",type(exc).__name__)
+        finally:
+            try:
+                allowed=permitted()
+                saved=self.control.admit(generation,lambda:self.missions.finish_scope_evidence(
+                    cp,self._mission_policy(generation),projects=self.artifact_projects,
+                    observation=observation,reason=reason,permitted=allowed))
+                if not saved:
+                    self.missions.finish_scope_evidence(cp,self._mission_policy(),
+                        projects=self.artifact_projects,permitted=False)
+                m=self.missions.latest(self._mission_policy())
+                row=(m or {}).get("scope_evidence")
+                LOG.info("NA-07.8.2.3 · scope evidence · %s · no execution",
+                    row["state"] if row and row["request"]==cp else "not_confirmed")
+            except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+                LOG.warning("Scope evidence not recorded (%s); no replay",type(exc).__name__)
+            finally:
+                self._native_worker_lock.release()
+
+    def _start_scope_evidence(self,mid,owner,message_id,generation):
+        if (not self._run_permitted(generation) or self.work is None
+                or not self.config.mission_execution_enabled or self.config.action_mode!="execute"
+                or self.config.work_executor!="github"):
+            return "Scope Evidence · blocked · control_or_executor_not_live"
+        if self._mission_thread is not None and self._mission_thread.is_alive():
+            return "Scope Evidence · blocked · cognition_busy"
+        if not self._native_worker_lock.acquire(blocking=False):
+            return "Scope Evidence · blocked · executor_busy"
+        cp=None
+        launched=False
+        try:
+            if self.work.admission_snapshot().get("status") in ("queued","running"):
+                return "Scope Evidence · blocked · executor_busy"
+            cp=self.control.admit(generation,lambda:self.missions.claim_scope_evidence(
+                mid,owner_user_id=owner,message_id=message_id,policy=self._mission_policy(generation),
+                projects=self.artifact_projects))
+            if cp is None:
+                return "Scope Evidence · blocked · checkpoint_or_scope_not_ready_or_already_claimed"
+            self._start_managed_thread(threading.Thread(target=self._run_scope_evidence,args=(cp,generation),
+                daemon=True,name="AgentRelayScopeEvidence"))
+            launched=True
+            return "Scope Evidence · claimed · read-only; статус: /mission@"+self.bot_username+" scope-evidence"
+        finally:
+            if not launched:
+                try:
+                    if cp is not None:
+                        self.missions.finish_scope_evidence(cp,self._mission_policy(),
+                            projects=self.artifact_projects,permitted=False)
                 finally:
                     self._native_worker_lock.release()
 

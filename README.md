@@ -1917,3 +1917,19 @@ still requires an active mission. No Developer, writes, merge, reactivation,
 additional source/scope acquisition, goal assessment or completion authority is
 introduced by this test-only version. Later verification lanes require their own
 explicit admission. Test details retain the post-verification grant identity.
+
+### NA-07.8.2.3 — complete per-commit scope evidence
+
+`/mission@ragnacobot scope-acquire <mission_id>` authorizes one read-only
+observation of the latest verified stopping checkpoint (active or expired by
+deadline). Separate immutable request, at most 60 minutes, fenced by owner,
+chat, generation, original grant and exact checkpoint. No local code execution,
+Developer, repository writes, reactivation, or goal turn. Re-read Git commit
+identities and full untruncated recursive trees; compare each adjacent pair and
+require the original regression comparison digest to match. Retain every changed
+leaf path including object type, mode and old/new SHA, including transient edits.
+At most 256 changes and 96000 UTF-8 JSON bytes; over-limit data is unavailable,
+not a misleading partial observation. Required artifacts are a reference set,
+NOT a machine-authorized allowlist or proof of scope compliance. Q01 adds complete
+path deltas and historical budget facts to the goal contract. `scope-evidence [page]`
+shows eight changes per page. No automatic replay after interruption or expiry.
