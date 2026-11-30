@@ -22,8 +22,8 @@ class AutoEvidenceTests(unittest.TestCase):
     response=source_fixture.SourceEvidenceTests.response
     source_cp=source_fixture.SourceEvidenceTests.prepare
     source_observation=source_fixture.SourceEvidenceTests.observation
-    test_cp=test_fixture.MissionTestEvidenceTests.cp
-    test_observation=test_fixture.MissionTestEvidenceTests.observation
+    _test_cp=test_fixture.MissionTestEvidenceTests.cp
+    _test_observation=test_fixture.MissionTestEvidenceTests.observation
 
     def prepare(self,*,native=True,optin=True):
         # Persist the fixture as if it were originally issued with the new
@@ -36,7 +36,7 @@ class AutoEvidenceTests(unittest.TestCase):
                 grant.update(evidence_policy=dict(AUTO_EVIDENCE),completion_policy=dict(AUTO_COMPLETION))
                 db.execute("UPDATE missions SET grant_body=? WHERE mission_id=?",(json.dumps(grant),m["mission_id"]))
         self.sc=self.source_cp()
-        self.tc=self.test_cp()
+        self.tc=self._test_cp()
         self.now=int(self.store.clock())
         self.store.clock=lambda:self.now
         # Existing fixtures have synthetic unverified artifacts. Mock the
@@ -123,7 +123,7 @@ class AutoEvidenceTests(unittest.TestCase):
         self.assertEqual(req,self.tc)
         self.assertIsNone(self.claim("test"))
         self.assertTrue(self.store.finish_test_evidence(req,self.policy,projects={"demo"},
-            observation=self.test_observation(req)))
+            observation=self._test_observation(req)))
         self.assertEqual(self.lane(),"scope")
         self.scope_done()
         self.assertIsNotNone(self.store.claim_goal_evaluation(self.policy))
@@ -152,7 +152,7 @@ class AutoEvidenceTests(unittest.TestCase):
         self.assertIsNone(self.claim("scope"))
 
     def test_native_record_identity(self):
-        cp=self.test_cp()
+        cp=self._test_cp()
         e=dict(status="passed",preset="unittest",commit_sha=cp["commit_sha"],test_details={"fixture":True})
         o=dict(state="observed",commit_sha=cp["commit_sha"],local=e)
         with patch("mission_auto_evidence.test_checkpoint",return_value={**cp,"original_execution_sha256":digest(e)}), \
