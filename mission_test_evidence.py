@@ -130,7 +130,7 @@ def status(m,page=1):
     rows=m.get("test_evidence",[])
     r=rows[-1] if rows else None
     e=(r.get("observation") or {}).get("execution") if r else None
-    provenance="explicit_rerun"
+    provenance=("automatic_rerun" if r and m.get("evidence_policy") and r["message_id"]==m["message_id"] else "explicit_rerun")
     if not r:
         history=verification_history(m)
         e=history[-1]["observations"][-1]["local"] if history else None

@@ -72,9 +72,9 @@ def candidate(m,policy,owner,now):
     return checkpoint(m)
 
 
-def request(m,cp,raw,*,owner,message,now):
+def request(m,cp,raw,*,owner,message,now,automatic=False):
     deadline=now+SECONDS if m["status"]=="expired" else min(now+SECONDS,m["expires_at"])
-    return dict(checkpoint=cp,authority=dict(mode="post_expiry_read_only" if m["status"]=="expired" else "active_read_only",
+    return dict(checkpoint=cp,authority=dict(mode="automatic_active_read_only" if automatic else "post_expiry_read_only" if m["status"]=="expired" else "active_read_only",
         owner_user_id=owner,chat_id=m["chat_id"],message_id=message,authorized_at=now,deadline=deadline,
         original_grant_sha256=digest(json.loads(raw)),original_expires_at=m["expires_at"],
         original_status=m["status"],original_ended_at=m.get("ended_at"),used_decisions_at_claim=m["used_decisions"],

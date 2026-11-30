@@ -257,7 +257,8 @@ def status(m):
         return "Source Evidence · not_observed"
     row=rows[-1]
     o=row.get("observation") or {}
-    lines=["Source Evidence · "+row["state"]+" · read-only Git blobs",
+    provenance=" · automatic" if m.get("evidence_policy") and row["message_id"]==m["message_id"] else ""
+    lines=["Source Evidence · "+row["state"]+" · read-only Git blobs"+provenance,
            "Mission: "+m["mission_id"],"Commit: "+row["request"]["commit_sha"],
            "Current checkpoint: "+("matches" if row["request"]==checkpoint(m) else "stale")]
     if row.get("reason"):

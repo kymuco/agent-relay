@@ -150,7 +150,12 @@ def goal_candidate(mission,policy,*,claimed=False):
             or not snapshots or snapshots[-1]["request"]["task_no"]!=ledger[-1]["task_no"]
             or snapshots[-1]["state"] not in terminal):
         return None
+    from mission_auto_evidence import readiness,contract_within_limit
+    if "evidence_policy" in mission and readiness(mission)!="ready":
+        return None
     c=build_contract(mission)
+    if "evidence_policy" in mission and not contract_within_limit(c):
+        return None
     return dict(schema_version=1,mission_id=mission["mission_id"],generation=mission["generation"],
         repository=mission["repository"],branch=c["branch"],head_sha=c["head_sha"],
         manifest_sha256=c["manifest_sha256"],contract_sha256=c["contract_sha256"],

@@ -32,6 +32,7 @@ from mission_verification import verification_status
 from mission_snapshot import observe as observe_snapshot, snapshot_status, read_head as completion_read_head
 from mission_source_evidence import observe as observe_source_evidence, status as source_evidence_status
 from mission_scope_evidence import observe as observe_scope_evidence, status as scope_evidence_status, claim_live as scope_evidence_claim_live
+from mission_auto_evidence import next_lane as auto_evidence_next, status as auto_evidence_status
 from mission_test_evidence import status as test_evidence_status, claim_live as test_evidence_claim_live
 from mission_post_verification import status as post_verification_status
 from mission_continuation import digest as mission_evidence_digest
@@ -1689,8 +1690,9 @@ class AgentRelay:
         try:
             if self.missions is None:
                 reply = 'Миссии отключены.'
-            elif verb in ('start', 'start-admission', 'start-execute', 'start-execute-review', 'start-integrate', 'start-autonomous', 'start-autonomous-complete'):
-                auto_completion = verb == 'start-autonomous-complete'
+            elif verb in ('start', 'start-admission', 'start-execute', 'start-execute-review', 'start-integrate', 'start-autonomous', 'start-autonomous-complete', 'start-autonomous-evidence'):
+                auto_evidence = verb == 'start-autonomous-evidence'
+                auto_completion = verb == 'start-autonomous-complete' or auto_evidence
                 autonomous = verb == 'start-autonomous' or auto_completion
                 integrate = verb == 'start-integrate' or autonomous
                 review = verb == 'start-execute-review' or integrate
@@ -1702,6 +1704,9 @@ class AgentRelay:
                                 or self.mission_cognition is None):
                     raise MissionRejected('preview_requires_native_execute_and_cognition')
                 request = parse_mission_request(argument)
+                if auto_evidence and (self.work is None or self.config.work_executor!='github'
+                        or request.project not in self._test_evidence_projects()):
+                    raise MissionRejected('autonomous_evidence_requires_configured_artifacts_and_unittest')
                 generation = self.control.generation() if expected_generation is None else expected_generation
                 policy = self._mission_policy(generation)
                 mission = self.control.admit(generation, lambda: self.missions.create(
@@ -1709,7 +1714,7 @@ class AgentRelay:
                     arm_cognition=self.config.mission_cognition_enabled is True,
                     admission_preview=preview, execution_grant=execute, arm_review=review,
                     integration=integrate, format_recovery=self.config.mission_cognition_enabled is True,
-                    autonomous=autonomous,auto_completion=auto_completion))
+                    autonomous=autonomous,auto_completion=auto_completion,auto_evidence=auto_evidence))
                 reply = ('Миссия не создана: ассистент остановлен или поколение изменилось.' if mission is None else
                          'Миссия сохранена: ' + mission['mission_id'] + '\nПроект: ' + mission['project'] +
                          ('\nПервый когнитивный ход ожидает запуска.'
@@ -1724,6 +1729,8 @@ class AgentRelay:
                         reply += '\nАвтономное разрешение: bounded_sequential. Последующие задачи и накопительные оценки запускаются автоматически в пределах бюджета.'
                     if auto_completion:
                         reply += '\nДополнительно разрешены оценка цели, один ограниченный повтор её формата и один повтор формата каждой накопительной оценки и завершение после полной проверки Host в пределах исходного срока и бюджета.'
+                    if auto_evidence:
+                        reply += '\nАвтоматический сбор Source/Test/Scope: по исходному разрешению; подробные native unittest используются повторно без запуска.'
                 elif mission and preview:
                     reply += '\nNA-07.5.1: предварительная проверка допуска, без исполнения.'
             elif verb == 'review':
@@ -1887,6 +1894,10 @@ class AgentRelay:
                 if page and not re.fullmatch(r'[1-9][0-9]?',page):
                     raise MissionRejected('test_evidence_requires_page')
                 reply=test_evidence_status(self.missions.latest(self._mission_policy()),int(page) if page else 1)
+            elif verb == 'auto-evidence' and not argument:
+                policy=self._mission_policy()
+                reply=auto_evidence_status(self.missions.latest(policy),policy,int(time.time()),
+                    artifact_projects=self.artifact_projects,test_projects=self._test_evidence_projects())
             elif verb == 'scope-acquire':
                 mid=argument.strip()
                 if not re.fullmatch(r'[0-9a-f]{32}',mid):
@@ -2102,7 +2113,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · post-retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-evidence · scope-acquire <mission_id> · scope-evidence [page] · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete / start-autonomous-evidence (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · post-retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-evidence · scope-acquire <mission_id> · scope-evidence [page] · auto-evidence · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -4121,7 +4132,7 @@ class AgentRelay:
             finally:
                 self._native_worker_lock.release()
 
-    def _start_test_evidence(self,mid,owner,message_id,generation,*,post=False):
+    def _start_test_evidence(self,mid,owner,message_id,generation,*,post=False,automatic=False):
         if (not self._run_permitted(generation) or self.work is None
                 or not self.config.mission_execution_enabled or self.config.action_mode!="execute"
                 or self.config.work_executor!="github"):
@@ -4138,7 +4149,7 @@ class AgentRelay:
             denial=[]
             cp=self.control.admit(generation,lambda:self.missions.claim_test_evidence(
                 mid,owner_user_id=owner,message_id=message_id,policy=self._mission_policy(generation),
-                projects=self._test_evidence_projects(),denial=denial,post=post))
+                projects=self._test_evidence_projects(),denial=denial,post=post,automatic=automatic))
             if cp is None:
                 reason=denial[0] if denial else "control_generation_changed"
                 LOG.info("NA-07.8.2.2 · test evidence admission blocked · %s",reason)
@@ -4187,7 +4198,7 @@ class AgentRelay:
             finally:
                 self._native_worker_lock.release()
 
-    def _start_scope_evidence(self,mid,owner,message_id,generation):
+    def _start_scope_evidence(self,mid,owner,message_id,generation,*,automatic=False):
         if (not self._run_permitted(generation) or self.work is None
                 or not self.config.mission_execution_enabled or self.config.action_mode!="execute"
                 or self.config.work_executor!="github"):
@@ -4203,7 +4214,7 @@ class AgentRelay:
                 return "Scope Evidence · blocked · executor_busy"
             cp=self.control.admit(generation,lambda:self.missions.claim_scope_evidence(
                 mid,owner_user_id=owner,message_id=message_id,policy=self._mission_policy(generation),
-                projects=self.artifact_projects))
+                projects=self.artifact_projects,automatic=automatic))
             if cp is None:
                 return "Scope Evidence · blocked · checkpoint_or_scope_not_ready_or_already_claimed"
             self._start_managed_thread(threading.Thread(target=self._run_scope_evidence,args=(cp,generation),
@@ -4250,7 +4261,7 @@ class AgentRelay:
             finally:
                 self._native_worker_lock.release()
 
-    def _start_source_evidence(self,mid,owner,message_id,generation):
+    def _start_source_evidence(self,mid,owner,message_id,generation,*,automatic=False):
         if (not self._run_permitted(generation) or self.work is None
                 or not self.config.mission_execution_enabled or self.config.action_mode!="execute"
                 or self.config.work_executor!="github"):
@@ -4266,7 +4277,7 @@ class AgentRelay:
                 return "Source Evidence · blocked · executor_busy"
             cp=self.control.admit(generation,lambda:self.missions.claim_source_evidence(
                 mid,owner_user_id=owner,message_id=message_id,policy=self._mission_policy(generation),
-                projects=self.artifact_projects))
+                projects=self.artifact_projects,automatic=automatic))
             if cp is None:
                 return "Source Evidence · blocked · checkpoint_or_scope_not_ready_or_already_claimed"
             self._start_managed_thread(threading.Thread(target=self._run_source_evidence,args=(cp,generation),
@@ -4432,6 +4443,29 @@ class AgentRelay:
                             self._mission_policy(),permitted=False)
                 finally:
                     self._native_worker_lock.release()
+
+    def _tick_auto_evidence(self):
+        if (self.missions is None or self.work is None or self.mission_cognition is None
+                or not self.config.mission_execution_enabled or self.config.action_mode!='execute'
+                or self.config.work_executor!='github' or self._shutdown.is_set() or self.control.paused):
+            return
+        if self._native_worker_lock.locked() or (self._mission_thread is not None and self._mission_thread.is_alive()):
+            return
+        generation=self.control.generation()
+        try:
+            policy=self._mission_policy(generation)
+            m=self.missions.latest(policy)
+            lane,_=auto_evidence_next(m,policy,int(time.time()),
+                artifact_projects=self.artifact_projects,test_projects=self._test_evidence_projects())
+            if not lane:
+                return
+            start={"source":self._start_source_evidence,"test":self._start_test_evidence,
+                "scope":self._start_scope_evidence}[lane]
+            reply=start(m["mission_id"],m["owner_user_id"],m["message_id"],generation,automatic=True)
+            if " · claimed · " in reply:
+                LOG.info("NA-07.8.2.4.3 · automatic %s evidence claimed",lane)
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            LOG.warning("Automatic evidence deferred (%s)",type(exc).__name__)
 
     def _tick_goal_evaluation(self):
         if (self.missions is None or self.work is None or self.mission_cognition is None
@@ -4699,6 +4733,7 @@ class AgentRelay:
                 self._tick_verification_recovery()
                 self._tick_second_task()
                 self._tick_accumulated_review()
+                self._tick_auto_evidence()
                 self._tick_goal_evaluation()
                 self._tick_mission_completion()
                 updates = self.api.call('getUpdates', {

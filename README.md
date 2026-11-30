@@ -1963,3 +1963,20 @@ observation (maximum age 15 seconds), repeated local checks and atomic
 completion record/lifecycle update. The completion record retains both
 assessment identities and the post-goal authority. No new CWA, tests, Developer,
 repository writes, merge or reactivation. Preview is not a completion ticket.
+
+### NA-07.8.2.4.3 — autonomous evidence before goal evaluation
+
+New opt-in command: `/mission@ragnacobot start-autonomous-evidence` with the
+same arguments as `start-autonomous-complete`. Requires configured GitHub
+artifact scope and local unittest preset. The original grant explicitly permits
+one Source read, at most one fallback unittest rerun and one Scope read.
+After verified propose_finish, the Host collects evidence in that order,
+reusing valid detailed final native unittest results rather than running again.
+Each claim uses the original owner message only in its explicitly opted-in
+lane; the existing per-mission unique constraints and restart fences apply.
+The goal gate requires current source, passing detailed tests and complete
+scope evidence, and a bounded contract (220000 UTF-8 JSON bytes). No new
+cognition charge for acquisitions. A failed/interrupted/unavailable acquisition
+blocks the evaluation; no automatic replay, no post-expiry acquisition and no
+automatic retry of a valid partial assessment. Existing commands and legacy
+grants retain their old behavior. `auto-evidence` is read-only diagnostic.
