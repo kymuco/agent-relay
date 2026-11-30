@@ -1980,3 +1980,19 @@ cognition charge for acquisitions. A failed/interrupted/unavailable acquisition
 blocks the evaluation; no automatic replay, no post-expiry acquisition and no
 automatic retry of a valid partial assessment. Existing commands and legacy
 grants retain their old behavior. `auto-evidence` is read-only diagnostic.
+
+### NA-07.8.2.4.4 — source evidence resilience
+
+Configure an optional read-only `WORK_CI_TOKEN` for GitHub API limits.
+Within a single admitted source claim, immutable blob GETs can retry at most
+three times per distinct blob. Network errors and HTTP 500/502/503/504 use
+bounded backoff; 429 or rate-limited 403 respect numeric Retry-After/reset
+headers. Wait at most 60 seconds per retry, otherwise stop with a recorded
+not-before time. Auth/format/integrity/size errors do not retry. Each blob
+attempt is durably reserved before I/O; restart interrupts the claim, never
+replays it. Commit/tree reads remain on existing observation paths.
+`source-recover <mission_id>` explicitly authorizes one new source read for
+the latest active opt-in mission after a transient/legacy blob failure, with
+exact same checkpoint, no scope change, no model or development call. Old
+attempt is archived, old message fenced, original grant/deadline unchanged.
+A successful recovery allows the original automatic scheduler to continue.

@@ -5,8 +5,11 @@ import base64
 import hashlib
 import json
 import os
+import time
+import math
 from pathlib import PurePosixPath
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
+from http.client import IncompleteRead
 from urllib.request import Request, build_opener
 
 from artifact_registry import _path, _valid_repo, _tree_entries
@@ -25,7 +28,17 @@ TEXT_SUFFIXES=frozenset((".py",".md",".rst",".txt",".js",".ts",".tsx",".jsx",
     ".java",".kt",".go",".rs",".c",".h",".cpp",".hpp",".cs",".html",".css"))
 REASONS=frozenset(("identity_unavailable","identity_mismatch","tree_unavailable",
     "tree_mismatch","blob_unavailable","blob_invalid","unsupported_text","size_limit",
-    "unexpected_error","grant_or_checkpoint_changed"))
+    "unexpected_error","grant_or_checkpoint_changed","blob_rate_limited","blob_network",
+    "blob_server_error","blob_http_denied","blob_http_unavailable","blob_response_invalid"))
+RECOVERABLE=frozenset(("blob_unavailable","blob_rate_limited","blob_network","blob_server_error"))
+MAX_READ_ATTEMPTS=3
+MAX_BACKOFF=60
+
+
+class BlobReadError(Exception):
+    def __init__(self,reason):
+        self.reason=reason
+        super().__init__(reason)
 
 
 def initialize(db):
@@ -36,6 +49,38 @@ def initialize(db):
         state TEXT NOT NULL CHECK(state IN ('claimed','observed','unavailable','discarded','interrupted')),
         claimed_at INTEGER NOT NULL,ended_at INTEGER,reason TEXT,observation_body TEXT,observation_sha256 TEXT,
         PRIMARY KEY(mission_id,task_no),UNIQUE(chat_id,message_id))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS mission_source_recovery (
+        mission_id TEXT PRIMARY KEY,chat_id INTEGER NOT NULL,message_id INTEGER NOT NULL,
+        prior_body TEXT NOT NULL,prior_sha256 TEXT NOT NULL,authority_body TEXT NOT NULL,
+        authority_sha256 TEXT NOT NULL,UNIQUE(chat_id,message_id))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS mission_source_reads (
+        mission_id TEXT NOT NULL,claim_message_id INTEGER NOT NULL,blob_sha TEXT NOT NULL,
+        attempt INTEGER NOT NULL CHECK(attempt BETWEEN 1 AND 3),started_at INTEGER NOT NULL,
+        outcome TEXT,http_status INTEGER,next_at INTEGER,
+        PRIMARY KEY(mission_id,claim_message_id,blob_sha,attempt))""")
+
+
+def read_recovery(db,mid):
+    r=db.execute("""SELECT chat_id,message_id,prior_body,prior_sha256,authority_body,authority_sha256
+        FROM mission_source_recovery WHERE mission_id=?""",(mid,)).fetchone()
+    if not r:
+        return None
+    chat,msg,body,checksum,auth,ad=r
+    old,g=json.loads(body),json.loads(auth)
+    if (digest(old)!=checksum or digest(g)!=ad or g["mission_id"]!=mid
+            or g["chat_id"]!=chat or g["message_id"]!=msg
+            or g["prior_sha256"]!=checksum or g["request_sha256"]!=digest(old["request"])
+            or old["state"]!="unavailable" or old["reason"] not in RECOVERABLE):
+        raise ValueError("source recovery identity mismatch")
+    return dict(prior=old,authority=g,authority_sha256=ad)
+
+
+def read_attempts(db,mid):
+    return [dict(claim_message_id=msg,blob_sha=blob,attempt=n,started_at=start,
+                 outcome=outcome,http_status=code,next_at=next_at)
+            for msg,blob,n,start,outcome,code,next_at in db.execute(
+                """SELECT claim_message_id,blob_sha,attempt,started_at,outcome,http_status,next_at
+                   FROM mission_source_reads WHERE mission_id=? ORDER BY claim_message_id,blob_sha,attempt""",(mid,))]
 
 
 def text_path(path):
@@ -127,37 +172,93 @@ def text_record(path,blob,raw):
                 content_sha256=hashlib.sha256(raw).hexdigest(),encoding="utf-8",content=text)
 
 
-def read_blob(repo,blob,*,permitted):
-    if not _valid_repo(repo) or not sha(blob) or not permitted():
+def _number(headers,key):
+    try:
+        v=float(headers.get(key,""))
+        return v if math.isfinite(v) and v>=0 else None
+    except (TypeError,ValueError):
         return None
+
+
+def _http_failure(exc):
+    code=exc.code
+    headers=exc.headers or {}
+    retry=_number(headers,"Retry-After")
+    reset=_number(headers,"X-RateLimit-Reset")
+    if code==429 or (code==403 and (headers.get("X-RateLimit-Remaining")=="0" or retry is not None)):
+        delay=retry if retry is not None else max(1,reset-time.time()+1) if reset is not None else 60
+        return "blob_rate_limited",max(1,math.ceil(delay))
+    if code in (500,502,503,504):
+        return "blob_server_error",None
+    return ("blob_http_denied" if code in (401,403,404) else "blob_http_unavailable"),None
+
+
+def _wait(seconds,permitted):
+    until=time.monotonic()+seconds
+    while permitted():
+        left=until-time.monotonic()
+        if left<=0:
+            return True
+        time.sleep(min(left,0.5))
+    return False
+
+
+def read_blob(repo,blob,*,permitted,audit=None):
+    if not _valid_repo(repo) or not sha(blob) or not permitted():
+        raise BlobReadError("grant_or_checkpoint_changed")
     headers={"Accept":"application/vnd.github+json","User-Agent":"AgentRelay-SourceEvidence",
              "X-GitHub-Api-Version":"2022-11-28"}
     token=os.getenv("WORK_CI_TOKEN","").strip()
     if token:
         headers["Authorization"]="Bearer "+token
     request=Request("https://api.github.com/repos/"+repo+"/git/blobs/"+blob,headers=headers,method="GET")
-    try:
-        with build_opener(_NoRedirect()).open(request,timeout=8) as response:
-            data=response.read(MAX_HTTP_BYTES+1)
-        if len(data)>MAX_HTTP_BYTES or not permitted():
-            return None
-        value=json.loads(data)
-        if (not isinstance(value,dict) or value.get("sha")!=blob or value.get("encoding")!="base64"
-                or type(value.get("size")) is not int or not 0<=value["size"]<=MAX_FILE_BYTES
-                or not isinstance(value.get("content"),str)):
-            return None
-        raw=base64.b64decode(value["content"].replace("\n","").replace("\r",""),validate=True)
-        if len(raw)!=value["size"] or git_blob(raw)!=blob:
-            return None
-        return raw
-    except HTTPError as exc:
-        exc.close()
-        return None
-    except (OSError,ValueError,TypeError,RecursionError):
-        return None
+    for attempt in range(1,MAX_READ_ATTEMPTS+1):
+        if not permitted() or (audit and not audit(blob,attempt,None,None,None)):
+            raise BlobReadError("grant_or_checkpoint_changed")
+        reason,code,delay,raw="blob_response_invalid",None,None,None
+        try:
+            with build_opener(_NoRedirect()).open(request,timeout=8) as response:
+                code=response.status
+                data=response.read(MAX_HTTP_BYTES+1)
+            if len(data)>MAX_HTTP_BYTES:
+                reason="size_limit"
+            elif not permitted():
+                reason="grant_or_checkpoint_changed"
+            else:
+                value=json.loads(data)
+                if (isinstance(value,dict) and value.get("encoding")=="base64"
+                        and type(value.get("size")) is int and 0<=value["size"]<=MAX_FILE_BYTES
+                        and isinstance(value.get("content"),str)):
+                    decoded=base64.b64decode(value["content"].replace("\n","").replace("\r",""),validate=True)
+                    if value.get("sha")!=blob or len(decoded)!=value["size"] or git_blob(decoded)!=blob:
+                        reason="blob_invalid"
+                    else:
+                        raw,reason=decoded,"observed"
+        except HTTPError as exc:
+            code=exc.code
+            try:
+                reason,delay=_http_failure(exc)
+            finally:
+                exc.close()
+        except (URLError,OSError,IncompleteRead):
+            reason="blob_network"
+        except (ValueError,TypeError,RecursionError):
+            reason="blob_response_invalid"
+        transient=reason in ("blob_network","blob_server_error","blob_rate_limited")
+        delay=delay if delay is not None else (1 if attempt==1 else 3)
+        next_at=math.ceil(time.time()+delay) if transient else None
+        if audit and not audit(blob,attempt,reason,code,next_at):
+            raise BlobReadError("grant_or_checkpoint_changed")
+        if reason=="observed":
+            return raw
+        if not transient or attempt==MAX_READ_ATTEMPTS or delay>MAX_BACKOFF:
+            raise BlobReadError(reason)
+        if not _wait(delay,permitted):
+            raise BlobReadError("grant_or_checkpoint_changed")
+    raise BlobReadError("blob_unavailable")
 
 
-def observe(cp,*,permitted):
+def observe(cp,*,permitted,audit=None):
     repo=cp["repository"]
     identity=read_commit_identity(repo,cp["commit_sha"],permitted=permitted)
     if identity is None:
@@ -179,10 +280,20 @@ def observe(cp,*,permitted):
         if e["size"]>MAX_FILE_BYTES or total>MAX_TOTAL_BYTES:
             return None,"size_limit"
     files=[]
+    cache={}
     for item in cp["paths"]:
         if not permitted():
             return None,"grant_or_checkpoint_changed"
-        raw=read_blob(repo,item["git_blob_sha"],permitted=permitted)
+        try:
+            kwargs={"permitted":permitted}
+            if audit is not None:
+                kwargs["audit"]=audit
+            key=item["git_blob_sha"]
+            if key not in cache:
+                cache[key]=read_blob(repo,key,**kwargs)
+            raw=cache[key]
+        except BlobReadError as exc:
+            return None,exc.reason
         if raw is None:
             return None,"blob_unavailable"
         if len(raw)!=tree[item["path"]]["size"]:
@@ -261,6 +372,20 @@ def status(m):
     lines=["Source Evidence · "+row["state"]+" · read-only Git blobs"+provenance,
            "Mission: "+m["mission_id"],"Commit: "+row["request"]["commit_sha"],
            "Current checkpoint: "+("matches" if row["request"]==checkpoint(m) else "stale")]
+    recovery=m.get("source_recovery")
+    if recovery:
+        lines.extend(["Recovery: owner-authorized · attempt 2/2",
+            "Previous: "+recovery["prior"]["state"]+" · "+recovery["prior"]["reason"],
+            "Recovery digest: "+recovery["authority_sha256"]])
+    attempts=m.get("source_reads",[])
+    if attempts:
+        lines.append("Blob HTTP attempts: "+str(len(attempts)))
+        for a in attempts[-8:]:
+            lines.append(a["blob_sha"][:10]+" #"+str(a["attempt"])+" · "+
+                (a["outcome"] or "interrupted_or_pending")+" · HTTP "+str(a["http_status"] or "-"))
+            if a["outcome"]=="blob_rate_limited" and a["next_at"]:
+                from datetime import datetime,timezone
+                lines.append("  Not before UTC: "+datetime.fromtimestamp(a["next_at"],timezone.utc).isoformat())
     if row.get("reason"):
         lines.append("Reason: "+row["reason"])
     if o:

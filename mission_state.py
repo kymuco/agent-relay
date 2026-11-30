@@ -44,7 +44,8 @@ from mission_post_verification import (initialize as initialize_post_verificatio
 from mission_test_evidence import (initialize as initialize_test_evidence, read_rows as read_test_evidence,
     candidate as test_candidate, normalize as normalize_test_observation, REASONS as TEST_REASONS)
 from mission_source_evidence import (initialize as initialize_source_evidence, read_rows as read_source_evidence,
-    candidate as source_candidate, valid_observation as valid_source_observation, REASONS as SOURCE_REASONS)
+    candidate as source_candidate, valid_observation as valid_source_observation, REASONS as SOURCE_REASONS,
+    RECOVERABLE as SOURCE_RECOVERABLE, read_recovery as read_source_recovery, read_attempts as read_source_attempts)
 from mission_post_commit import (initialize_post_commit, build_checkpoint, read_post_commits,
                                  STAGES, ERROR_TYPES)
 from mission_continuation import digest as checkpoint_digest
@@ -504,6 +505,19 @@ class MissionStore:
             source_rows=read_source_evidence(db,mission["mission_id"])
             if source_rows:
                 mission["source_evidence"]=source_rows
+            recovery=read_source_recovery(db,mission["mission_id"])
+            if recovery:
+                g=recovery['authority']
+                raw=db.execute('SELECT grant_body FROM missions WHERE mission_id=?',(mission['mission_id'],)).fetchone()
+                if (not source_rows or source_rows[-1]['message_id']!=g['message_id']
+                        or source_rows[-1]['request']!=recovery['prior']['request']
+                        or g['original_grant_sha256']!=checkpoint_digest(json.loads(raw[0]))
+                        or g['owner_user_id']!=mission['owner_user_id']):
+                    raise ValueError('source recovery binding mismatch')
+                mission['source_recovery']=recovery
+            reads=read_source_attempts(db,mission['mission_id'])
+            if reads:
+                mission['source_reads']=reads
             post_grant=read_post_verification(db,mission["mission_id"])
             if post_grant:
                 mission["post_verification"]=post_grant
@@ -975,6 +989,91 @@ class MissionStore:
             db.execute("""UPDATE mission_scope_evidence SET state='interrupted',reason='restart_after_claim',ended_at=?
                 WHERE state='claimed'""",(int(self.clock()),))
 
+    def claim_source_recovery(self,mid,*,owner_user_id,message_id,policy,projects):
+        """One new owner instruction for a known failed automatic read only."""
+        if (not isinstance(mid,str) or not re.fullmatch(r"[0-9a-f]{32}",mid)
+                or type(owner_user_id) is not int or type(message_id) is not int or message_id<=0):
+            return None
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            raw,m=self._completion_latest(db)
+            if (not m or m["mission_id"]!=mid or m["status"]!="active"
+                    or m.get("evidence_policy")!=AUTO_EVIDENCE or m["project"] not in projects
+                    or m.get("source_recovery") or m.get("goal_evaluation")
+                    or m.get("test_evidence") or m.get("scope_evidence")
+                    or m["used_decisions"]>=m["max_decisions"]):
+                return None
+            rows=m.get("source_evidence",[])
+            cp=source_candidate(m,policy,owner_user_id)
+            if (not cp or len(rows)!=1 or rows[0]["request"]!=cp
+                    or rows[0]["message_id"]!=m["message_id"] or rows[0]["state"]!="unavailable"
+                    or rows[0]["reason"] not in SOURCE_RECOVERABLE):
+                return None
+            old=rows[0]
+            if any(a["outcome"]=="blob_rate_limited" and (a["next_at"] or 0)>now
+                   for a in m.get("source_reads",[]) if a["claim_message_id"]==old["message_id"]):
+                return None
+            for table in ("missions","mission_reviews","mission_cognition_recovery",
+                          "mission_continuation_preview","mission_second_task","mission_renewals",
+                          "mission_accumulated_reviews","mission_verification_recovery",
+                          "mission_goal_evaluations","mission_goal_history","mission_completion_attempts",
+                          "mission_review_recovery","mission_source_evidence","mission_test_evidence",
+                          "mission_post_verification","mission_scope_evidence","mission_source_recovery"):
+                if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
+                              (policy.chat_id,message_id)).fetchone():
+                    return None
+            g=dict(schema_version=1,mode="owner_source_read_recovery",mission_id=mid,
+                owner_user_id=owner_user_id,chat_id=policy.chat_id,message_id=message_id,
+                authorized_at=now,deadline=m["expires_at"],
+                original_grant_sha256=checkpoint_digest(json.loads(raw[0])),
+                prior_sha256=checkpoint_digest(old),request_sha256=checkpoint_digest(cp),
+                source_reads=1,developer_turns=0,local_execution=False,repository_writes=False)
+            db.execute("INSERT INTO mission_source_recovery VALUES (?,?,?,?,?,?,?)",
+                (mid,policy.chat_id,message_id,json.dumps(old,ensure_ascii=False,sort_keys=True),
+                 checkpoint_digest(old),json.dumps(g,ensure_ascii=False,sort_keys=True),checkpoint_digest(g)))
+            db.execute("""UPDATE mission_source_evidence SET message_id=?,state='claimed',claimed_at=?,
+                ended_at=NULL,reason=NULL,observation_body=NULL,observation_sha256=NULL
+                WHERE mission_id=? AND task_no=? AND state='unavailable'""",
+                (message_id,now,mid,cp["task_no"]))
+            return cp
+
+    def audit_source_read(self,cp,policy,*,message_id,blob,attempt,outcome,http_status,next_at):
+        """Reserve a bounded GET before I/O; persist safe diagnostics afterwards."""
+        if (blob not in {x["git_blob_sha"] for x in cp["paths"]} or type(attempt) is not int
+                or not 1<=attempt<=3 or (outcome is not None and outcome not in SOURCE_REASONS|{"observed"})
+                or (http_status is not None and (type(http_status) is not int or not 100<=http_status<=599))
+                or (next_at is not None and type(next_at) is not int)):
+            return False
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            mid=cp["mission_id"]
+            row=db.execute("""SELECT state,message_id,request_sha256 FROM mission_source_evidence
+                WHERE mission_id=? AND task_no=?""",(mid,cp["task_no"])).fetchone()
+            if row!=("claimed",message_id,checkpoint_digest(cp)):
+                return False
+            key=(mid,message_id,blob,attempt)
+            if outcome is not None:
+                return db.execute("""UPDATE mission_source_reads SET outcome=?,http_status=?,next_at=?
+                    WHERE mission_id=? AND claim_message_id=? AND blob_sha=? AND attempt=? AND outcome IS NULL""",
+                    (outcome,http_status,next_at,*key)).rowcount==1
+            m=self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",(mid,)).fetchone()))
+            if not m or source_candidate(m,policy,m["owner_user_id"])!=cp:
+                return False
+            if attempt>1:
+                prev=db.execute("""SELECT outcome,next_at FROM mission_source_reads WHERE mission_id=?
+                    AND claim_message_id=? AND blob_sha=? AND attempt=?""",(*key[:3],attempt-1)).fetchone()
+                if not prev or prev[0] not in SOURCE_RECOVERABLE or (prev[1] or 0)>now+1:
+                    return False
+            return db.execute("""INSERT OR IGNORE INTO mission_source_reads
+                (mission_id,claim_message_id,blob_sha,attempt,started_at) VALUES (?,?,?,?,?)""",(*key,now)).rowcount==1
+
     def claim_source_evidence(self,mid,*,owner_user_id,message_id,policy,projects,automatic=False):
         if (not isinstance(mid,str) or not re.fullmatch(r"[0-9a-f]{32}",mid)
                 or type(owner_user_id) is not int or type(message_id) is not int or message_id<=0):
@@ -1008,16 +1107,19 @@ class MissionStore:
                 json.dumps(cp,ensure_ascii=False,sort_keys=True),checkpoint_digest(cp),now))
             return cp
 
-    def finish_source_evidence(self,cp,policy,*,projects,observation=None,reason="",permitted=True):
+    def finish_source_evidence(self,cp,policy,*,projects,observation=None,reason="",permitted=True,claim_message_id=None):
         with closing(self.journal._connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
             self.journal._check_identity(db)
             now=int(self.clock())
             self._refresh(db,policy,now)
             mid,no=cp["mission_id"],cp["task_no"]
-            row=db.execute("""SELECT request_sha256,state,owner_user_id FROM mission_source_evidence
+            row=db.execute("""SELECT request_sha256,state,owner_user_id,message_id FROM mission_source_evidence
                 WHERE mission_id=? AND task_no=?""",(mid,no)).fetchone()
             if not row or row[:2]!=(checkpoint_digest(cp),"claimed"):
+                return False
+            if (claim_message_id is not None and row[3]!=claim_message_id) or (
+                    claim_message_id is None and read_source_recovery(db,mid)):
                 return False
             m=self._with_cognition(db,self._row(db.execute(
                 "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",(mid,)).fetchone()))
