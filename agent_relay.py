@@ -4481,7 +4481,8 @@ class AgentRelay:
             policy=self._mission_policy(generation)
             mission=self.missions.latest(policy)
             idle=self.work.admission_snapshot().get("status") not in ("queued","running")
-            return completion_local_preview(mission,policy,owner_user_id=owner,idle=idle,now=int(time.time()))
+            post=bool(((mission or {}).get("goal_evaluation") or {}).get("request",{}).get("post_goal_authority"))
+            return completion_local_preview(mission,policy,owner_user_id=owner,idle=idle,now=int(time.time()),completion_only=post)
         def run(initial):
             try:
                 result=observe_completion(initial,current=current,

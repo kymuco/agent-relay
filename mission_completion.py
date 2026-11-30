@@ -39,15 +39,24 @@ def local_preview(mission,policy,*,owner_user_id,idle,now,completion_only=False)
     structural={**m,"status":"active"} if expired else m
     cp=goal_candidate(structural,policy,claimed=True) if owner and live else None
     check("verified_stopping_checkpoint",cp is not None)
+    post=request.get("post_goal_authority")
+    post_identity=None
+    if post:
+        from mission_post_goal import completed_assessment
+        post_identity=completed_assessment(m,policy,owner_user_id,now) if owner and live and expired else None
+        check("post_goal_authority_and_evidence",post_identity is not None)
+    assessment_time_valid=bool(post_identity) if post else (
+        type(a.get("ended_at")) is int and a["ended_at"]<m.get("expires_at",0))
+    request_matches=bool(cp and (request=={**cp,"post_goal_authority":post} if post else request==cp))
     bound=check("evaluation_identity",bool(cp and a.get("state")=="observed"
         and a.get("claimed_at") is not None and a.get("ended_at") is not None
         and m["created_at"]<=a["claimed_at"]<=a["ended_at"]<=now
-        and a["ended_at"]<m["expires_at"]
+        and assessment_time_valid
         and type(m.get("goal_evaluation_used_decisions")) is int
         and 1<=m["goal_evaluation_used_decisions"]<=2
         and m["goal_evaluation_used_decisions"]==1+sum(
             x["claimed_at"] is not None for x in m.get("goal_evaluation_history",[]))
-        and request==cp and r))
+        and request_matches and r))
     normalized=None
     if bound:
         try:
@@ -79,6 +88,8 @@ def local_preview(mission,policy,*,owner_user_id,idle,now,completion_only=False)
             grant_sha256=digest(m["autonomous_grant"]),request_sha256=digest(request),
             expires_at=m["expires_at"],used_decisions=m["used_decisions"],
             used_tasks=m["used_tasks"],used_worker_turns=m["used_worker_turns"])
+        if post_identity:
+            identity["post_goal"]=post_identity
     return dict(schema_version=1,checks=checks,local_ready=local_ok,identity=identity,
         observed_head=None,observed_at=None,technical_ready=False,formal_finish_authorized=False,
         execution_authorized=False,outcome="blocked",
@@ -103,7 +114,7 @@ def observe_preview(initial,*,current,permitted,clock,reader=None):
     stamp=int(clock())
     after=current()
     if (not permitted() or not after["local_ready"] or after["identity"]!=cp
-            or stamp>=cp["expires_at"]):
+            or ("post_goal" not in cp and stamp>=cp["expires_at"])):
         return discard()
     result["checks"]["checkpoint_recheck"]="pass"
     if not sha(observed):

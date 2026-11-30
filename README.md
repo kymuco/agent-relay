@@ -1949,3 +1949,17 @@ The original mission remains expired; no developer, test or repository write
 permission, and no completion authority. Ordinary retry-goal remains active-only.
 A successful assessment is not completion; completion admission for this new
 authority type is intentionally a separate stage.
+
+### NA-07.8.2.4.2 — post-mission completion
+
+The existing owner-only `completion-preview` and `complete <mission_id>`
+commands now support a deadline-expired mission with a persisted post-expiry
+assessment. Revalidate its original and post-goal authority, historical
+assessment time window, exact contract, all three current evidence bundle
+digests, original budget and criteria. A consumed assessment grant may be
+expired; it is historical evidence, not fresh authorization. A separate manual
+completion claim (120 seconds) is still required, with fresh remote HEAD
+observation (maximum age 15 seconds), repeated local checks and atomic
+completion record/lifecycle update. The completion record retains both
+assessment identities and the post-goal authority. No new CWA, tests, Developer,
+repository writes, merge or reactivation. Preview is not a completion ticket.

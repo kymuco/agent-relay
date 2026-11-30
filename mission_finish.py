@@ -84,7 +84,7 @@ def finish_candidate(mission,policy,*,owner,mode,idle,now):
 
 
 def record_body(m,req,preview,*,head,observed_at,now):
-    return dict(schema_version=1,mission_id=m["mission_id"],repository=m["repository"],
+    record=dict(schema_version=1,mission_id=m["mission_id"],repository=m["repository"],
         project=m["project"],branch=req["identity"]["branch"],head_sha=head,
         original_goal=m["goal"],original_criteria=m["criteria"],original_expires_at=m["expires_at"],
         previous_status=m["status"],previous_ended_at=m.get("ended_at"),previous_end_reason=m.get("end_reason"),
@@ -100,6 +100,11 @@ def record_body(m,req,preview,*,head,observed_at,now):
                                  "used_worker_turns","max_worker_turns")},
         completion_kind="host_admitted_model_assessment",
         semantic_certification=False,execution_authorized=False,merge_authorized=False)
+    if "post_goal" in req["identity"]:
+        record["post_goal_assessment"]=dict(identity=req["identity"]["post_goal"],
+            authority=m["goal_evaluation"]["request"]["post_goal_authority"],
+            retry_source=m["goal_retry_source"],previous_attempt=m["goal_evaluation_history"][0])
+    return record
 
 
 def completion_report(mission):
@@ -118,6 +123,10 @@ def completion_report(mission):
            "Criteria: "+str(r["evaluation"]["counts"]["satisfied"])+"/"+str(len(r["original_criteria"])),
            f"Decisions: {b['used_decisions']}/{b['max_decisions']} · tasks: {b['used_tasks']}/{b['max_tasks']} · worker turns: {b['used_worker_turns']}/{b['max_worker_turns']}"]
     from datetime import datetime, timezone
+    if r.get("post_goal_assessment"):
+        lines.append("Assessment authority: post_expiry_goal_only · attempt 2/2")
+        lines.append("Previous evaluation: "+r["post_goal_assessment"]["identity"]["previous_evaluation_sha256"])
+        lines.append("Evidence bundles: source / tests / scope bound")
     lines.append("Completed at: "+datetime.fromtimestamp(r["completed_at"],timezone.utc).isoformat())
     lines.append("Goal: "+r["original_goal"][:300])
     for criterion,item in zip(r["original_criteria"],r["evaluation"]["criteria"]):

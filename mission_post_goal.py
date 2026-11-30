@@ -18,12 +18,12 @@ CAPABILITIES=dict(goal_turns=1,developer_turns=0,local_execution=False,
     repository_writes=False,reactivate=False,completion=False,external_reads=False)
 
 
-def checkpoint(m,policy,owner,now,*,claimed=False):
+def checkpoint(m,policy,owner,now,*,claimed=False,completion_check=False):
     if (not m or m["status"]!="expired" or m.get("end_reason")!="deadline_reached"
             or type(m.get("ended_at")) is not int or not m["expires_at"]<=m["ended_at"]<=now
             or m.get("owner_user_id")!=owner or owner not in policy.owners
             or m.get("renewal") or m.get("completion")
-            or (m.get("completion_attempt") or {}).get("state")=="claimed"):
+            or (not completion_check and (m.get("completion_attempt") or {}).get("state")=="claimed")):
         return None,"expired_stopping_mission_required"
     cp=goal_candidate({**m,"status":"active"},policy,claimed=claimed)
     if not cp:
@@ -109,3 +109,54 @@ def evaluation_claim_live(m,req,policy,now):
         return live(m,req,policy,now)
     return bool(m and m["status"]=="active" and now<m["expires_at"]
                 and goal_candidate(m,policy,claimed=True)==req)
+
+
+def completed_assessment(m,policy,owner,now):
+    """Historical post-goal authority is consumed, not extended by completion.
+
+    The caller must separately admit a fresh owner-only completion request.
+    The original deadline and the post-goal deadline need not still be live.
+    """
+    a=(m or {}).get("goal_evaluation") or {}
+    req=a.get("request") or {}
+    g=req.get("post_goal_authority")
+    if (not g or a.get("state")!="observed" or not a.get("evaluation")
+            or g.get("capabilities")!=CAPABILITIES
+            or g.get("mode")!="post_expiry_goal_only" or g.get("schema_version")!=1
+            or g.get("owner_user_id")!=owner or g.get("chat_id")!=m.get("chat_id")
+            or g.get("original_expires_at")!=m.get("expires_at")
+            or g.get("original_ended_at")!=m.get("ended_at")
+            or g.get("deadline")!=g.get("authorized_at",0)+SECONDS
+            or not m["expires_at"]<=m["ended_at"]<=g["authorized_at"]
+            or a.get("claimed_at")!=g["authorized_at"]
+            or type(a.get("ended_at")) is not int
+            or not a["claimed_at"]<=a["ended_at"]<g["deadline"]
+            or a["ended_at"]>now):
+        return None
+    history=m.get("goal_evaluation_history",[])
+    if len(history)!=1 or m.get("goal_evaluation_used_decisions")!=2:
+        return None
+    old=history[0]
+    src=m.get("goal_retry_source") or {}
+    if (old.get("state")!="observed" or not old.get("evaluation")
+            or type(old.get("claimed_at")) is not int or type(old.get("ended_at")) is not int
+            or not m["created_at"]<=old["claimed_at"]<=old["ended_at"]<m["expires_at"]
+            or g.get("previous_request_sha256")!=digest(old["request"])
+            or g.get("previous_evaluation_sha256")!=old["evaluation"]["evaluation_sha256"]
+            or src.get("mode")!="post_expiry" or src.get("reason")!="contract_changed"
+            or src.get("authorized_at")!=g["authorized_at"] or src.get("message_id")!=g["message_id"]
+            or src.get("chat_id")!=g["chat_id"] or src.get("attempt_no")!=2
+            or src.get("previous_request_sha256")!=digest(old["request"])
+            or src.get("new_request_sha256")!=digest(req)
+            or any(old["request"].get(k)!=req.get(k) for k in IDENTITY)
+            or old["request"]["contract_sha256"]==req["contract_sha256"]):
+        return None
+    found,_=checkpoint(m,policy,owner,now,claimed=True,completion_check=True)
+    if not found:
+        return None
+    cp,bundles=found
+    if req!={**cp,"post_goal_authority":g} or bundles!=g.get("evidence_bundles"):
+        return None
+    return dict(authority_sha256=digest(g),evidence_bundles=bundles,
+        previous_evaluation_sha256=g["previous_evaluation_sha256"],
+        assessment_ended_at=a["ended_at"])

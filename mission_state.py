@@ -586,7 +586,9 @@ class MissionStore:
             if mode=="manual":
                 for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview",
                               "mission_second_task","mission_renewals","mission_accumulated_reviews",
-                              "mission_verification_recovery","mission_goal_evaluations","mission_completion_attempts","mission_goal_history"):
+                              "mission_verification_recovery","mission_goal_evaluations","mission_completion_attempts","mission_goal_history",
+                              "mission_review_recovery","mission_source_evidence","mission_test_evidence",
+                              "mission_post_verification","mission_scope_evidence"):
                     if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
                                   (policy.chat_id,message_id)).fetchone():
                         return None
