@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from github_work import strict_object, response_conversation_id
@@ -189,6 +190,7 @@ class MissionCognition:
     def __init__(self, client: Any, registry, send, *, agent_name: str):
         self.client, self.registry, self.send = client, registry, send
         self.agent_name = agent_name
+        self._goal_conversations = set()
 
     def turn(self, mission: dict, *, review: bool = False, accumulated: bool = False) -> dict:
         cid = self.registry.get("mission")
@@ -247,14 +249,24 @@ class MissionCognition:
 
 
     def goal_turn(self,mission):
-        """One canonical response on the existing mission lane, no action parser."""
-        from mission_goal_evaluation import goal_prompt
-        cid=self.registry.get("mission")
-        params={"conversation":cid} if cid else {}
-        prompt=goal_prompt(mission)
+        """Fresh ordinary conversation for each admitted assessment.
+
+        Do not attach the controller, retry conversation or temporary chat.
+        CWA canonical verification requires a persistent ordinary turn.
+        No registry mutation, no extra send and no transport replay.
+        """
+        from mission_goal_evaluation import goal_prompt,build_contract,goal_prompt_metrics
+        contract=build_contract(mission)
+        prompt=goal_prompt(mission,contract=contract)
+        metrics=goal_prompt_metrics(mission,contract=contract,prompt=prompt)
+        logging.getLogger("agentrelay").debug(
+            "Goal evaluator · fresh_context · attempt=%s · prompt_bytes=%s · "
+            "contract_bytes=%s · evidence=%s · source_bytes=%s · prompt_sha256=%s",
+            metrics["attempt"],metrics["prompt_bytes"],metrics["contract_bytes"],
+            metrics["evidence_count"],metrics["source_bytes"],metrics["prompt_sha256"])
         try:
             result=self.send(prompt,purpose="mission.goal_evaluation",client=self.client,
-                             verify_final_text=True,**params)
+                             conversation=None,temporary=False,verify_final_text=True)
         except Exception as exc:
             stage=getattr(exc,"request_stage",None)
             code=("canonical_response_failed" if stage in ("canonical_final_text","conversation_fetch")
@@ -263,10 +275,11 @@ class MissionCognition:
             raise CognitionFailure(code) from exc
         try:
             returned=response_conversation_id(result)
-            if cid and returned!=cid:
-                raise ValueError("Mission response belongs to another conversation")
-            if not cid:
-                self.registry.remember("mission",returned)
+            known={self.registry.get(lane) for lane in ("mission","coordinator","developer")}
+            known.add(self.registry.main_id)
+            if returned in known or returned in self._goal_conversations:
+                raise ValueError("Goal evaluator response belongs to an existing lane")
+            self._goal_conversations.add(returned)
         except Exception as exc:
             raise CognitionFailure("identity_failed") from exc
         return getattr(result,"text",None)

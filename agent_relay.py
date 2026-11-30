@@ -37,7 +37,7 @@ from mission_test_evidence import status as test_evidence_status, claim_live as 
 from mission_post_verification import status as post_verification_status
 from mission_continuation import digest as mission_evidence_digest
 from mission_manifest import manifest_status
-from mission_goal_evaluation import contract_status as goal_contract_status, evaluation_status as goal_evaluation_status
+from mission_goal_evaluation import contract_status as goal_contract_status, evaluation_status as goal_evaluation_status, goal_diagnostics_status
 from mission_goal_state import goal_candidate, recovery_status as goal_recovery_status
 from mission_post_goal import evaluation_claim_live as goal_evaluation_claim_live
 from mission_completion import local_preview as completion_local_preview, observe_preview as observe_completion, completion_status
@@ -847,6 +847,12 @@ class AgentRelay:
                 LOG.debug('CWA #%s · stage=%s · reason=%s · http=%s',
                           request_id, stage, safe_reason,
                           status if type(status) is int and 100 <= status <= 599 else '-')
+            if purpose=="mission.goal_evaluation":
+                # Do not expose response bodies, exception messages, prompt or IDs.
+                # HTTP 200 at stream stage remains ambiguous; never infer no submission.
+                LOG.debug("CWA #%s · goal_transport · ambiguous_stream=%s · body_preview_present=%s",
+                          request_id,stage=="conversation_stream",
+                          bool(getattr(exc,"body_preview",None)))
             raise
         LOG.debug('CWA #%s ✓ %s · ответ получен · %.1f с',
                   request_id, purpose, time.monotonic() - started)
@@ -1877,6 +1883,8 @@ class AgentRelay:
                 reply=goal_evaluation_status(self.missions.latest(self._mission_policy()),criterion or None)
             elif verb == 'goal-contract' and not argument:
                 reply=goal_contract_status(self.missions.latest(self._mission_policy()))
+            elif verb == 'goal-diagnostics' and not argument:
+                reply=goal_diagnostics_status(self.missions.latest(self._mission_policy()))
             elif verb == 'manifest' and not argument:
                 reply=manifest_status(self.missions.latest(self._mission_policy()))
             elif verb == 'post-verification' and not argument:
@@ -2113,7 +2121,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete / start-autonomous-evidence (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · post-retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-recover <mission_id> · source-evidence · scope-acquire <mission_id> · scope-evidence [page] · auto-evidence · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete / start-autonomous-evidence (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · goal-diagnostics · evaluate-goal · retry-goal <mission_id> · post-retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-recover <mission_id> · source-evidence · scope-acquire <mission_id> · scope-evidence [page] · auto-evidence · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:

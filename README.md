@@ -1996,3 +1996,19 @@ the latest active opt-in mission after a transient/legacy blob failure, with
 exact same checkpoint, no scope change, no model or development call. Old
 attempt is archived, old message fenced, original grant/deadline unchanged.
 A successful recovery allows the original automatic scheduler to continue.
+
+### NA-07.8.2.4.5 A/B — goal cognition isolation and diagnostics
+
+Each admitted Goal Evaluation now requests a fresh ordinary persistent CWA
+conversation (`conversation=None`, `temporary=False`, canonical verification
+on). Controller/coordinator/developer/main lanes are never attached or
+updated. Known lane IDs and repeated evaluation IDs in the running process
+are rejected. This isolates conversation history, not account-level memory
+or personalization. The canonical contract and attempt/decision ceilings
+remain unchanged. No transport retry, no additional assessment authority.
+`goal-diagnostics` locally reconstructs the current prompt and shows byte and
+character counts, contract/prompt digests and evidence category sizes. It is
+not a past request trace or token estimate. Dispatch logs record actual
+prompt size/digest; stream failure logs indicate ambiguity and presence of
+body preview without exposing the body. Context compaction and read-only
+reconciliation of submitted requests are separate future work.

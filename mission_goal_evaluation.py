@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 import json
+import hashlib
 
 from failure_evidence import failure_evidence_record
 
@@ -248,8 +249,8 @@ def contract_status(mission):
     return "\n".join(lines)
 
 
-def goal_prompt(mission):
-    c=build_contract(mission)
+def goal_prompt(mission,*,contract=None):
+    c=build_contract(mission) if contract is None else contract
     retry=mission.get("goal_retry_source") or {}
     repair=("Prior assessment was not admitted or its contract changed. Reassess only the current contract; do not reuse the prior verdict. " if retry else "")
     return ("[AgentRelay / NA-07.7.2 goal evaluation]\n"+repair+
@@ -278,6 +279,49 @@ def goal_prompt(mission):
         "Use exact digest strings and evidence IDs. Reason <=800 characters; at most 12 unique IDs. "
         "Non-unknown needs observed Host evidence. Use the human's language. Contract JSON:\n"
         +json.dumps(c,ensure_ascii=False,separators=(",",":")))
+
+
+def goal_prompt_metrics(mission,*,contract=None,prompt=None):
+    """Local metadata only; does not alter the canonical evidence contract."""
+    c=build_contract(mission) if contract is None else contract
+    p=goal_prompt(mission,contract=c) if prompt is None else prompt
+    raw=p.encode("utf-8")
+    def size(value):
+        return len(json.dumps(value,ensure_ascii=False,separators=(",",":")).encode("utf-8"))
+    groups={}
+    source_bytes=0
+    for row in c["evidence"]:
+        kind=row["kind"]
+        groups[kind]=groups.get(kind,0)+size(row)
+        if kind=="verified_source_text":
+            source_bytes+=len(row["facts"]["content"].encode("utf-8"))
+    return dict(mode="fresh_ordinary_conversation",
+        attempt=len(mission.get("goal_evaluation_history",[]))+1,
+        contract_sha256=c["contract_sha256"],prompt_sha256=hashlib.sha256(raw).hexdigest(),
+        prompt_bytes=len(raw),prompt_chars=len(p),contract_bytes=size(c),
+        evidence_count=len(c["evidence"]),source_bytes=source_bytes,
+        evidence_bytes_by_kind=groups)
+
+
+def goal_diagnostics_status(mission):
+    if not mission:
+        return "Миссий пока нет."
+    x=goal_prompt_metrics(mission)
+    a=mission.get("goal_evaluation") or {}
+    lines=["Goal Transport Diagnostics · read-only",
+        "Mode: "+x["mode"],
+        "Mission: "+mission["mission_id"]+" · "+mission["status"],
+        "Current contract: "+x["contract_sha256"],
+        "Reconstructed prompt SHA-256: "+x["prompt_sha256"],
+        f"Prompt: {x['prompt_bytes']} UTF-8 bytes · {x['prompt_chars']} chars",
+        f"Contract: {x['contract_bytes']} bytes · evidence: {x['evidence_count']}",
+        f"Source content: {x['source_bytes']} bytes",
+        "Evidence bytes by kind (excluding outer JSON separators):"]
+    for kind,n in sorted(x["evidence_bytes_by_kind"].items(),key=lambda kv:(-kv[1],kv[0])):
+        lines.append(f"  {kind}: {n}")
+    lines.extend(["Latest evaluation: "+a.get("state","not_started")+" · "+(a.get("reason") or "-"),
+        "Reconstructed current prompt, not a historical request trace or token count. No CWA call."])
+    return "\n".join(lines)
 
 
 def evaluation_status(mission,criterion=None):
