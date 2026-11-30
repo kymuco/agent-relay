@@ -1933,3 +1933,19 @@ not a misleading partial observation. Required artifacts are a reference set,
 NOT a machine-authorized allowlist or proof of scope compliance. Q01 adds complete
 path deltas and historical budget facts to the goal contract. `scope-evidence [page]`
 shows eight changes per page. No automatic replay after interruption or expiry.
+
+### NA-07.8.2.4.1 — post-expiry goal assessment
+
+`/mission@ragnacobot post-retry-goal <mission_id>` explicitly admits one
+remaining goal turn for the latest owner-authorized deadline-expired stopping
+mission. Requires current observed Source, Test and Scope bundles, verified
+stopping checkpoint, a prior observed assessment, a different contract for
+that same checkpoint, original decision budget and original two-attempt limit.
+Atomically archive the previous assessment and charge the new claim before CWA
+I/O. The request binds all three bundle digests, original grant, owner/chat,
+generation, prior assessment and a separate 60-minute deadline. No scheduler
+reactivation or automatic replay after a failed/ambiguous/interrupted turn.
+The original mission remains expired; no developer, test or repository write
+permission, and no completion authority. Ordinary retry-goal remains active-only.
+A successful assessment is not completion; completion admission for this new
+authority type is intentionally a separate stage.

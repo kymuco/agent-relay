@@ -38,6 +38,7 @@ from mission_continuation import digest as mission_evidence_digest
 from mission_manifest import manifest_status
 from mission_goal_evaluation import contract_status as goal_contract_status, evaluation_status as goal_evaluation_status
 from mission_goal_state import goal_candidate, recovery_status as goal_recovery_status
+from mission_post_goal import evaluation_claim_live as goal_evaluation_claim_live
 from mission_completion import local_preview as completion_local_preview, observe_preview as observe_completion, completion_status
 from mission_finish import completion_report, AUTO_COMPLETION
 from mission_admission import AdmissionFacts
@@ -1845,6 +1846,12 @@ class AgentRelay:
                     policy=self._mission_policy(generation)))
                 reply=('Разрешён один повтор накопительной оценки, без повторного Developer.'
                        if armed else 'Повтор накопительной оценки не допущен.')
+            elif verb == 'post-retry-goal':
+                mid=argument.strip()
+                if not re.fullmatch(r'[0-9a-f]{32}',mid):
+                    raise MissionRejected('post_retry_goal_requires_mission_id')
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                reply=self._start_post_goal(mid,sender['id'],message['message_id'],generation)
             elif verb == 'retry-goal':
                 if self.mission_cognition is None or not self.config.mission_execution_enabled:
                     raise MissionRejected('goal_evaluation_not_enabled')
@@ -2095,7 +2102,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-evidence · scope-acquire <mission_id> · scope-evidence [page] · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · evaluate-goal · retry-goal <mission_id> · post-retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-evidence · scope-acquire <mission_id> · scope-evidence [page] · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -4372,7 +4379,7 @@ class AgentRelay:
             attempt=(current or {}).get("goal_evaluation") or {}
             return bool(current and current["mission_id"]==mid and attempt.get("state")=="claimed"
                         and attempt.get("request")==request
-                        and goal_candidate(current,self._mission_policy(generation),claimed=True)==request)
+                        and goal_evaluation_claim_live(current,request,self._mission_policy(generation),int(time.time())))
         try:
             if permitted():
                 text=self.mission_cognition.goal_turn(mission)
@@ -4392,6 +4399,39 @@ class AgentRelay:
                 LOG.warning("Goal evaluation persistence unavailable (%s); no replay",type(exc).__name__)
             finally:
                 self._native_worker_lock.release()
+
+    def _start_post_goal(self,mid,owner,message_id,generation):
+        if (self.missions is None or self.work is None or self.mission_cognition is None
+                or not self.config.mission_execution_enabled or self.config.action_mode!='execute'
+                or self.config.work_executor!='github' or not self._run_permitted(generation)):
+            return "Post-Mission Goal Evaluation · blocked · control_or_cognition_not_live"
+        if self._mission_thread is not None and self._mission_thread.is_alive():
+            return "Post-Mission Goal Evaluation · blocked · cognition_busy"
+        if not self._native_worker_lock.acquire(blocking=False):
+            return "Post-Mission Goal Evaluation · blocked · executor_busy"
+        mission=None
+        launched=False
+        try:
+            if self.work.admission_snapshot().get("status") in ("queued","running"):
+                return "Post-Mission Goal Evaluation · blocked · executor_busy"
+            denial=[]
+            mission=self.control.admit(generation,lambda:self.missions.claim_post_goal(
+                mid,owner_user_id=owner,message_id=message_id,policy=self._mission_policy(generation),denial=denial))
+            if mission is None:
+                return "Post-Mission Goal Evaluation · blocked · "+(denial[0] if denial else "control_generation_changed")
+            self._mission_thread=threading.Thread(target=self._run_goal_evaluation,args=(mission,generation),
+                daemon=True,name="AgentRelayPostGoalEvaluation")
+            self._start_managed_thread(self._mission_thread)
+            launched=True
+            return "Post-Mission Goal Evaluation · claimed · one assessment; no development or completion"
+        finally:
+            if not launched:
+                try:
+                    if mission is not None:
+                        self.missions.finish_goal_evaluation(mid,mission["goal_evaluation"]["request"],
+                            self._mission_policy(),permitted=False)
+                finally:
+                    self._native_worker_lock.release()
 
     def _tick_goal_evaluation(self):
         if (self.missions is None or self.work is None or self.mission_cognition is None

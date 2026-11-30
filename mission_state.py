@@ -32,6 +32,8 @@ from mission_autonomous import AUTONOMOUS_GRANT, evaluate_autonomous
 from mission_cognition import parse_decision
 from mission_regression import initialize_regression, read_regression, candidates as regression_candidates, REASONS as REGRESSION_REASONS
 from mission_snapshot import initialize_snapshot, read_snapshots, candidate as snapshot_candidate, REASONS as SNAPSHOT_REASONS
+from mission_post_goal import (make_request as post_goal_request, valid_record as valid_post_goal_record,
+    evaluation_claim_live as goal_claim_live)
 from mission_scope_evidence import (initialize as initialize_scope_evidence, read_row as read_scope_evidence,
     candidate as scope_candidate, request as scope_request, live as scope_live,
     valid_observation as valid_scope_observation, REASONS as SCOPE_REASONS)
@@ -521,6 +523,10 @@ class MissionStore:
                 mission["goal_evaluation_used_decisions"]=int(goal_eval["claimed_at"] is not None)+sum(
                     a["claimed_at"] is not None for a in history)
                 mission["used_decisions"]+=mission["goal_evaluation_used_decisions"]
+                if "post_goal_authority" in goal_eval["request"]:
+                    raw=db.execute("SELECT grant_body FROM missions WHERE mission_id=?",(mission["mission_id"],)).fetchone()
+                    if not raw or not valid_post_goal_record(mission,raw[0]):
+                        raise ValueError("post goal authority identity mismatch")
             completion=read_completion(db,mission["mission_id"])
             if bool(completion)!=(mission["status"]=="completed"):
                 raise ValueError("completion lifecycle mismatch")
@@ -695,6 +701,42 @@ class MissionStore:
                 VALUES (?,?,?,?,?,?,'ready')""",(cp["mission_id"],policy.chat_id,message_id,owner_user_id,
                 json.dumps(cp,ensure_ascii=False,sort_keys=True),checkpoint_digest(cp))).rowcount==1
 
+    def claim_post_goal(self,mid,*,owner_user_id,message_id,policy,denial=None):
+        """Archive the first attempt and claim one post-expiry turn atomically."""
+        def reject(reason):
+            if denial is not None:
+                denial.append(reason)
+            return None
+        if (not isinstance(mid,str) or not re.fullmatch(r"[0-9a-f]{32}",mid)
+                or type(owner_user_id) is not int or type(message_id) is not int or message_id<=0):
+            return reject("invalid_request")
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            raw,m=self._completion_latest(db)
+            if not m or m["mission_id"]!=mid or m["owner_user_id"]!=owner_user_id or owner_user_id not in policy.owners:
+                return reject("latest_owned_mission_required")
+            if m.get("goal_evaluation_history"):
+                return reject("attempt_limit_reached")
+            req,reason=post_goal_request(m,policy,raw[0],owner=owner_user_id,message=message_id,now=now)
+            if not req:
+                return reject(reason)
+            for table in ("missions","mission_reviews","mission_cognition_recovery","mission_continuation_preview",
+                          "mission_second_task","mission_renewals","mission_accumulated_reviews",
+                          "mission_verification_recovery","mission_goal_evaluations","mission_completion_attempts",
+                          "mission_goal_history","mission_review_recovery","mission_source_evidence",
+                          "mission_test_evidence","mission_post_verification","mission_scope_evidence"):
+                if db.execute(f"SELECT 1 FROM {table} WHERE chat_id=? AND message_id=?",
+                              (policy.chat_id,message_id)).fetchone():
+                    return reject("source_message_already_used")
+            archive_and_rearm(db,m,req,mode="post_expiry",reason="contract_changed",
+                chat_id=policy.chat_id,message_id=message_id,now=now)
+            db.execute("""UPDATE mission_goal_evaluations SET state='claimed',claimed_at=?
+                WHERE mission_id=? AND state='ready'""",(now,mid))
+            return self._with_cognition(db,self._row(raw))
+
     def arm_goal_retry(self,mission_id,*,owner_user_id,message_id,policy):
         if (not isinstance(mission_id,str) or not re.fullmatch(r"[0-9a-f]{32}",mission_id)
                 or type(owner_user_id) is not int or type(message_id) is not int or message_id<=0):
@@ -776,7 +818,9 @@ class MissionStore:
             if a.get("state")!="claimed" or a["request"]!=request:
                 return False
             result=None
-            if not permitted or goal_candidate(mission,policy,claimed=True)!=request:
+            latest=db.execute("SELECT mission_id FROM missions ORDER BY seq DESC LIMIT 1").fetchone()
+            if (not permitted or ("post_goal_authority" in request and latest!=(mid,))
+                    or not goal_claim_live(mission,request,policy,now)):
                 state,reason="discarded","grant_or_checkpoint_changed"
             elif text is None:
                 state,reason="failed",reason if reason in FAILURE_CODES else "turn_failed"

@@ -176,7 +176,16 @@ def recovery_status(mission,policy):
     if m.get("goal_retry_source"):
         src=m["goal_retry_source"]
         lines.append("Retry source: "+src["mode"]+" · "+src["reason"])
-    if m["status"]!="active":
+    authority=(a or {}).get("request",{}).get("post_goal_authority")
+    if authority:
+        from datetime import datetime,timezone
+        lines.extend(["Post-goal authority: one assessment only",
+            "Deadline UTC: "+datetime.fromtimestamp(authority["deadline"],timezone.utc).isoformat(),
+            "Development and completion: not authorized"])
+        recommendation=("await_attempt" if a["state"]=="claimed" else
+            "post_goal_assessed_completion_requires_separate_admission" if a["state"]=="observed" and
+            a["evaluation"]["all_satisfied"] else "post_goal_attempt_terminal_owner_review")
+    elif m["status"]!="active":
         recommendation="terminal_or_inactive"
     elif not a:
         recommendation="await_initial_evaluation"

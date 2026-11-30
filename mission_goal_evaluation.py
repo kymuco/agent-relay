@@ -270,6 +270,8 @@ def goal_prompt(mission):
         "Distinguish historical failures from later exact-SHA results. Do not infer untested behavior, "
         "current remote HEAD, or changes in unsampled files. A satisfied criterion must be supported "
         "by relevant observed records; use partial, unsatisfied or unknown when warranted. "
+        "Assess the original criteria at the recorded checkpoint; do not add a requirement for mathematical proof, CI or live HEAD unless the original criterion requires it. "
+        "Complete path deltas and observed test outcomes may support a scoped conclusion when their contents and provenance match the criterion. Preserve genuine uncertainty and contradictions. "
         "Do not invent extra criteria or evidence. No completion authority. "
         "Return ONLY a JSON object with schema_version (1), manifest_sha256, contract_sha256, "
         "criteria (one item per criterion_id, fields criterion_id,status,reason,evidence_ids). "
