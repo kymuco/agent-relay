@@ -208,6 +208,7 @@ class Config:
     mission_cognition_enabled: bool = False
     mission_cognition_ack: bool = False
     mission_execution_enabled: bool = False
+    mission_goal_attachment: bool = False
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -215,6 +216,9 @@ class Config:
         if os.getenv('AGENTRELAY_ENV_FILE') and not env_file.is_file():
             raise ValueError('Selected AGENTRELAY_ENV_FILE does not exist')
         load_dotenv(env_file)
+        goal_attachment=os.getenv('MISSION_GOAL_ATTACHMENT', 'off').strip().lower()
+        if goal_attachment not in ('on','off'):
+            raise ValueError('MISSION_GOAL_ATTACHMENT must be on or off')
         required = ('TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'CWA_CONVERSATION_ID', 'ALLOWED_USER_IDS')
         missing = [name for name in required if not os.environ.get(name, '').strip()]
         if missing:
@@ -384,6 +388,7 @@ class Config:
             mission_cognition_enabled=os.getenv('MISSION_COGNITION', 'off').strip().lower() == 'on',
             mission_cognition_ack=os.getenv('MISSION_COGNITION_READ_ONLY_ACK', 'off').strip().lower() == 'on',
             mission_execution_enabled=os.getenv('MISSION_EXECUTION', 'off').strip().lower() == 'on',
+            mission_goal_attachment=goal_attachment=='on',
         ))
 
 
@@ -610,6 +615,8 @@ class AgentRelay:
             raise ValueError('Mission cognition requires explicit read-only acknowledgement, owners and independent CWA client')
         if config.mission_execution_enabled and (not config.mission_cognition_enabled or config.action_mode != 'execute'):
             raise ValueError('Mission execution requires enabled mission cognition and Native Agency execute')
+        if config.mission_goal_attachment and not config.mission_cognition_enabled:
+            raise ValueError('Mission goal attachment requires enabled mission cognition')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -676,7 +683,8 @@ class AgentRelay:
                                    if self.events is not None else None)
         self.missions = MissionStore(self.events) if self.events is not None else None
         self.mission_cognition = (MissionCognition(mission_client, registry, self._cwa_send,
-                                                   agent_name=self.agent_name)
+                                                   agent_name=self.agent_name,
+                                                    goal_attachment=config.mission_goal_attachment)
                                   if config.mission_cognition_enabled else None)
         self._mission_thread = None
         if self.missions is not None:
@@ -1884,7 +1892,8 @@ class AgentRelay:
             elif verb == 'goal-contract' and not argument:
                 reply=goal_contract_status(self.missions.latest(self._mission_policy()))
             elif verb == 'goal-diagnostics' and not argument:
-                reply=goal_diagnostics_status(self.missions.latest(self._mission_policy()))
+                reply=goal_diagnostics_status(self.missions.latest(self._mission_policy()),
+                                              attachment=self.config.mission_goal_attachment)
             elif verb == 'manifest' and not argument:
                 reply=manifest_status(self.missions.latest(self._mission_policy()))
             elif verb == 'post-verification' and not argument:

@@ -2087,3 +2087,30 @@ raw_format_reason, format_reason, recognized wrappers, normalization counts,
 response length and SHA-256 (bounded to 8192 characters). A format failure
 reports null marker counts rather than implying no markers were found.
 No raw response, marker values or chat identifiers are emitted.
+
+
+### NA-07.8.2.4.5 C1 — opt-in goal evidence attachment transport
+
+Set `MISSION_GOAL_ATTACHMENT=on` in the selected AgentRelay environment
+(default `off`). The operator explicitly authorizes uploading the same
+admitted goal contract as an ordinary ChatGPT attachment, which may remain
+in account storage. Only use for data authorized for this account and retention.
+
+Only Goal Evaluation changes: the complete unchanged UTF-8 JSON contract
+is sent in one temporary local goal_evidence.txt with compact inline
+instructions, original goal/criteria, digest identities and file metadata.
+The prompt permits inspecting that attachment only, not external actions.
+This is a prompt policy, not a technical tool sandbox; retain the existing
+read-only account acknowledgement and restrictions.
+
+The Host checks the claimed request against the exact canonical contract
+before file creation/send. Original attempt/decision/expiry/admission limits
+and response parser stay unchanged. Experimental file and inline prompt caps
+are 220000 and 16384 UTF-8 bytes respectively; existing stricter admission
+limits still apply. No automatic fallback, replay, extra model turn, registry
+mutation, mission reopening or completion authority. The local temporary file
+is cleaned up on exit from the call; no remote file/chat deletion is attempted.
+Dispatch metadata is logged without file contents. goal-diagnostics reconstructs
+the configured transport and file hash/sizes; not a historical dispatch trace.
+A valid structured answer does not prove file access or semantic completeness.
+C1.1 requires separate semantic live testing. Old exhausted missions remain exhausted.

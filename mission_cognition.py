@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import logging
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from github_work import strict_object, response_conversation_id
@@ -187,10 +189,11 @@ def accumulated_review_prompt(mission: dict, agent_name: str) -> str:
 
 
 class MissionCognition:
-    def __init__(self, client: Any, registry, send, *, agent_name: str):
+    def __init__(self, client: Any, registry, send, *, agent_name: str, goal_attachment: bool=False):
         self.client, self.registry, self.send = client, registry, send
         self.agent_name = agent_name
         self._goal_conversations = set()
+        self.goal_attachment = goal_attachment is True
 
     def turn(self, mission: dict, *, review: bool = False, accumulated: bool = False) -> dict:
         cid = self.registry.get("mission")
@@ -255,18 +258,44 @@ class MissionCognition:
         CWA canonical verification requires a persistent ordinary turn.
         No registry mutation, no extra send and no transport replay.
         """
-        from mission_goal_evaluation import goal_prompt,build_contract,goal_prompt_metrics
+        from mission_goal_evaluation import (goal_prompt,build_contract,goal_prompt_metrics,
+            contract_bytes,GOAL_ATTACHMENT_FILENAME,MAX_GOAL_ATTACHMENT_BYTES,MAX_GOAL_ATTACHMENT_PROMPT_BYTES)
+        from mission_continuation import digest
         contract=build_contract(mission)
-        prompt=goal_prompt(mission,contract=contract)
-        metrics=goal_prompt_metrics(mission,contract=contract,prompt=prompt)
+        attachment=self.goal_attachment
+        prompt=goal_prompt(mission,contract=contract,attachment=attachment)
+        metrics=goal_prompt_metrics(mission,contract=contract,prompt=prompt,attachment=attachment)
+        payload=None
+        if attachment:
+            attempt=mission.get("goal_evaluation") or {}
+            request=attempt.get("request") or {}
+            if (attempt.get("state")!="claimed" or any(request.get(k)!=contract[k] for k in
+                    ("mission_id","generation","repository","branch","head_sha","manifest_sha256",
+                     "contract_sha256","intent_sha256")) or
+                    digest({k:v for k,v in contract.items() if k!="contract_sha256"})!=contract["contract_sha256"]):
+                raise CognitionFailure("send_failed")
+            payload=contract_bytes(contract)
+            if (len(payload)>MAX_GOAL_ATTACHMENT_BYTES or
+                    metrics["prompt_bytes"]>MAX_GOAL_ATTACHMENT_PROMPT_BYTES):
+                raise CognitionFailure("send_failed")
         logging.getLogger("agentrelay").debug(
             "Goal evaluator · fresh_context · attempt=%s · prompt_bytes=%s · "
             "contract_bytes=%s · evidence=%s · source_bytes=%s · prompt_sha256=%s",
             metrics["attempt"],metrics["prompt_bytes"],metrics["contract_bytes"],
             metrics["evidence_count"],metrics["source_bytes"],metrics["prompt_sha256"])
+        logging.getLogger("agentrelay").debug(
+            "Goal evaluator · transport=%s · attachment_bytes=%s · attachment_sha256=%s",
+            metrics["transport"],metrics["attachment_bytes"],metrics["attachment_sha256"] or "-")
         try:
-            result=self.send(prompt,purpose="mission.goal_evaluation",client=self.client,
-                             conversation=None,temporary=False,verify_final_text=True)
+            params=dict(purpose="mission.goal_evaluation",client=self.client,
+                        conversation=None,temporary=False,verify_final_text=True)
+            if attachment:
+                with tempfile.TemporaryDirectory(prefix="agentrelay-goal-") as td:
+                    path=Path(td)/GOAL_ATTACHMENT_FILENAME
+                    path.write_bytes(payload)
+                    result=self.send(prompt,media=[path],**params)
+            else:
+                result=self.send(prompt,**params)
         except Exception as exc:
             stage=getattr(exc,"request_stage",None)
             code=("canonical_response_failed" if stage in ("canonical_final_text","conversation_fetch")
