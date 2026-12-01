@@ -2145,3 +2145,11 @@ before sharing. The report is not imported into MissionStore and cannot be
 used to finish or reactivate a mission. Structural pass means the existing
 parser accepted the answer, not that its semantic reasoning is correct.
 The operator must review each reason against the original evidence.
+
+
+### NA-08.1 — Collaboration Foundation
+
+See [Collaboration Protocol v1](COLLABORATION_PROTOCOL.md) for the neutral
+HTTP mailbox, durable independent commitment stores, Ragna's owner-only
+commands and Yuki integration specification. Disabled by default; no model
+or native work dispatch. Existing autonomous mission grants are unchanged.

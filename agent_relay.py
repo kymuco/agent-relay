@@ -16,7 +16,7 @@ import tempfile
 import time
 import uuid
 import urllib.request
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, replace, field
 from pathlib import Path
 from typing import Any
 
@@ -209,6 +209,12 @@ class Config:
     mission_cognition_ack: bool = False
     mission_execution_enabled: bool = False
     mission_goal_attachment: bool = False
+    collaboration_enabled: bool = False
+    collaboration_url: str = ''
+    collaboration_id: str = ''
+    collaboration_token: str = field(default='', repr=False)
+    collaboration_peers: tuple[str,...] = ()
+    collaboration_repositories: tuple[str,...] = ()
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -389,6 +395,12 @@ class Config:
             mission_cognition_ack=os.getenv('MISSION_COGNITION_READ_ONLY_ACK', 'off').strip().lower() == 'on',
             mission_execution_enabled=os.getenv('MISSION_EXECUTION', 'off').strip().lower() == 'on',
             mission_goal_attachment=goal_attachment=='on',
+            collaboration_enabled=os.getenv('COLLABORATION_ENABLED','off').strip().lower()=='on',
+            collaboration_url=os.getenv('COLLABORATION_MAILBOX_URL','').strip(),
+            collaboration_id=os.getenv('COLLABORATION_AGENT_ID','').strip(),
+            collaboration_token=os.getenv('COLLABORATION_TOKEN','').strip(),
+            collaboration_peers=tuple(x.strip() for x in os.getenv('COLLABORATION_PEERS','').split(',') if x.strip()),
+            collaboration_repositories=tuple(x.strip() for x in os.getenv('COLLABORATION_REPOSITORIES','').split(',') if x.strip()),
         ))
 
 
@@ -687,6 +699,16 @@ class AgentRelay:
                                                     goal_attachment=config.mission_goal_attachment)
                                   if config.mission_cognition_enabled else None)
         self._mission_thread = None
+        self.collaboration = None
+        self._collaboration_thread = None
+        if config.collaboration_enabled:
+            from collaboration_state import CollaborationStore
+            from collaboration_transport import MailboxClient
+            if not config.agent_profile or not config.mission_allowed_user_ids:
+                raise ValueError('Collaboration requires named profile and explicit mission owners')
+            self.collaboration_client = MailboxClient(config.collaboration_url,config.collaboration_token)
+            self.collaboration = CollaborationStore(profile_directory(config.agent_profile)/'collaboration.sqlite3',
+                config.collaboration_id,config.collaboration_peers,config.collaboration_repositories)
         if self.missions is not None:
             self.missions.recover_cognition(enabled=config.mission_cognition_enabled)
             self.missions.recover_dispatch()
@@ -1065,6 +1087,8 @@ class AgentRelay:
                 'reply_parameters': {'message_id': message['message_id'],
                                      'allow_sending_without_reply': True},
             })
+            return
+        if self._handle_collaboration_command(message, expected_generation=expected_generation):
             return
         if self._handle_mission_command(message, expected_generation=expected_generation):
             return
@@ -1681,6 +1705,61 @@ class AgentRelay:
         return MissionPolicy(self.config.mission_allowed_user_ids, projects,
                              self.config.chat_id, self.control.generation() if generation is None else generation,
                              execution_enabled=self.config.mission_execution_enabled is True)
+
+    def _handle_collaboration_command(self,message,*,expected_generation=None):
+        raw=message.get("text")
+        words=raw.strip().split(maxsplit=2) if isinstance(raw,str) else []
+        if not words or words[0].lower()!=f"/collab@{self.bot_username}".lower():
+            return False
+        chat,sender=message.get("chat") or {},message.get("from") or {}
+        if (chat.get("id")!=self.config.chat_id or chat.get("type") not in ("group","supergroup")
+                or sender.get("is_bot") is not False or sender.get("id") not in self.config.mission_allowed_user_ids
+                or sender.get("id") not in self.config.allowed_user_ids
+                or any(k in message for k in ("forward_origin","forward_date","external_reply","quote","via_bot","sender_chat"))
+                or type(message.get("message_id")) is not int or message["message_id"]<=0):
+            return True
+        store=getattr(self,"collaboration",None)
+        verb=words[1].lower() if len(words)>1 else "help"
+        arg=words[2] if len(words)>2 else ""
+        from collaboration_runtime import command
+        from collaboration_protocol import ProtocolError
+        try:
+            if store is None:
+                reply="Collaboration отключён."
+            elif verb in ("status","show","help"):
+                reply=command(store,verb,arg)
+            else:
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                reply=self.control.admit(generation,lambda:command(store,verb,arg))
+                if reply is None:
+                    reply="Collaboration приостановлен."
+        except (ProtocolError,sqlite3.Error,OSError,ValueError):
+            reply="Collaboration: операция отклонена. Проверьте синтаксис, разрешения и состояние."
+        self.api.call("sendMessage",{"chat_id":self.config.chat_id,"text":reply[:3900],
+            "reply_parameters":{"message_id":message["message_id"],"allow_sending_without_reply":True}})
+        return True
+
+    def _tick_collaboration(self):
+        store=getattr(self,"collaboration",None)
+        if store is None or self.control.paused or self._shutdown.is_set():
+            return
+        thread=self._collaboration_thread
+        if thread is not None and thread.is_alive():
+            return
+        generation=self.control.generation()
+        def exchange():
+            from collaboration_transport import sync_once
+            try:
+                events=sync_once(store,self.collaboration_client,
+                                 permitted=lambda:self._run_permitted(generation))
+                if events and self._run_permitted(generation):
+                    lines=["Collaboration · received (no execution)"]+[
+                        f'{e["sender"]} · {e["type"]} · {e["commitment_id"]}' for e in events]
+                    self.api.call("sendMessage",{"chat_id":self.config.chat_id,"text":"\n".join(lines)[:3900]})
+            except Exception as exc:
+                LOG.warning("Collaboration sync deferred (%s)",type(exc).__name__)
+        self._collaboration_thread=threading.Thread(target=exchange,name="AgentRelayCollaboration",daemon=True)
+        self._start_managed_thread(self._collaboration_thread)
 
     def _handle_mission_command(self, message: dict[str, Any], *, expected_generation: int | None = None) -> bool:
         """Owner-only local grant management, never a model or work dispatch."""
@@ -4728,6 +4807,8 @@ class AgentRelay:
                 work_queue.put_nowait(({'_catchup_batch': self._catchup_history},
                                        self.control.generation()))
             for update in fresh:
+                if self._handle_collaboration_command(update.get('message') or {}):
+                    continue
                 if self._handle_mission_command(update.get('message') or {}):
                     continue
                 if not self.control.paused:
@@ -4761,6 +4842,7 @@ class AgentRelay:
                 self._tick_auto_evidence()
                 self._tick_goal_evaluation()
                 self._tick_mission_completion()
+                self._tick_collaboration()
                 updates = self.api.call('getUpdates', {
                     'offset': self.cursor.offset,
                     'timeout': 30,
@@ -4777,6 +4859,8 @@ class AgentRelay:
                     if self._control_command(message):
                         # A human emergency command outranks a running worker.
                         self.process_update(item, preadvanced=True)
+                    elif self._handle_collaboration_command(message):
+                        pass  # Owner-only coordination, never native execution.
                     elif self._handle_mission_command(message):
                         pass  # Owner-only grant control, even while paused.
                     elif self._handle_work_command(message, work_queue):

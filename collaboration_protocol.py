@@ -1,0 +1,138 @@
+"""Language-neutral NA-08.1 read-only review commitments; no execution authority."""
+from __future__ import annotations
+
+import json
+import re
+import uuid
+
+PROTOCOL = "agentrelay.collaboration.v1"
+MAX_EVENT_BYTES = 16384
+MAX_BATCH = 20
+EVENT_TYPES = frozenset("proposed accepted rejected working delivered blocked reviewed completed cancelled".split())
+ID_RE = re.compile(r"[0-9a-f]{32}")
+AGENT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+REPO_RE = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+class ProtocolError(ValueError):
+    """Fixed diagnostic code."""
+
+
+def new_id():
+    return uuid.uuid4().hex
+
+
+def encode(obj):
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def decode(raw):
+    def unique(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ProtocolError("duplicate_key")
+            obj[k] = v
+        return obj
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def matches(value, pattern):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def bounded(value, limit):
+    return (isinstance(value,str) and 1 <= len(value.strip()) <= limit
+            and len(value) <= limit and all(ord(c)>=32 or c in "\n\t" for c in value))
+
+
+def validate(event):
+    if not isinstance(event, dict) or set(event) != {
+        "protocol","type","event_id","collaboration_id","commitment_id",
+        "sender","recipient","previous_event_id","payload"}:
+        raise ProtocolError("event_fields")
+    if event["protocol"] != PROTOCOL or not isinstance(event["type"],str):
+        raise ProtocolError("protocol")
+    kind = event["type"].removeprefix("commitment.")
+    if kind not in EVENT_TYPES or event["type"] != "commitment."+kind:
+        raise ProtocolError("event_type")
+    if any(not matches(event[k], ID_RE) for k in ("event_id","collaboration_id","commitment_id")):
+        raise ProtocolError("event_identity")
+    if (not matches(event["sender"], AGENT_RE) or not matches(event["recipient"], AGENT_RE)
+            or event["sender"]==event["recipient"]):
+        raise ProtocolError("participants")
+    previous=event["previous_event_id"]
+    if (kind=="proposed" and previous is not None) or (kind!="proposed" and not matches(previous,ID_RE)):
+        raise ProtocolError("previous_event")
+    p=event["payload"]
+    if not isinstance(p,dict):
+        raise ProtocolError("payload")
+    if kind=="proposed":
+        if (set(p)!={"goal","repository","commit_sha","mode","criteria"}
+                or not matches(p["repository"],REPO_RE) or not matches(p["commit_sha"],SHA_RE)
+                or p["mode"]!="read_only_review" or not bounded(p["goal"],1200)
+                or not isinstance(p["criteria"],list) or not 1<=len(p["criteria"])<=8
+                or any(not bounded(c,400) for c in p["criteria"])):
+            raise ProtocolError("proposal_payload")
+    elif kind=="reviewed":
+        if (set(p)!={"verdict","summary"} or p["verdict"] not in ("accept","revise")
+                or not bounded(p["summary"],2000)):
+            raise ProtocolError("review_payload")
+    elif kind in ("rejected","blocked","delivered","cancelled"):
+        if set(p)!={"summary"} or not bounded(p["summary"],2000):
+            raise ProtocolError("summary_payload")
+    elif p:
+        raise ProtocolError("empty_payload_required")
+    try:
+        if len(encode(event))>MAX_EVENT_BYTES:
+            raise ProtocolError("event_size")
+    except UnicodeError as exc:
+        raise ProtocolError("encoding") from exc
+    return event
+
+
+def make_event(kind, sender, recipient, *, collaboration_id, commitment_id, previous=None, payload=None):
+    return validate(dict(protocol=PROTOCOL,type="commitment."+kind,event_id=new_id(),
+        collaboration_id=collaboration_id,commitment_id=commitment_id,sender=sender,
+        recipient=recipient,previous_event_id=previous,payload={} if payload is None else payload))
+
+
+def proposal(sender,recipient,repository,sha,goal,criteria):
+    return make_event("proposed",sender,recipient,collaboration_id=new_id(),commitment_id=new_id(),
+        payload=dict(goal=goal,repository=repository,commit_sha=sha,mode="read_only_review",criteria=criteria))
+
+
+def advance(current,event):
+    """Single-writer transition per state avoids simultaneous conflicting transitions.
+
+    Only the party whose turn it is may emit the next event. This is a
+    commitment record, not a permission to run tools.
+    """
+    validate(event)
+    kind=event["type"].split(".")[1]
+    if current is None:
+        if kind!="proposed":
+            raise ProtocolError("proposal_required")
+        return dict(collaboration_id=event["collaboration_id"],commitment_id=event["commitment_id"],
+            proposer=event["sender"],performer=event["recipient"],proposal=event["payload"],
+            state=kind,last_event_id=event["event_id"],last_payload=event["payload"])
+    if (event["collaboration_id"]!=current["collaboration_id"]
+            or event["commitment_id"]!=current["commitment_id"]
+            or event["previous_event_id"]!=current["last_event_id"]):
+        raise ProtocolError("causal_mismatch")
+    proposer,performer=current["proposer"],current["performer"]
+    state=current["state"]
+    transitions={
+        "proposed":(performer,("accepted","rejected")),
+        "accepted":(performer,("working","cancelled")),
+        "working":(performer,("delivered","blocked","cancelled")),
+        "blocked":(performer,("working","cancelled")),
+        "delivered":(proposer,("reviewed",)),
+        "reviewed":((proposer,("completed",)) if current["last_payload"].get("verdict")=="accept"
+                    else (performer,("working","cancelled"))),
+    }
+    actor,kinds=transitions.get(state,(None,()))
+    if kind not in kinds or event["sender"]!=actor or event["recipient"]!=(performer if actor==proposer else proposer):
+        raise ProtocolError("transition_denied")
+    return {**current,"state":kind,"last_event_id":event["event_id"],"last_payload":event["payload"]}

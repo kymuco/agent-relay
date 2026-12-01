@@ -30,3 +30,5 @@ logs/
 .agent-relay-profiles/
 
 *.events.sqlite3*
+
+*.mailbox.sqlite3*

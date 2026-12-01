@@ -1,0 +1,42 @@
+"""Owner-operated NA-08.1 interface; messages never create execution grants."""
+from __future__ import annotations
+
+import json
+from collaboration_protocol import ProtocolError
+
+
+def command(store,verb,arg):
+    if verb=="status":
+        return "\n".join(f'{c["commitment_id"]} · {c["proposer"]} → {c["performer"]} · {c["state"]}'
+                         for c in store.recent()) or "Нет обязательств."
+    if verb=="show":
+        c=store.get(arg.strip())
+        return json.dumps(c,ensure_ascii=False,indent=2)[:3700] if c else "Обязательство не найдено."
+    if verb=="propose":
+        pieces=arg.split("|")
+        if len(pieces)!=3 or len(pieces[0].split())!=3:
+            raise ProtocolError("propose_syntax")
+        peer,repo,sha=pieces[0].split()
+        event=store.propose(peer,repo,sha,pieces[1].strip(),[x.strip() for x in pieces[2].split(";")])
+    elif verb in ("accept","reject","work","deliver","block","review","complete","cancel"):
+        kind=dict(accept="accepted",reject="rejected",work="working",deliver="delivered",
+                  block="blocked",review="reviewed",complete="completed",cancel="cancelled")[verb]
+        parts=arg.strip().split(maxsplit=1)
+        if not parts:
+            raise ProtocolError("commitment_id_required")
+        cid=parts[0]
+        detail=parts[1].strip() if len(parts)>1 else ""
+        if verb=="review":
+            verdict,_,summary=detail.partition(" ")
+            payload=dict(verdict=verdict,summary=summary.strip())
+        elif verb in ("reject","deliver","block","cancel"):
+            payload=dict(summary=detail)
+        else:
+            if detail:
+                raise ProtocolError("unexpected_argument")
+            payload={}
+        event=store.transition(cid,kind,payload)
+    else:
+        return ("propose <peer> <owner/repo> <sha> | <goal> | <criteria; criteria>\n"
+                "status · show <id> · accept/reject/work/deliver/block/review/complete/cancel <id> [details]")
+    return "Commitment · "+event["type"]+" · "+event["commitment_id"]+"\nСохранено в outbox. Доставка ожидается. Исполнение не разрешено."
