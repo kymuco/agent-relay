@@ -96,6 +96,75 @@ class AttachmentProbeTests(unittest.TestCase):
         self.assertEqual(run_attachment_probe([1024,65536],client=client,emit=rows.append),1)
         self.assertEqual(client.send.call_count,1)
 
+    def test_known_complete_wrappers_and_presentation_whitespace(self):
+        _, expected = make_attachment(1024)
+        raw = json.dumps(expected, indent=2)
+        for text, wrappers in (
+            (raw, []),
+            ("\x60\x60\x60json\n" + raw + "\n\x60\x60\x60", ["markdown_fence"]),
+            ("<escape>" + raw + "</escape>", ["escape"]),
+            ('<CodeBlock language="json" id="abc">' + raw + "</CodeBlock>", ["codeblock"]),
+            ("\ufeff<escape>\x60\x60\x60json\n" + raw + "\n\x60\x60\x60</escape>",
+             ["bom", "escape", "markdown_fence"]),
+        ):
+            with self.subTest(wrappers=wrappers):
+                result = check_markers(text, expected)
+                self.assertEqual(result["status"], "passed")
+                self.assertEqual(result["markers_matched"], 5)
+                self.assertEqual(result["wrappers"], wrappers)
+                self.assertEqual(result["response_format"], "normalized_json" if wrappers else "strict_json")
+                self.assertEqual(result["response_sha256"], hashlib.sha256(text.encode()).hexdigest())
+                self.assertEqual(result["response_chars"], len(text))
+                self.assertEqual(result["response_bytes"], len(text.encode()))
+        decorated = raw.replace("\n  ", "\\\n&#x20; ").replace("\n}", "\\\n}")
+        result = check_markers(decorated, expected)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["html_spaces_normalized"], 5)
+        self.assertEqual(result["markdown_breaks_normalized"], 6)
+        self.assertEqual(result["raw_format_reason"], "invalid_json")
+        self.assertIsNone(result["format_reason"])
+
+    def test_normalization_does_not_repair_data_or_ignore_prose(self):
+        _, expected = make_attachment(1024)
+        raw = json.dumps(expected)
+        for text in ("Here is the JSON: " + raw, raw + "\nDone",
+                     "<unknown>" + raw + "</unknown>", "<escape>" + raw,
+                     "<escape>" * 4 + raw + "</escape>" * 4,
+                     raw.replace('"A"', '"&#x41;"'), raw.replace('"A"', '"A" , "A"')):
+            result = check_markers(text, expected)
+            self.assertEqual(result["status"], "response_format_failed")
+            self.assertIsNone(result["markers_matched"])
+            self.assertIsNone(result["missing_or_wrong"])
+        changed = dict(expected, A=expected["A"] + "&#x20;")
+        result = check_markers("<escape>" + json.dumps(changed) + "</escape>", expected)
+        self.assertEqual(result["status"], "marker_mismatch")
+        self.assertEqual(result["markers_matched"], 4)
+        self.assertEqual(result["html_spaces_normalized"], 0)
+        self.assertEqual(result["missing_or_wrong"], ["A"])
+        duplicate = '{"A":"x","A":"y"}'
+        self.assertEqual(check_markers(duplicate, expected)["format_reason"], "duplicate_key")
+        self.assertEqual(check_markers("<escape>" + duplicate + "</escape>", expected)["format_reason"], "duplicate_key")
+        self.assertEqual(check_markers("{}", expected)["format_reason"], "unexpected_keys")
+        self.assertEqual(check_markers("[]", expected)["format_reason"], "not_object")
+        self.assertEqual(check_markers(" ", expected)["format_reason"], "empty_response")
+        self.assertEqual(check_markers("x" * 8193, expected)["format_reason"], "response_too_large")
+        self.assertEqual(check_markers("\ud800", expected)["format_reason"], "invalid_unicode")
+        for value in expected.values():
+            self.assertNotIn(value, repr(result))
+
+    def test_wrapped_live_reply_passes_without_resend(self):
+        client = Mock()
+        def send(prompt, **kwargs):
+            values = extract(kwargs["media"][0])
+            return SimpleNamespace(conversation=SimpleNamespace(conversation_id="fresh"),
+                                   text="<escape>" + json.dumps(values) + "</escape>")
+        client.send.side_effect = send
+        rows = []
+        self.assertEqual(run_attachment_probe([1024], client=client, emit=rows.append), 0)
+        self.assertEqual(client.send.call_count, 1)
+        self.assertEqual(rows[-1]["response_format"], "normalized_json")
+        self.assertEqual(rows[-1]["markers_matched"], 5)
+
     def test_ambiguous_transport_failure_and_cleanup(self):
         client=Mock()
         paths=[]

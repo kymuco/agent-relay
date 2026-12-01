@@ -9,6 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import re
 import secrets
 import string
 import tempfile
@@ -69,28 +70,142 @@ def attachment_plan(size, data):
                 attachment_format="txt", marker_count=len(LABELS))
 
 
+# Match whole, known presentation envelopes, never search arbitrary prose.
+# These are the same envelope families as local_codex.normalize_decision_envelope.
+_WRAPPERS = (
+    ("markdown_fence", re.compile(r"\x60{3}(?:json)?[ \t]*\r?\n(.*?)\r?\n\x60{3}", re.I | re.S)),
+    ("escape", re.compile(r"<escape>(.*?)</escape>", re.S)),
+    ("codeblock", re.compile(
+        r"<(?P<tag>codeblock)(?:\s+(?:language|lang)\s*=\s*(?:\"json\"|'json'|json)|"
+        r"\s+id\s*=\s*(?:\"[A-Za-z0-9_-]{1,80}\"|'[A-Za-z0-9_-]{1,80}'))*\s*>"
+        r"(?P<body>.*?)</(?P=tag)>", re.I | re.S)),
+)
+_SPACES = ("&#x20;", "&#X20;", "&#32;", "&nbsp;", "&#160;", "&#xa0;", "&#xA0;")
+MAX_RESPONSE_CHARS = 8192
+
+
+class DuplicateKey(ValueError):
+    pass
+
+
 def _unique_object(pairs):
     obj = {}
     for key, value in pairs:
         if key in obj:
-            raise ValueError("Duplicate key")
+            raise DuplicateKey("duplicate key")
         obj[key] = value
     return obj
 
 
-def check_markers(text, expected):
-    # Strict bounded JSON; no raw response in output. Distinguish format from
-    # access failures, but neither is proof that attachment processing failed.
-    if not isinstance(text, str) or len(text) > 8192:
-        return dict(status="response_format_failed", markers_matched=0, missing_or_wrong=list(LABELS))
+def _decode_object(raw):
     try:
-        obj = json.loads(text, object_pairs_hook=_unique_object)
-    except (ValueError, RecursionError):
-        return dict(status="response_format_failed", markers_matched=0, missing_or_wrong=list(LABELS))
-    if not isinstance(obj, dict) or set(obj) != set(LABELS):
-        return dict(status="response_format_failed", markers_matched=0, missing_or_wrong=list(LABELS))
+        obj = json.loads(raw, object_pairs_hook=_unique_object)
+    except DuplicateKey:
+        return None, "duplicate_key"
+    except RecursionError:
+        return None, "nesting_limit"
+    except ValueError:
+        return None, "invalid_json"
+    if not isinstance(obj, dict):
+        return None, "not_object"
+    if set(obj) != set(LABELS):
+        return None, "unexpected_keys"
+    return obj, None
+
+
+def _presentation_whitespace(raw):
+    """Only normalize named space entities and Markdown hard breaks outside strings.
+
+    Never HTML-unescape globally, change keys/values, or extract an object from
+    surrounding prose. A literal backslash-newline is a presentation break only
+    outside a quoted JSON string. The normalized result must still parse strictly.
+    """
+    out = []
+    inside = escaped = False
+    spaces = breaks = 0
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if inside:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                inside = False
+            i += 1
+            continue
+        if ch == '"':
+            inside = True
+        entity = next((e for e in _SPACES if raw.startswith(e, i)), None)
+        if entity:
+            out.append(" ")
+            spaces += 1
+            i += len(entity)
+        elif raw.startswith("\\\r\n", i) or raw.startswith("\\\n", i):
+            count = 3 if raw.startswith("\\\r\n", i) else 2
+            out.append("\n")
+            breaks += 1
+            i += count
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out), spaces, breaks
+
+
+def check_markers(text, expected):
+    # The probe logs fixed diagnostics, never raw model text or marker values.
+    meta = dict(response_chars=len(text) if isinstance(text, str) else None,
+                response_bytes=None, response_sha256=None,
+                response_format="invalid", raw_format_reason=None,
+                format_reason=None, wrappers=[], html_spaces_normalized=0,
+                markdown_breaks_normalized=0)
+    def fail(reason):
+        return dict(**{**meta, "format_reason": reason},
+                    status="response_format_failed", markers_matched=None,
+                    missing_or_wrong=None)
+    if not isinstance(text, str):
+        return fail("not_text")
+    if len(text) > MAX_RESPONSE_CHARS:
+        return fail("response_too_large")
+    try:
+        encoded = text.encode("utf-8")
+    except UnicodeError:
+        return fail("invalid_unicode")
+    meta.update(response_bytes=len(encoded), response_sha256=hashlib.sha256(encoded).hexdigest())
+    if not text.strip():
+        return fail("empty_response")
+
+    obj, reason = _decode_object(text)
+    meta["raw_format_reason"] = reason
+    if reason is None:
+        meta["response_format"] = "strict_json"
+    elif reason != "invalid_json":
+        # Do not try to repair structurally invalid JSON.
+        return fail(reason)
+    else:
+        raw = text.strip()
+        if raw.startswith("\ufeff"):
+            meta["wrappers"].append("bom")
+            raw = raw[1:].strip()
+        for _ in range(3):
+            for name, pattern in _WRAPPERS:
+                match = pattern.fullmatch(raw)
+                if match:
+                    meta["wrappers"].append(name)
+                    raw = (match.group("body") if name == "codeblock" else match.group(1)).strip()
+                    break
+            else:
+                break
+        raw, spaces, breaks = _presentation_whitespace(raw)
+        meta.update(html_spaces_normalized=spaces, markdown_breaks_normalized=breaks)
+        obj, reason = _decode_object(raw)
+        if reason is not None:
+            return fail(reason)
+        meta["response_format"] = "normalized_json"
     bad = [key for key in LABELS if not isinstance(obj[key], str) or obj[key] != expected[key]]
-    return dict(status="passed" if not bad else "marker_mismatch",
+    return dict(**meta, status="passed" if not bad else "marker_mismatch",
                 markers_matched=len(LABELS) - len(bad), missing_or_wrong=bad)
 
 

@@ -2070,3 +2070,20 @@ coverage, exact remote byte integrity, or semantic assessment ability.
 No mission data, grants, budgets, or production cognition transport changes.
 Each live case consumes account usage and uploads synthetic bytes only.
 Stop on the first unsuccessful case; no automatic fallback to text.
+
+
+### C0.2.1 — attachment response diagnostics
+
+The attachment probe still requires all five exact markers and one JSON object
+with precisely the five expected keys. It first tries strict JSON and, only
+on a syntax failure, supports up to three complete Markdown JSON fences,
+escape or JSON CodeBlock envelopes, an initial BOM, and a bounded set of
+HTML space entities / Markdown hard line breaks outside quoted JSON strings.
+It never edits marker values, extracts JSON from prose, accepts duplicate
+keys, or changes production mission parsers. No additional CWA call.
+
+Results include response_format (strict_json, normalized_json, invalid),
+raw_format_reason, format_reason, recognized wrappers, normalization counts,
+response length and SHA-256 (bounded to 8192 characters). A format failure
+reports null marker counts rather than implying no markers were found.
+No raw response, marker values or chat identifiers are emitted.
