@@ -373,7 +373,8 @@ class MissionStore:
                 "SELECT grant_body,status,ended_at,end_reason FROM missions ORDER BY seq DESC LIMIT 1").fetchone()))
             return evaluate_autonomous(mission,policy,facts,now=now)
 
-    def _with_cognition(self, db, mission):
+    @staticmethod
+    def _with_cognition(db, mission):
         if mission is not None:
             row = db.execute("""SELECT state, claimed_at, decision_body, reason
                                 FROM mission_cognition WHERE mission_id=?""",

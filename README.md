@@ -2114,3 +2114,34 @@ Dispatch metadata is logged without file contents. goal-diagnostics reconstructs
 the configured transport and file hash/sizes; not a historical dispatch trace.
 A valid structured answer does not prove file access or semantic completeness.
 C1.1 requires separate semantic live testing. Old exhausted missions remain exhausted.
+
+
+### NA-07.8.2.4.5 C1.1 — non-admissible semantic goal probe
+
+Stop the relay before this standalone local probe (it holds the selected
+profile process lock). Enable MISSION_GOAL_ATTACHMENT=on and retain the
+existing mission cognition/read-only acknowledgement. Use the exact expired
+mission ID and contract hash from goal-diagnostics.
+
+```powershell
+python cwa_semantic_probe.py --mission-id <32-hex-id> --contract-sha256 <64-hex-digest>
+# After checking the dry-run and consenting to retained real evidence:
+python cwa_semantic_probe.py --mission-id <32-hex-id> --contract-sha256 <64-hex-digest> --execute
+```
+
+Only an expired mission with both historical attempts charged and failed
+with transport_failed on the exact same contract is eligible. The selected
+profile, local bot identity, group, configured owner and repository must
+match. SQLite opens read-only/query-only; no runtime initialization, refresh,
+migration, mission mutation, approval, new production attempt or budget debit.
+No credentials are loaded by the dry-run's CWA client (no client is created).
+Each explicit --execute authorizes one separate ordinary retained chat with
+the same C1 attachment/prompt and canonical response verification; no
+automatic retry, fallback, or execution. The temporary local file is removed.
+Existing registered conversation identities are rejected. The local output
+contains original criteria, untrusted model reasons, and referenced evidence
+IDs/kinds/states; it may contain sensitive project details. Review locally
+before sharing. The report is not imported into MissionStore and cannot be
+used to finish or reactivate a mission. Structural pass means the existing
+parser accepted the answer, not that its semantic reasoning is correct.
+The operator must review each reason against the original evidence.
