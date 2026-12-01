@@ -2012,3 +2012,34 @@ not a past request trace or token estimate. Dispatch logs record actual
 prompt size/digest; stream failure logs indicate ambiguity and presence of
 body preview without exposing the body. Context compaction and read-only
 reconciliation of submitted requests are separate future work.
+
+
+### NA-07.8.2.4.5 C0 — isolated CWA size probe
+
+Stop AgentRelay before the live experiment to avoid concurrent account traffic.
+From the checkout using its existing virtual environment and selected profile:
+
+```powershell
+python cwa_size_probe.py
+python cwa_size_probe.py --execute
+# Optional single-size observation (not automatic retry):
+python cwa_size_probe.py --sizes 163882 --execute
+```
+
+The default is a local dry-run: six exact ASCII prompt sizes (1024, 16384,
+65536, 131072, 163882, 220000 UTF-8 bytes), deterministic synthetic padding,
+and SHA-256 metadata. No credentials are loaded without `--execute`.
+Live mode uses AgentRelay's configured auth file and pinned CWA dependency,
+GPT-6 High, a new ordinary persistent chat per request, and canonical final
+text verification. It creates up to six chats and consumes account usage.
+Each dispatch/result is JSON on stdout, without prompt text, response text,
+credentials, conversation IDs or HTTP body. Stop on first failure, wrong
+control token or invalid/repeated conversation identity; no application-level
+retry. A stream error (including HTTP 200) does not prove non-submission.
+Exit codes: 0 all selected cases passed/planned; 1 unsuccessful observation;
+2 invalid arguments/configuration; 130 interrupted.
+No Telegram, mission state, budgets or executor changes. Synthetic ASCII
+byte counts are not token counts or the serialized HTTP body size; passing
+the probe does not establish success on real mission evidence or isolate
+size from all other service/transport variability. Probe results are not
+goal evaluation evidence. Existing chats are not deleted.
