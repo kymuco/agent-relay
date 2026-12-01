@@ -2043,3 +2043,30 @@ byte counts are not token counts or the serialized HTTP body size; passing
 the probe does not establish success on real mission evidence or isolate
 size from all other service/transport variability. Probe results are not
 goal evaluation evidence. Existing chats are not deleted.
+
+
+### NA-07.8.2.4.5 C0.2 — synthetic attachment probe
+
+Stop AgentRelay before running live probes. The existing text mode is unchanged.
+
+```powershell
+python cwa_size_probe.py --attachment
+python cwa_size_probe.py --attachment --execute
+# Optional targeted observation, matching the prior failed mission prompt:
+python cwa_size_probe.py --attachment --sizes 163882 --execute
+```
+
+The attachment mode uses a short fixed instruction and one synthetic TXT file
+per fresh ordinary conversation (64/96 KiB, 163882 bytes, 256/512 KiB, 1 MiB).
+Five independently random 128-bit markers are placed at the start, quarter,
+middle, three-quarter and end positions. Their values are never sent inline
+or logged. Each file is different; dry-run and live file digests will differ.
+The local temporary file is removed after the call, including on failure.
+The remote upload/chat may persist; no remote delete or automatic resend.
+Only exact five-key JSON with all five correct values passes. Failure to
+extract a marker or conform to the response format is not proof of upload
+failure. A pass supports access to five dispersed locations, not full-file
+coverage, exact remote byte integrity, or semantic assessment ability.
+No mission data, grants, budgets, or production cognition transport changes.
+Each live case consumes account usage and uploads synthetic bytes only.
+Stop on the first unsuccessful case; no automatic fallback to text.

@@ -115,12 +115,19 @@ def run_probe(sizes, *, client=None, emit=print):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sizes", nargs="+", type=int, default=SIZES, metavar="BYTES")
+    parser.add_argument("--sizes", nargs="+", type=int, metavar="BYTES")
+    parser.add_argument("--attachment", action="store_true",
+                        help="Probe synthetic TXT attachment access instead of inline text")
     parser.add_argument("--execute", action="store_true",
                         help="Explicitly allow live CWA calls; stop on first failure")
     args = parser.parse_args(argv)
+    if args.attachment:
+        from cwa_attachment_probe import ATTACHMENT_SIZES, validate_attachment_sizes, run_attachment_probe
+        default_sizes, validate, runner = ATTACHMENT_SIZES, validate_attachment_sizes, run_attachment_probe
+    else:
+        default_sizes, validate, runner = SIZES, validate_sizes, run_probe
     try:
-        sizes = validate_sizes(args.sizes)
+        sizes = validate(args.sizes if args.sizes is not None else default_sizes)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -128,7 +135,7 @@ def main(argv=None):
         print(json.dumps(row, ensure_ascii=True, separators=(",", ":")), flush=True)
 
     if not args.execute:
-        return run_probe(sizes, emit=emit)
+        return runner(sizes, emit=emit)
     # Load exactly the same profile/auth configuration as AgentRelay, without
     # starting its runtime. Suppress library logs, which are not probe output.
     logging.disable(logging.CRITICAL)
@@ -143,7 +150,7 @@ def main(argv=None):
         emit(dict(event="setup_failed", reason="check_local_agent_configuration"))
         return 2
     try:
-        return run_probe(sizes, client=client, emit=emit)
+        return runner(sizes, client=client, emit=emit)
     except KeyboardInterrupt:
         emit(dict(event="interrupted", submission_state="unknown_no_replay"))
         return 130
