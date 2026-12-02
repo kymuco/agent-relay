@@ -6,6 +6,7 @@ explicitly configured existing threads and authenticated account IDs.
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import html
 import re
 from urllib.request import Request, build_opener
@@ -151,7 +152,17 @@ class GitHubDiscussion:
             raise ProtocolError("github_post_unconfirmed")
 
 
-def sync_github(store,client,*,permitted=lambda:True):
+def comment_created_at(comment):
+    value=comment.get('created_at')
+    if not isinstance(value,str):
+        return None
+    try:
+        return int(datetime.strptime(value,'%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc).timestamp())
+    except (ValueError,OverflowError,OSError):
+        return None
+
+
+def sync_github(store,client,*,permitted=lambda:True,before_post=None):
     """Poll exact threads; reconcile an existing event before any new POST.
 
     Durable local receipt is the ACK; GitHub has no remote ACK/delete step.
@@ -185,7 +196,7 @@ def sync_github(store,client,*,permitted=lambda:True):
             if event["recipient"]!=store.agent or event["sender"] not in store.peers:
                 continue
             try:
-                outcome=store.receive(event,thread=thread)
+                outcome=store.receive(event,thread=thread,github_created_at=comment_created_at(comment))
             except ProtocolError:
                 # An edited or transplanted already-recorded event cannot
                 # replace the durable original. Ignore the conflicting copy.
@@ -198,7 +209,7 @@ def sync_github(store,client,*,permitted=lambda:True):
             raise ProtocolError("github_route_unavailable")
         if found:
             store.mark_sent(eid)
-        elif store.claim_github_post(eid):
+        elif (before_post is None or before_post(eid)) and store.claim_github_post(eid):
             if not permitted():
                 return applied
             client.post(route,outgoing)

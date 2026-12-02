@@ -218,6 +218,8 @@ class Config:
     collaboration_transport: str = 'github'
     collaboration_threads: tuple[str,...] = ()
     collaboration_github_accounts: str = ''
+    collaboration_cognition_enabled: bool = False
+    collaboration_cognition_ack: bool = False
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -407,6 +409,8 @@ class Config:
             collaboration_transport=os.getenv('COLLABORATION_TRANSPORT','github').strip().lower(),
             collaboration_threads=tuple(x.strip() for x in os.getenv('COLLABORATION_GITHUB_THREADS','').split(',') if x.strip()),
             collaboration_github_accounts=os.getenv('COLLABORATION_GITHUB_ACCOUNTS','').strip(),
+            collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
+            collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
         ))
 
 
@@ -593,17 +597,17 @@ class Cursor:
 class AgentRelay:
     def __init__(self, config: Config, api: Any, client: Any,
                  coordinator_client: Any = None, developer_client: Any = None,
-                 image_client: Any = None, mission_client: Any = None):
+                 image_client: Any = None, mission_client: Any = None, collaboration_cwa_client: Any = None):
         config = namespace_config(config)
         self.profile_lease = None
         try:
-            self._initialize(config, api, client, coordinator_client, developer_client, image_client, mission_client)
+            self._initialize(config, api, client, coordinator_client, developer_client, image_client, mission_client, collaboration_cwa_client)
         except BaseException:
             if self.profile_lease is not None:
                 self.profile_lease.close()
             raise
 
-    def _initialize(self, config, api, client, coordinator_client, developer_client, image_client, mission_client):
+    def _initialize(self, config, api, client, coordinator_client, developer_client, image_client, mission_client, collaboration_cwa_client=None):
         self.config = config
         if config.work_local_verify:
             raise ValueError('WORK_LOCAL_VERIFY=on is retired; use WORK_LOCAL_TESTS and Developer verification plans')
@@ -708,6 +712,14 @@ class AgentRelay:
         self.collaboration = None
         self._collaboration_thread = None
         self._collaboration_next_poll = 0.0
+        self.dialogues = None
+        self._collaboration_registry = registry
+        self._collaboration_cwa_client = collaboration_cwa_client
+        if config.collaboration_cognition_enabled and (not config.collaboration_enabled
+                or config.collaboration_transport!='github' or not config.collaboration_cognition_ack
+                or collaboration_cwa_client is None or any(collaboration_cwa_client is x for x in
+                    (client,coordinator_client,developer_client,image_client,mission_client))):
+            raise ValueError('Collaboration cognition requires GitHub, explicit read-only acknowledgement and independent CWA client')
         if config.collaboration_enabled:
             from collaboration_state import CollaborationStore
             from collaboration_transport import MailboxClient
@@ -729,6 +741,11 @@ class AgentRelay:
                     config.collaboration_id,config.collaboration_peers,config.collaboration_repositories)
             else:
                 raise ValueError('Unsupported COLLABORATION_TRANSPORT')
+            if config.collaboration_transport=='github':
+                from collaboration_cognition import DialogueStore
+                self.dialogues=DialogueStore(self.collaboration)
+                if not config.collaboration_cognition_enabled:
+                    self.dialogues.disable()
         if self.missions is not None:
             self.missions.recover_cognition(enabled=config.mission_cognition_enabled)
             self.missions.recover_dispatch()
@@ -1729,7 +1746,7 @@ class AgentRelay:
     def _handle_collaboration_command(self,message,*,expected_generation=None):
         raw=message.get("text")
         words=raw.strip().split(maxsplit=2) if isinstance(raw,str) else []
-        if not words or words[0].lower()!=f"/collab@{self.bot_username}".lower():
+        if not words or words[0].lower() not in (f"/colab@{self.bot_username}".lower(),f"/collab@{self.bot_username}".lower()):
             return False
         chat,sender=message.get("chat") or {},message.get("from") or {}
         if (chat.get("id")!=self.config.chat_id or chat.get("type") not in ("group","supergroup")
@@ -1746,6 +1763,18 @@ class AgentRelay:
         try:
             if store is None:
                 reply="Collaboration отключён."
+            elif verb in ("dialogue","dialogues","end-dialogue"):
+                from collaboration_dialogue_runtime import dialogue_command
+                dialogues=getattr(self,"dialogues",None)
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                if dialogues is None or (verb=="dialogue" and not self.config.collaboration_cognition_enabled):
+                    reply="Автономный диалог отключён."
+                elif verb=="dialogue":
+                    reply=self.control.admit(generation,lambda:dialogue_command(dialogues,verb,arg,owner=sender["id"],generation=generation))
+                    if reply is None:
+                        reply="Collaboration приостановлен."
+                else:
+                    reply=dialogue_command(dialogues,verb,arg,owner=sender["id"],generation=generation)
             elif verb in ("status","show","help","messages"):
                 reply=command(store,verb,arg)
             else:
@@ -1778,8 +1807,24 @@ class AgentRelay:
                     sync=sync_github
                 else:
                     sync=sync_once
-                events=sync(store,self.collaboration_client,
-                            permitted=lambda:self._run_permitted(generation))
+                dialogues=getattr(self,"dialogues",None)
+                permitted=lambda:self._run_permitted(generation)
+                # Even after cognition is disabled, stale automatic replies must not
+                # be published. Keep the durable dialogue gate when records exist.
+                if dialogues is not None:
+                    self.control.admit(generation,lambda:dialogues.prune(generation))
+                    events=sync(store,self.collaboration_client,permitted=permitted,
+                                before_post=lambda eid:dialogues.publishable(eid,generation))
+                else:
+                    events=sync(store,self.collaboration_client,permitted=permitted)
+                if dialogues is not None and self.config.collaboration_cognition_enabled and permitted():
+                    from collaboration_dialogue_runtime import run_dialogue_once
+                    forbidden={self.config.conversation_id}
+                    registry=self._collaboration_registry
+                    if registry is not None:
+                        forbidden.update(registry.get(lane) for lane in ("mission","coordinator","developer"))
+                    run_dialogue_once(dialogues,self.control,self._collaboration_cwa_client,self._cwa_send,
+                                      generation=generation,permitted=permitted,forbidden_ids=forbidden)
                 if events and self._run_permitted(generation):
                     lines=["Collaboration · received (no execution)"]+[
                         f'{e["sender"]} · {e["type"]} · {e["commitment_id"] or e["event_id"]}' for e in events]
@@ -4956,10 +5001,12 @@ def main() -> None:
             coordinator_client = BrowserlessHTTPClient(auth_file=config.auth_file)
             developer_client = BrowserlessHTTPClient(auth_file=config.work_developer_auth_file or config.auth_file)
         mission_client = BrowserlessHTTPClient(auth_file=config.auth_file) if config.mission_cognition_enabled else None
+        collaboration_cwa_client = BrowserlessHTTPClient(auth_file=config.auth_file) if config.collaboration_cognition_enabled else None
         app = AgentRelay(config, api, client,
                          coordinator_client=coordinator_client,
                          developer_client=developer_client,
-                         image_client=image_client, mission_client=mission_client)
+                         image_client=image_client, mission_client=mission_client,
+                         collaboration_cwa_client=collaboration_cwa_client)
         app.serve()
     except KeyboardInterrupt:
         if app is None:

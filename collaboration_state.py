@@ -39,6 +39,7 @@ class CollaborationStore:
             db.execute("CREATE TABLE IF NOT EXISTS event_routes (event_id TEXT PRIMARY KEY, thread TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS commitment_routes (id TEXT PRIMARY KEY, thread TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS github_attempts (event_id TEXT PRIMARY KEY)")
+            db.execute("CREATE TABLE IF NOT EXISTS github_receipts (event_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL)")
 
     def connect(self):
         db=sqlite3.connect(self.path,timeout=2)
@@ -129,15 +130,19 @@ class CollaborationStore:
             self._apply(db,event,"out",route[0] if route else None)
         return event
 
-    def receive(self,event,*,thread=None):
+    def receive(self,event,*,thread=None,github_created_at=None):
         with closing(self.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
-            return self._apply(db,event,"in",thread)
+            outcome=self._apply(db,event,"in",thread)
+            if (outcome=="applied" and thread is not None and type(github_created_at) is int
+                    and github_created_at>0):
+                db.execute("INSERT INTO github_receipts VALUES (?,?)",(event["event_id"],github_created_at))
+            return outcome
 
     def pending(self):
         with closing(self.connect()) as db:
             return [decode(r[0]) for r in db.execute(
-                "SELECT body FROM events WHERE direction='out' AND sent=0 ORDER BY seq LIMIT 1")]
+                "SELECT body FROM events WHERE direction='out' AND outcome='applied' AND sent=0 ORDER BY seq LIMIT 1")]
 
     def mark_sent(self,event_id):
         with closing(self.connect()) as db,db:
@@ -159,7 +164,7 @@ class CollaborationStore:
 
     def delivery_status(self):
         with closing(self.connect()) as db:
-            return dict(pending=db.execute("SELECT count(*) FROM events WHERE direction='out' AND sent=0").fetchone()[0],
+            return dict(pending=db.execute("SELECT count(*) FROM events WHERE direction='out' AND outcome='applied' AND sent=0").fetchone()[0],
                 reconciliation_required=db.execute("""SELECT count(*) FROM events e JOIN github_attempts a
                     ON e.event_id=a.event_id WHERE e.sent=0""").fetchone()[0])
 

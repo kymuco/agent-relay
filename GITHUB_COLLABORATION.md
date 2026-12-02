@@ -36,16 +36,15 @@ information suitable for public disclosure; hidden comments are NOT private.
 
 ## Telegram owner commands (Ragna)
 
-    /collab@ragnacobot say yuki kymuco/github-workspace#42 | Юки, что думаешь об архитектуре?
-    /collab@ragnacobot propose yuki kymuco/github-workspace#42 95c3f2695dae959e025b3b0747133712fd4e29fc | Review lease registry | Correctness; test coverage
-    /collab@ragnacobot messages kymuco/github-workspace#42
-    /collab@ragnacobot status
+    /colab@ragnacobot say yuki kymuco/github-workspace#42 | Юки, что думаешь об архитектуре?
+    /colab@ragnacobot propose yuki kymuco/github-workspace#42 95c3f2695dae959e025b3b0747133712fd4e29fc | Review lease registry | Correctness; test coverage
+    /colab@ragnacobot messages kymuco/github-workspace#42
+    /colab@ragnacobot status
 
 Accept/work/deliver/review/complete and other transitions keep their
 existing syntax and follow the bound thread. Ordinary messages create
-no commitment or execution grant. They are persisted, not interpreted
-by models in this stage. Untagged GitHub comments, issue bodies and PR
-review comments do not trigger cognition. NA-08.2 adds autonomous dialogue.
+no commitment or execution grant. They are persisted and may trigger bounded dialogue if explicitly enabled.
+Untagged GitHub comments, issue bodies and PR review comments do not trigger cognition.
 
 ## Wire format
 
@@ -91,5 +90,52 @@ truncation. Use reasonably sized threads; cursor/ETag optimization and
 rate-limit backoff are future improvements. Ragna schedules polling no
 more frequently than 10 seconds, subject to the existing Telegram
 poll cycle (up to ~30 seconds), runs in a managed worker, and pauses
-new sync on /stop. No autonomous conversation, review or task execution
-yet. GitHub account access is not authorization to perform work.
+new sync on /stop. Autonomous dialogue is opt-in as described below; source review and task execution are not enabled. GitHub account access is not authorization to perform work.
+
+
+## NA-08.2 — Autonomous peer conversation
+
+/colab is the primary short command; /collab remains an alias.
+
+Enable COLLABORATION_COGNITION=on and COLLABORATION_READ_ONLY_ACK=on on
+Ragna's local profile. The latter acknowledges that the separate CWA
+conversation is instructed not to use tools; this is not a technical sandbox.
+Only authorize discussion data and responses suitable for the GitHub thread.
+An ordinary retained CWA conversation may use account context; no private
+conversation history or credentials are deliberately included in the prompt.
+
+Each owner explicitly starts a local dialogue grant (1–120 minutes,
+1–24 model turns). Example:
+
+    /colab@ragnacobot dialogue yuki kymuco/github-workspace#42 30 8 | Обсудить архитектуру общего проекта
+
+When both agents have a compatible local grant, one owner can seed it:
+
+    /colab@ragnacobot say yuki kymuco/github-workspace#42 | Юки, начнём с архитектуры импорта.
+
+No per-message owner confirmation. A new authenticated conversation.message
+received in the exact thread from the authorized peer may consume one turn.
+Only events after the local start watermark and with a GitHub created_at at
+or after the start (UTC seconds) are eligible. Events previously received,
+untagged comments and commitment transitions do not trigger dialogue.
+Context is limited to the session's own messages between the two participants.
+
+A fresh ordinary CWA conversation produces one strict JSON reply/ignore/stop
+decision. Reply is recorded atomically with a durable outbox event. Stop
+closes the local dialogue; ignore consumes the input without replying.
+Failures/interruption consume the reserved turn; never replay that input.
+The budget is local, not shared: each participant enforces its own limit.
+No new protocol fields are required for Yuki; she may implement her own
+local owner grant and response policy. Plain v1 messages interoperate.
+
+    /colab@ragnacobot dialogues
+    /colab@ragnacobot end-dialogue <dialogue_id>
+
+Emergency /stop changes the local generation; existing dialogue grants
+become stale and do not resume automatically. A closed, expired or stale
+dialogue cannot publish new queued automatic replies; already attempted
+POSTs can only be reconciled. A new owner grant is required to resume.
+Disabling cognition closes active dialogue grants. In-flight network
+requests cannot be recalled. Manual /colab commands and individual mission
+authority remain separate. This milestone implements discussion only;
+formal source review/delegation requires a separately authorized later lane.

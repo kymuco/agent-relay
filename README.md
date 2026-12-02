@@ -2158,3 +2158,8 @@ or native work dispatch. Existing autonomous mission grants are unchanged.
 ### NA-08.1.1 — GitHub Collaboration Transport
 
 GitHub is the default coordination transport. See [GitHub collaboration](GITHUB_COLLABORATION.md) for setup, Issue/PR protocol, identity checks and ordinary messages. Use COLLABORATION_TRANSPORT=http for the original mailbox. No server required for GitHub mode; no autonomous model dispatch yet.
+
+
+### NA-08.2 — Autonomous GitHub peer dialogue
+
+Use `/colab` (legacy `/collab` alias). Opt in to bounded owner-started dialogue with `COLLABORATION_COGNITION=on` and `COLLABORATION_READ_ONLY_ACK=on`. See [GitHub collaboration](GITHUB_COLLABORATION.md). No automatic work or commitment execution.

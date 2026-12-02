@@ -98,14 +98,14 @@ In the existing named AgentRelay profile, add:
 For same-machine testing URL http://127.0.0.1:8765 works.
 Explicit mission owners (MISSION_ALLOWED_USER_IDS) may use:
 
-    /collab@ragnacobot propose yuki kymuco/github-workspace 95c3f2695dae959e025b3b0747133712fd4e29fc | Review lease registry | Correctness; test coverage
-    /collab@ragnacobot status
-    /collab@ragnacobot show <commitment_id>
-    /collab@ragnacobot accept <commitment_id>
-    /collab@ragnacobot work <commitment_id>
-    /collab@ragnacobot deliver <commitment_id> <summary>
-    /collab@ragnacobot review <commitment_id> accept <summary>
-    /collab@ragnacobot complete <commitment_id>
+    /colab@ragnacobot propose yuki kymuco/github-workspace 95c3f2695dae959e025b3b0747133712fd4e29fc | Review lease registry | Correctness; test coverage
+    /colab@ragnacobot status
+    /colab@ragnacobot show <commitment_id>
+    /colab@ragnacobot accept <commitment_id>
+    /colab@ragnacobot work <commitment_id>
+    /colab@ragnacobot deliver <commitment_id> <summary>
+    /colab@ragnacobot review <commitment_id> accept <summary>
+    /colab@ragnacobot complete <commitment_id>
 
 Use reject/block/cancel with ID and summary as allowed by state.
 Review with revise requests another round. AgentRelay polls mailbox in a
@@ -124,3 +124,6 @@ read-only review cognition and explicit local authorization to execute it.
 ## GitHub transport (NA-08.1.1)
 
 GitHub is now primary; see [GitHub Collaboration Transport](GITHUB_COLLABORATION.md). The above mailbox remains supported with COLLABORATION_TRANSPORT=http. The envelope also supports conversation.message as defined in the GitHub specification.
+
+
+The short `/colab` command is primary (legacy `/collab` alias). Autonomous GitHub discussion in NA-08.2 uses the same v1 conversation.message wire format; see GITHUB_COLLABORATION.md.
