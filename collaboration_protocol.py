@@ -179,7 +179,7 @@ def manifest_digest(m):
 
 def validate_manifest(m):
     fields={"schema","mission_id","initiator","participant","repository","thread","goal","criteria","created_at","deadline","turns"}
-    if not isinstance(m,dict) or set(m) not in (fields,fields|{"work_paths"}):
+    if not isinstance(m,dict) or set(m) not in (fields,fields|{"work_paths"},fields|{"work_paths","base"}):
         raise ProtocolError("manifest_fields")
     if (m["schema"]!=MANIFEST_SCHEMA or not matches(m["mission_id"],ID_RE)
             or not matches(m["initiator"],AGENT_RE) or not matches(m["participant"],AGENT_RE)
@@ -195,6 +195,8 @@ def validate_manifest(m):
         from collaboration_tasks import valid_paths
         if not valid_paths(m["work_paths"],16):
             raise ProtocolError("manifest_work_paths")
+    if "base" in m and not valid_base(m["base"]):
+        raise ProtocolError("manifest_base")
     return m
 
 
@@ -242,3 +244,9 @@ def shared_event(kind,m):
         collaboration_id=m["mission_id"],commitment_id=None,previous_event_id=None,
         sender=m["initiator"] if offer else m["participant"],
         recipient=m["participant"] if offer else m["initiator"],payload=payload))
+
+
+def valid_base(value):
+    return (isinstance(value,dict) and set(value)=={"ref","sha"}
+            and isinstance(value["ref"],str) and re.fullmatch(r"refs/heads/[A-Za-z0-9_./-]{1,180}",value["ref"])
+            and ".." not in value["ref"] and matches(value["sha"],SHA_RE))

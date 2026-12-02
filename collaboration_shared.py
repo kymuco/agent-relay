@@ -85,7 +85,7 @@ def attach(db,store,m,*,role,owner,generation,now,baseline,origin=None):
     return sid
 
 
-def start(dialogues,peer,thread,minutes,turns,goal,criteria,*,owner,generation,message_id,work_paths=None):
+def start(dialogues,peer,thread,minutes,turns,goal,criteria,*,owner,generation,message_id,work_paths=None,base=None):
     store=dialogues.store
     if (peer not in store.peers or thread not in store.threads or type(owner) is not int or owner<=0
             or type(message_id) is not int or message_id<=0 or type(generation) is not int or generation<0
@@ -97,6 +97,8 @@ def start(dialogues,peer,thread,minutes,turns,goal,criteria,*,owner,generation,m
         created_at=now,deadline=now+minutes*60,turns=turns)
     if work_paths is not None:
         m["work_paths"]=work_paths
+    if base is not None:
+        m["base"]=base
     validate_manifest(m)
     with closing(store.connect()) as db,db:
         db.execute("BEGIN IMMEDIATE")
@@ -204,12 +206,13 @@ def publishable(db,eid,now,generation):
     return row is None or (row[0] in ("active","exhausted") and row[1]>now and row[2]==generation)
 
 
-def command(dialogues,verb,arg,*,owner,generation,message_id,work_enabled=False):
+def command(dialogues,verb,arg,*,owner,generation,message_id,work_enabled=False,base=None):
     if verb=="shared-status":
         rows,seen=status(dialogues,generation)
         from collaboration_tasks import status as plan_status
+        from collaboration_integration import status as integration_status
         return "\n".join([f'{x["id"]} · {x["role"]} · {x["state"]} · {x["used"]}/{x["turns"]}\nManifest: {x["digest"]}'
-                          for x in rows]+["Admission: "+str(seen),plan_status(dialogues)])[:3700]
+                          for x in rows]+["Admission: "+str(seen),plan_status(dialogues),integration_status(dialogues)])[:3700]
     work_paths=None
     if verb=="shared":
         parts=arg.split("|")
@@ -238,5 +241,5 @@ def command(dialogues,verb,arg,*,owner,generation,message_id,work_enabled=False)
             work_paths=data["work_paths"]
             if not valid_paths(work_paths,16):
                 raise ProtocolError("manifest_work_paths")
-    m=start(dialogues,peer,thread,minutes,turns,goal,criteria,owner=owner,generation=generation,message_id=message_id,work_paths=work_paths)
+    m=start(dialogues,peer,thread,minutes,turns,goal,criteria,owner=owner,generation=generation,message_id=message_id,work_paths=work_paths,base=base)
     return "Shared Mission · "+m["mission_id"]+"\nManifest: "+manifest_digest(m)+"\nПредложение сохранено. "+("Разработка только после согласования плана и локального допуска." if work_paths else "Только планирование.")

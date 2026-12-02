@@ -264,3 +264,42 @@ Terminal local status and exact integration head, if available, are
 published as shared.task.result while the session remains live. Peer
 results are claims, not independent verification. No PR creation, merge,
 common base synchronization, final integration or shared completion yet.
+
+
+## NA-08.6 — independent PR review and isolated integration
+
+Both owners opt in using COLLABORATION_SHARED_INTEGRATION=on in addition
+to shared work. The local PAT now needs repository Contents write and Pull
+requests write, in addition to issue comments. Use a dedicated shared
+repository and least privilege; GitHub token rights are not a sandbox.
+
+The same shared-work command now captures the exact remote default ref/SHA
+as an immutable base in the manifest. Both local missions pin this SHA
+even if the default branch moves; older manifests without base keep their
+old behavior. A pinned manifest requires the integration opt-in on both
+sides for task admission. Disabling the opt-in invalidates pinned native
+missions. Terminal results carry branch and Host completion digest;
+a peer's completion digest is a claim, not independent proof.
+
+After both tasks report completed, each Host independently reads the full
+bounded single-parent commit lineage and complete Git trees from the pinned
+base, rejects out-of-scope or nonregular file changes and checks current
+branch HEAD. The initiator creates agentrelay/shared-base-<shared_id> at
+the exact pinned base. Each participant opens one PR from its own task
+branch to this base ref. No PR to the default branch. Each agent uses a
+fresh CWA conversation to review its peer's exact before/after UTF-8 blobs
+(verified Git SHA-1; bounded attachment), including assigned tests, and
+publishes a COMMENT review tied to exact PR/head/base/manifest/plan.
+Reviews are semantic assessments, not observed test runs. A review
+requesting revision or unknown evidence blocks integration.
+
+Only the initiator, after both exact-head approvals are observed, combines
+disjoint Git leaf changes into an independently checked tree, creates a
+two-parent commit and creates agentrelay/shared-result-<shared_id> at that
+commit. No existing branch update or force push, no default-branch merge.
+PRs remain open against the immutable review base. The resulting branch is
+not yet a shared completion: integrated tests and original goal evaluation
+are NA-08.7. Automatic revision after negative review is not implemented.
+All remote mutations and model review are locally reserved before submission;
+ambiguous refs/PRs/reviews can reconcile by exact identity. Unknown tree or
+commit creation is blocked without replay. Check /colab shared-status.

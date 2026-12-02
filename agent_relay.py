@@ -222,6 +222,7 @@ class Config:
     collaboration_cognition_ack: bool = False
     collaboration_auto_join: bool = False
     collaboration_shared_work: bool = False
+    collaboration_shared_integration: bool = False
     collaboration_join_owner: int = 0
     collaboration_join_max_minutes: int = 120
     collaboration_join_max_turns: int = 12
@@ -418,6 +419,7 @@ class Config:
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
             collaboration_shared_work=os.getenv('COLLABORATION_SHARED_WORK','off').strip().lower()=='on',
+            collaboration_shared_integration=os.getenv('COLLABORATION_SHARED_INTEGRATION','off').strip().lower()=='on',
             collaboration_join_owner=int(os.getenv('COLLABORATION_JOIN_OWNER_ID','0') or '0'),
             collaboration_join_max_minutes=int(os.getenv('COLLABORATION_JOIN_MAX_MINUTES','120') or '120'),
             collaboration_join_max_turns=int(os.getenv('COLLABORATION_JOIN_MAX_TURNS','12') or '12'),
@@ -724,6 +726,8 @@ class AgentRelay:
         self._collaboration_next_poll = 0.0
         self.dialogues = None
         self._shared_join_policy = None
+        if config.collaboration_shared_integration and not config.collaboration_shared_work:
+            raise ValueError("Shared integration requires shared work")
         if config.collaboration_shared_work and (not config.collaboration_cognition_enabled or not config.mission_execution_enabled):
             raise ValueError('Shared work requires collaboration cognition and native mission execution')
         if config.collaboration_auto_join:
@@ -1764,7 +1768,8 @@ class AgentRelay:
         return MissionPolicy(self.config.mission_allowed_user_ids, projects,
                              self.config.chat_id, self.control.generation() if generation is None else generation,
                              execution_enabled=self.config.mission_execution_enabled is True,
-                             shared_work_enabled=self.config.collaboration_shared_work is True and self.config.collaboration_cognition_enabled is True)
+                             shared_work_enabled=self.config.collaboration_shared_work is True and self.config.collaboration_cognition_enabled is True,
+                             shared_integration_enabled=self.config.collaboration_shared_integration is True)
 
     def _handle_collaboration_command(self,message,*,expected_generation=None):
         raw=message.get("text")
@@ -1795,8 +1800,16 @@ class AgentRelay:
                 elif verb=="shared-status":
                     reply=shared_command(dialogues,verb,arg,owner=sender["id"],generation=generation,message_id=message["message_id"])
                 else:
+                    shared_base=None
+                    if verb=="shared-work" and self.config.collaboration_shared_integration:
+                        from collaboration_integration import observe_base
+                        prefix,_,_=arg.partition("|")
+                        pieces=prefix.split()
+                        if len(pieces)!=2 or pieces[1] not in store.threads:
+                            raise ProtocolError("shared_thread")
+                        shared_base=observe_base(self.collaboration_client,pieces[1])
                     reply=self.control.admit(generation,lambda:shared_command(dialogues,verb,arg,owner=sender["id"],
-                        generation=generation,message_id=message["message_id"],work_enabled=self.config.collaboration_shared_work))
+                        generation=generation,message_id=message["message_id"],work_enabled=self.config.collaboration_shared_work,base=shared_base))
                     if reply is None:
                         reply="Collaboration приостановлен."
             elif verb in ("dialogue","dialogues","end-dialogue","start","start-work"):
@@ -1886,7 +1899,7 @@ class AgentRelay:
             current=self.missions.latest(policy)
             if current and current["status"]=="active":
                 return
-            claim=claim_launch(dialogues,generation,policy.owners)
+            claim=claim_launch(dialogues,generation,policy.owners,integration_enabled=policy.shared_integration_enabled)
             if claim is None:
                 return
             origin=claim["origin"]
@@ -1959,9 +1972,15 @@ class AgentRelay:
                                       generation=generation,permitted=permitted,forbidden_ids=forbidden,
                                       development_enabled=self.config.mission_execution_enabled,
                                       owners=self.config.mission_allowed_user_ids,
-                                      shared_work_enabled=self.config.collaboration_shared_work)
+                                      shared_work_enabled=self.config.collaboration_shared_work,
+                                      shared_integration_enabled=self.config.collaboration_shared_integration)
                     self._tick_colab_native_bridge(dialogues,generation)
                     self._tick_shared_work(dialogues,generation)
+                    if self.config.collaboration_shared_integration and permitted():
+                        from collaboration_integration import tick
+                        tick(dialogues,self.collaboration_client,generation,self.config.mission_allowed_user_ids,
+                             permitted=permitted,send=self._cwa_send,cwa_client=self._collaboration_cwa_client,
+                             forbidden_ids=forbidden)
                 if events and self._run_permitted(generation):
                     lines=["Collaboration · received (no execution)"]+[
                         f'{e["sender"]} · {e["type"]} · {e["commitment_id"] or e["event_id"]}' for e in events]
@@ -2949,7 +2968,11 @@ class AgentRelay:
                 current = self.missions.latest(self._mission_policy(generation))
                 if current and current.get('base_required') is True:
                     stage = 'mission base pin'
-                    base_ref,base_sha = remote_default_base(self.work_projects[project],repo)
+                    shared_base=(current.get("shared_origin") or {}).get("base")
+                    if shared_base:
+                        base_ref,base_sha=shared_base["ref"],shared_base["sha"]
+                    else:
+                        base_ref,base_sha = remote_default_base(self.work_projects[project],repo)
                     base_identity = read_commit_identity(repo,base_sha,permitted=permitted)
                     if not base_identity or base_identity.get('sha') != base_sha:
                         raise ValueError('Pinned base metadata unavailable')

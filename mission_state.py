@@ -64,6 +64,7 @@ class MissionPolicy:
     generation: int
     execution_enabled: bool = False
     shared_work_enabled: bool = False
+    shared_integration_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -229,6 +230,8 @@ class MissionStore:
             reason = "owner_or_chat_changed"
         elif policy.projects.get(grant["project"]) != grant["repository"]:
             reason = "project_scope_changed"
+        elif (grant.get("shared_origin") or {}).get("base") and not policy.shared_integration_enabled:
+            reason = "shared_integration_disabled"
         elif grant.get("shared_origin") is not None and not policy.shared_work_enabled:
             reason = "shared_work_disabled"
         elif grant.get("execution_grant") is True and not policy.execution_enabled:
@@ -268,7 +271,8 @@ class MissionStore:
         if shared_origin is not None:
             from collaboration_tasks import valid_origin
             if (not policy.shared_work_enabled or not valid_origin(shared_origin) or message_id is not None
-                    or not autonomous or not auto_evidence):
+                    or not autonomous or not auto_evidence
+                    or ("base" in shared_origin and not policy.shared_integration_enabled)):
                 raise MissionRejected("shared_origin_denied")
         elif type(message_id) is not int or not 0<message_id<(1<<62):
             raise MissionRejected("owner_not_allowed")
@@ -2036,6 +2040,9 @@ class MissionStore:
                 return False
             grant = json.loads(row[0])
             if grant.get("base_required") is not True or grant.get("integration_branch") != row[1]:
+                return False
+            shared_base=(grant.get("shared_origin") or {}).get("base")
+            if shared_base is not None and shared_base!={"ref":base_ref,"sha":base_sha}:
                 return False
             return db.execute("""INSERT OR IGNORE INTO mission_base VALUES (?,?,?,?,?,?)""",
                 (mission_id,work_id,base_ref,base_sha,base_tree,now)).rowcount == 1

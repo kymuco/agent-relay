@@ -36,10 +36,10 @@ def dialogue_command(dialogues,verb,arg,*,owner,generation,message_id=None,work_
     return f"Dialogue · {sid} · active\nОжидаю новое сообщение {peer} в {thread}. Бюджет: {turns} ответов / {minutes} мин. Только обсуждение."
 
 
-def run_dialogue_once(dialogues,control,client,send,*,generation,permitted,forbidden_ids=(),development_enabled=False,owners=None,shared_work_enabled=False):
+def run_dialogue_once(dialogues,control,client,send,*,generation,permitted,forbidden_ids=(),development_enabled=False,owners=None,shared_work_enabled=False,shared_integration_enabled=False):
     if not permitted():
         return False
-    claim=control.admit(generation,lambda:dialogues.claim(generation,development_enabled=development_enabled,owners=owners,shared_work_enabled=shared_work_enabled))
+    claim=control.admit(generation,lambda:dialogues.claim(generation,development_enabled=development_enabled,owners=owners,shared_work_enabled=shared_work_enabled,shared_integration_enabled=shared_integration_enabled))
     if claim is None:
         return False
     if not permitted():

@@ -51,7 +51,10 @@ def validate_event(e):
     fields={"repository","thread","manifest_sha256","plan_id","plan_sha256"}
     extra={"shared.plan.proposed":{"plan"},"shared.plan.accepted":set(),
            "shared.plan.rejected":{"reason"},"shared.task.result":{"mission_id","status","head_sha"}}[e["type"]]
-    if (set(p)!=fields|extra or not matches(p["repository"],REPO_RE)
+    allowed=[fields|extra]
+    if e["type"]=="shared.task.result":
+        allowed.append(fields|extra|{"branch","completion_sha256"})
+    if (set(p) not in allowed or not matches(p["repository"],REPO_RE)
             or not matches(p["thread"],THREAD_RE) or p["thread"].rsplit("#",1)[0]!=p["repository"]
             or not matches(p["manifest_sha256"],DIGEST_RE) or not matches(p["plan_id"],ID_RE)
             or not matches(p["plan_sha256"],DIGEST_RE)):
@@ -66,9 +69,17 @@ def validate_event(e):
             or p["status"] not in ("completed","expired","revoked","invalidated")
             or (p["head_sha"] is not None and not matches(p["head_sha"],SHA_RE))):
         raise ProtocolError("task_result")
+    if e["type"]=="shared.task.result" and "branch" in p:
+        if ((p["branch"] is not None and not valid_task_branch(p["branch"],p["mission_id"]))
+                or (p["completion_sha256"] is not None and not matches(p["completion_sha256"],DIGEST_RE))):
+            raise ProtocolError("task_result_identity")
     if len(encode(e))>MAX_EVENT_BYTES:
         raise ProtocolError("event_size")
     return e
+
+
+def valid_task_branch(branch,mid):
+    return isinstance(branch,str) and re.fullmatch(r"agentrelay/bot-[0-9]+/mission-"+re.escape(mid),branch) is not None
 
 
 def event(kind,m,plan,sender,extra=None):
@@ -191,8 +202,11 @@ def admit(dialogues,generation,owners):
 
 def origin_for(m,plan,agent):
     task=next(t for t in plan["tasks"] if t["agent"]==agent)
-    return dict(shared_id=m["mission_id"],manifest_sha256=manifest_digest(m),plan_id=plan["plan_id"],
+    origin=dict(shared_id=m["mission_id"],manifest_sha256=manifest_digest(m),plan_id=plan["plan_id"],
                 plan_sha256=manifest_digest(plan),actor=agent,paths=task["paths"],deadline=m["deadline"])
+    if "base" in m:
+        origin["base"]=m["base"]
+    return origin
 
 
 def native_goal(task):
@@ -200,14 +214,17 @@ def native_goal(task):
 
 
 def valid_origin(origin):
-    return (isinstance(origin,dict) and set(origin)=={"shared_id","manifest_sha256","plan_id","plan_sha256","actor","paths","deadline"}
+    from collaboration_protocol import valid_base
+    fields={"shared_id","manifest_sha256","plan_id","plan_sha256","actor","paths","deadline"}
+    return (isinstance(origin,dict) and set(origin) in (fields,fields|{"base"})
+            and ("base" not in origin or valid_base(origin["base"]))
             and matches(origin["shared_id"],ID_RE) and matches(origin["plan_id"],ID_RE)
             and matches(origin["manifest_sha256"],DIGEST_RE) and matches(origin["plan_sha256"],DIGEST_RE)
             and matches(origin["actor"],AGENT_RE) and valid_paths(origin["paths"],4)
             and type(origin["deadline"]) is int and origin["deadline"]>0)
 
 
-def claim_launch(dialogues,generation,owners):
+def claim_launch(dialogues,generation,owners,*,integration_enabled=False):
     now=int(dialogues.clock())
     with closing(dialogues.store.connect()) as db,db:
         db.execute("BEGIN IMMEDIATE")
@@ -222,7 +239,7 @@ def claim_launch(dialogues,generation,owners):
             if role=="participant" and db.execute("SELECT sent FROM events WHERE event_id=? AND direction='out'",(decision,)).fetchone()!=(1,):
                 continue
             plan,m=decode(raw),decode(mraw)
-            if thread not in dialogues.store.threads or not fits(m,plan):
+            if thread not in dialogues.store.threads or not fits(m,plan) or ("base" in m and not integration_enabled):
                 continue
             task=next(t for t in plan["tasks"] if t["agent"]==dialogues.store.agent)
             db.execute("UPDATE shared_plans SET launch='claimed' WHERE id=?",(pid,))
@@ -258,6 +275,8 @@ def observe(dialogues,lookup,generation,owners):
                 continue
             result=dict(mission_id=mission["mission_id"],status=status,
                         head_sha=(mission.get("integration") or {}).get("head_sha"))
+            if "base" in m:
+                result.update(branch=mission.get("integration_branch"),completion_sha256=(mission.get("completion") or {}).get("completion_sha256"))
             if db.execute("UPDATE shared_plans SET result=? WHERE id=? AND result IS NULL",(encode(result),pid)).rowcount:
                 if gen==generation and state in ("active","exhausted") and owner in owners and dialogues.clock()<deadline:
                     store._apply(db,event("shared.task.result",m,plan,store.agent,result),"out",m["thread"])
