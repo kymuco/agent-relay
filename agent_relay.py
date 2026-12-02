@@ -215,6 +215,9 @@ class Config:
     collaboration_token: str = field(default='', repr=False)
     collaboration_peers: tuple[str,...] = ()
     collaboration_repositories: tuple[str,...] = ()
+    collaboration_transport: str = 'github'
+    collaboration_threads: tuple[str,...] = ()
+    collaboration_github_accounts: str = ''
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -401,6 +404,9 @@ class Config:
             collaboration_token=os.getenv('COLLABORATION_TOKEN','').strip(),
             collaboration_peers=tuple(x.strip() for x in os.getenv('COLLABORATION_PEERS','').split(',') if x.strip()),
             collaboration_repositories=tuple(x.strip() for x in os.getenv('COLLABORATION_REPOSITORIES','').split(',') if x.strip()),
+            collaboration_transport=os.getenv('COLLABORATION_TRANSPORT','github').strip().lower(),
+            collaboration_threads=tuple(x.strip() for x in os.getenv('COLLABORATION_GITHUB_THREADS','').split(',') if x.strip()),
+            collaboration_github_accounts=os.getenv('COLLABORATION_GITHUB_ACCOUNTS','').strip(),
         ))
 
 
@@ -701,14 +707,28 @@ class AgentRelay:
         self._mission_thread = None
         self.collaboration = None
         self._collaboration_thread = None
+        self._collaboration_next_poll = 0.0
         if config.collaboration_enabled:
             from collaboration_state import CollaborationStore
             from collaboration_transport import MailboxClient
             if not config.agent_profile or not config.mission_allowed_user_ids:
                 raise ValueError('Collaboration requires named profile and explicit mission owners')
-            self.collaboration_client = MailboxClient(config.collaboration_url,config.collaboration_token)
-            self.collaboration = CollaborationStore(profile_directory(config.agent_profile)/'collaboration.sqlite3',
-                config.collaboration_id,config.collaboration_peers,config.collaboration_repositories)
+            if config.collaboration_transport=='github':
+                from collaboration_github import GitHubDiscussion, parse_accounts
+                accounts=parse_accounts(config.collaboration_github_accounts)
+                if set(accounts)!={config.collaboration_id,*config.collaboration_peers} or not config.collaboration_threads:
+                    raise ValueError('GitHub collaboration requires exact account and thread allowlists')
+                self.collaboration_client=GitHubDiscussion(config.collaboration_token,config.collaboration_id,
+                    accounts,config.collaboration_threads)
+                self.collaboration=CollaborationStore(profile_directory(config.agent_profile)/'collaboration-github.sqlite3',
+                    config.collaboration_id,config.collaboration_peers,config.collaboration_repositories,
+                    threads=config.collaboration_threads)
+            elif config.collaboration_transport=='http':
+                self.collaboration_client = MailboxClient(config.collaboration_url,config.collaboration_token)
+                self.collaboration = CollaborationStore(profile_directory(config.agent_profile)/'collaboration.sqlite3',
+                    config.collaboration_id,config.collaboration_peers,config.collaboration_repositories)
+            else:
+                raise ValueError('Unsupported COLLABORATION_TRANSPORT')
         if self.missions is not None:
             self.missions.recover_cognition(enabled=config.mission_cognition_enabled)
             self.missions.recover_dispatch()
@@ -1726,7 +1746,7 @@ class AgentRelay:
         try:
             if store is None:
                 reply="Collaboration отключён."
-            elif verb in ("status","show","help"):
+            elif verb in ("status","show","help","messages"):
                 reply=command(store,verb,arg)
             else:
                 generation=self.control.generation() if expected_generation is None else expected_generation
@@ -1746,15 +1766,23 @@ class AgentRelay:
         thread=self._collaboration_thread
         if thread is not None and thread.is_alive():
             return
+        if time.monotonic()<self._collaboration_next_poll:
+            return
+        self._collaboration_next_poll=time.monotonic()+10
         generation=self.control.generation()
         def exchange():
             from collaboration_transport import sync_once
             try:
-                events=sync_once(store,self.collaboration_client,
-                                 permitted=lambda:self._run_permitted(generation))
+                if self.config.collaboration_transport=="github":
+                    from collaboration_github import sync_github
+                    sync=sync_github
+                else:
+                    sync=sync_once
+                events=sync(store,self.collaboration_client,
+                            permitted=lambda:self._run_permitted(generation))
                 if events and self._run_permitted(generation):
                     lines=["Collaboration · received (no execution)"]+[
-                        f'{e["sender"]} · {e["type"]} · {e["commitment_id"]}' for e in events]
+                        f'{e["sender"]} · {e["type"]} · {e["commitment_id"] or e["event_id"]}' for e in events]
                     self.api.call("sendMessage",{"chat_id":self.config.chat_id,"text":"\n".join(lines)[:3900]})
             except Exception as exc:
                 LOG.warning("Collaboration sync deferred (%s)",type(exc).__name__)

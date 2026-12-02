@@ -1,0 +1,206 @@
+"""GitHub issue/PR discussion transport for NA-08.1.1.
+
+No new issue, PR, code write, model invocation or execution grant. Only
+explicitly configured existing threads and authenticated account IDs.
+"""
+from __future__ import annotations
+
+import base64
+import html
+import re
+from urllib.request import Request, build_opener
+from collaboration_transport import NoRedirect
+from collaboration_protocol import (ProtocolError, AGENT_RE, matches, encode, decode,
+                                    validate, MAX_EVENT_BYTES)
+
+API="https://api.github.com"
+MARKER=re.compile(r"\n\n<!-- agentrelay-v1:([A-Za-z0-9_-]+={0,2}) -->\s*\Z")
+PAGE_SIZE=30
+MAX_PAGES=34
+MAX_RESPONSE_BYTES=8*1024*1024
+
+
+def render(event):
+    validate(event)
+    p=event["payload"]
+    if event["type"]=="conversation.message":
+        visible=p["text"]
+    elif event["type"]=="commitment.proposed":
+        visible=p["goal"]+"\n\nCommit: "+p["commit_sha"]+"\n\n"+"\n".join("- "+x for x in p["criteria"])
+    else:
+        visible=event["type"]+(" — "+p["summary"] if "summary" in p else "")
+    # The authoritative machine payload is not inferred from visible prose.
+    # Escape HTML, prevent accidental GitHub mentions and preserve Markdown.
+    visible=html.escape(visible,quote=False).replace("@","&#64;")
+    hidden=base64.urlsafe_b64encode(encode(event)).decode("ascii")
+    return f'**{event["sender"]} → {event["recipient"]}**\n\n{visible}\n\n<!-- agentrelay-v1:{hidden} -->'
+
+
+def extract(body):
+    if not isinstance(body,str) or len(body)>65536:
+        return None
+    m=MARKER.search(body)
+    if not m:
+        return None
+    try:
+        raw=base64.b64decode(m.group(1),altchars=b"-_",validate=True)
+        if len(raw)>MAX_EVENT_BYTES:
+            return None
+        return validate(decode(raw))
+    except (ValueError,UnicodeError,RecursionError):
+        return None
+
+
+def parse_accounts(raw):
+    result={}
+    if not isinstance(raw,str):
+        raise ProtocolError("github_accounts")
+    for pair in raw.split(","):
+        agent,sep,value=pair.strip().partition("=")
+        if not sep or not matches(agent,AGENT_RE) or agent in result or not re.fullmatch(r"[1-9][0-9]{0,18}",value):
+            raise ProtocolError("github_accounts")
+        result[agent]=int(value)
+    if len(set(result.values()))!=len(result):
+        raise ProtocolError("github_accounts")
+    return result
+
+
+class GitHubDiscussion:
+    def __init__(self,token,agent,accounts,threads):
+        if (not isinstance(token,str) or not 20<=len(token)<=256 or not token.isascii()
+                or any(ord(c)<=32 or ord(c)>=127 for c in token)
+                or agent not in accounts or not threads
+                or any(not matches(k,AGENT_RE) or type(v) is not int or v<=0 for k,v in accounts.items())
+                or len(set(accounts.values()))!=len(accounts)):
+            raise ProtocolError("github_configuration")
+        self.token=token
+        self.agent=agent
+        self.accounts=dict(accounts)
+        self.threads=tuple(sorted(threads))
+        if any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}#[1-9][0-9]{0,9}",t)
+               for t in self.threads):
+            raise ProtocolError("github_threads")
+        self.opener=build_opener(NoRedirect())
+        self.authenticated=False
+
+    def request(self,path,body=None):
+        req=Request(API+path,data=None if body is None else encode(body),headers={
+            "Authorization":"Bearer "+self.token,"Accept":"application/vnd.github+json",
+            "X-GitHub-Api-Version":"2022-11-28","Content-Type":"application/json",
+            "User-Agent":"AgentRelay-Collaboration"})
+        with self.opener.open(req,timeout=10) as response:
+            raw=response.read(MAX_RESPONSE_BYTES+1)
+            link=response.headers.get("Link","")
+        if len(raw)>MAX_RESPONSE_BYTES:
+            raise ProtocolError("github_response_size")
+        return decode(raw),link
+
+    def authenticate(self):
+        if not self.authenticated:
+            data,_=self.request("/user")
+            if not isinstance(data,dict) or type(data.get("id")) is not int or data["id"]!=self.accounts[self.agent]:
+                raise ProtocolError("github_identity_mismatch")
+            self.authenticated=True
+
+    def path(self,thread):
+        if thread not in self.threads:
+            raise ProtocolError("thread_denied")
+        repo,number=thread.rsplit("#",1)
+        return f"/repos/{repo}/issues/{number}/comments"
+
+    def comments(self,thread):
+        self.authenticate()
+        path=self.path(thread)
+        rows=[]
+        for page in range(1,MAX_PAGES+1):
+            data,link=self.request(f"{path}?per_page={PAGE_SIZE}&page={page}")
+            if not isinstance(data,list) or len(data)>PAGE_SIZE:
+                raise ProtocolError("github_comments_shape")
+            if any(not isinstance(c,dict) or type(c.get("id")) is not int for c in data):
+                raise ProtocolError("github_comment_identity")
+            rows.extend(data)
+            if 'rel="next"' not in link and len(data)<PAGE_SIZE:
+                break
+            if 'rel="next"' not in link:
+                # A full last page is followed by an empty page for completeness.
+                continue
+        else:
+            raise ProtocolError("github_thread_scan_limit")
+        # GitHub issue comments are ordered by ascending ID/creation. Repeated
+        # IDs from an unstable pagination window cause a fail-closed rescan.
+        ids=[c["id"] for c in rows]
+        if len(ids)!=len(set(ids)):
+            raise ProtocolError("github_unstable_scan")
+        return sorted(rows,key=lambda c:c["id"])
+
+    def event(self,comment):
+        event=extract(comment.get("body"))
+        user=comment.get("user")
+        if not event or not isinstance(user,dict) or type(user.get("id")) is not int:
+            return None
+        if self.accounts.get(event["sender"])!=user["id"]:
+            return None
+        return event
+
+    def post(self,thread,event):
+        self.authenticate()
+        if event["sender"]!=self.agent:
+            raise ProtocolError("github_sender")
+        data,_=self.request(self.path(thread),{"body":render(event)})
+        if not isinstance(data,dict) or self.event(data)!=event or type(data.get("id")) is not int:
+            raise ProtocolError("github_post_unconfirmed")
+
+
+def sync_github(store,client,*,permitted=lambda:True):
+    """Poll exact threads; reconcile an existing event before any new POST.
+
+    Durable local receipt is the ACK; GitHub has no remote ACK/delete step.
+    A claimed but unconfirmed POST is never blindly retried. Later scans can
+    reconcile it, otherwise owner intervention is required.
+    """
+    if not permitted():
+        return []
+    client.authenticate()
+    if (set(client.threads)!=store.threads or client.agent!=store.agent
+            or set(client.accounts)!={store.agent,*store.peers}):
+        raise ProtocolError("github_policy_mismatch")
+    applied=[]
+    pending=store.pending()
+    outgoing=pending[0] if pending else None
+    route=store.event_thread(outgoing["event_id"]) if outgoing else None
+    found=False
+    for thread in client.threads:
+        if not permitted():
+            return applied
+        for comment in client.comments(thread):
+            if not permitted():
+                return applied
+            event=client.event(comment)
+            if not event:
+                continue
+            if outgoing and event["event_id"]==outgoing["event_id"]:
+                if event!=outgoing or thread!=route:
+                    raise ProtocolError("github_outgoing_identity_conflict")
+                found=True
+            if event["recipient"]!=store.agent or event["sender"] not in store.peers:
+                continue
+            try:
+                outcome=store.receive(event,thread=thread)
+            except ProtocolError:
+                # An edited or transplanted already-recorded event cannot
+                # replace the durable original. Ignore the conflicting copy.
+                continue
+            if outcome=="applied":
+                applied.append(event)
+    if outgoing and permitted():
+        eid=outgoing["event_id"]
+        if route not in store.threads:
+            raise ProtocolError("github_route_unavailable")
+        if found:
+            store.mark_sent(eid)
+        elif store.claim_github_post(eid):
+            if not permitted():
+                return applied
+            client.post(route,outgoing)
+            store.mark_sent(eid)
+    return applied

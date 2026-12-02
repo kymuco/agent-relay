@@ -4,17 +4,22 @@ from __future__ import annotations
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+import re
 
 from collaboration_protocol import (ProtocolError, AGENT_RE, REPO_RE, matches, encode, decode,
-    validate, advance, proposal, make_event, MAX_BATCH)
+    validate, advance, proposal, make_event, message, MAX_BATCH)
 
 
 class CollaborationStore:
-    def __init__(self,path,agent,peers,repositories):
+    def __init__(self,path,agent,peers,repositories,*,threads=()):
         self.path=Path(path)
         self.agent=agent
         self.peers=frozenset(peers)
         self.repositories=frozenset(repositories)
+        self.threads=frozenset(threads)
+        if any(not isinstance(t,str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}#[1-9][0-9]{0,9}",t)
+               or t.rsplit("#",1)[0] not in self.repositories for t in self.threads):
+            raise ProtocolError("thread_policy")
         if (not matches(agent,AGENT_RE) or not self.peers or agent in self.peers
                 or any(not matches(p,AGENT_RE) for p in self.peers)
                 or not self.repositories or any(not matches(r,REPO_RE) for r in self.repositories)):
@@ -31,6 +36,9 @@ class CollaborationStore:
             db.execute("""CREATE TABLE IF NOT EXISTS events (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,event_id TEXT UNIQUE NOT NULL,
                 body BLOB NOT NULL,direction TEXT NOT NULL,outcome TEXT NOT NULL,sent INTEGER NOT NULL)""")
+            db.execute("CREATE TABLE IF NOT EXISTS event_routes (event_id TEXT PRIMARY KEY, thread TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS commitment_routes (id TEXT PRIMARY KEY, thread TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS github_attempts (event_id TEXT PRIMARY KEY)")
 
     def connect(self):
         db=sqlite3.connect(self.path,timeout=2)
@@ -50,12 +58,13 @@ class CollaborationStore:
         with closing(self.connect()) as db:
             return [decode(r[0]) for r in db.execute("SELECT body FROM commitments ORDER BY rowid DESC LIMIT 20")]
 
-    def _apply(self,db,event,direction):
+    def _apply(self,db,event,direction,thread=None):
         validate(event)
         body=encode(event)
         old=db.execute("SELECT body,direction,outcome FROM events WHERE event_id=?",(event["event_id"],)).fetchone()
         if old:
-            if old[:2]!=(body,direction):
+            saved=db.execute("SELECT thread FROM event_routes WHERE event_id=?",(event["event_id"],)).fetchone()
+            if old[:2]!=(body,direction) or (saved[0] if saved else None)!=thread:
                 raise ProtocolError("event_id_conflict")
             return "duplicate"
         local,peer=(event["sender"],event["recipient"]) if direction=="out" else (event["recipient"],event["sender"])
@@ -67,23 +76,44 @@ class CollaborationStore:
             repo=(current["proposal"]["repository"] if current else event["payload"].get("repository"))
             if repo not in self.repositories:
                 raise ProtocolError("repository_denied")
-            new=advance(current,event)
+            if self.threads:
+                if thread not in self.threads or thread.rsplit("#",1)[0]!=repo:
+                    raise ProtocolError("thread_denied")
+                if current:
+                    bound=db.execute("SELECT thread FROM commitment_routes WHERE id=?",(event["commitment_id"],)).fetchone()
+                    if bound!=(thread,):
+                        raise ProtocolError("thread_mismatch")
+            elif thread is not None:
+                raise ProtocolError("thread_unexpected")
+            new=None if event["type"]=="conversation.message" else advance(current,event)
         except ProtocolError as exc:
             if direction=="out":
                 raise
             outcome="rejected:"+str(exc)
         else:
-            db.execute("INSERT INTO commitments VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
-                       (event["commitment_id"],encode(new)))
+            if new is not None:
+                db.execute("INSERT INTO commitments VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                           (event["commitment_id"],encode(new)))
+                if thread and current is None:
+                    db.execute("INSERT INTO commitment_routes VALUES (?,?)",(event["commitment_id"],thread))
         db.execute("INSERT INTO events(event_id,body,direction,outcome,sent) VALUES (?,?,?,?,?)",
                    (event["event_id"],body,direction,outcome,int(direction=="in")))
+        if thread is not None:
+            db.execute("INSERT INTO event_routes VALUES (?,?)",(event["event_id"],thread))
         return outcome
 
-    def propose(self,peer,repository,sha,goal,criteria):
+    def propose(self,peer,repository,sha,goal,criteria,*,thread=None):
         event=proposal(self.agent,peer,repository,sha,goal,criteria)
         with closing(self.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
-            self._apply(db,event,"out")
+            self._apply(db,event,"out",thread)
+        return event
+
+    def say(self,peer,repository,text,*,thread=None):
+        event=message(self.agent,peer,repository,text)
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self._apply(db,event,"out",thread)
         return event
 
     def transition(self,cid,kind,payload=None):
@@ -95,13 +125,14 @@ class CollaborationStore:
             peer=c["performer"] if c["proposer"]==self.agent else c["proposer"]
             event=make_event(kind,self.agent,peer,collaboration_id=c["collaboration_id"],
                 commitment_id=cid,previous=c["last_event_id"],payload=payload)
-            self._apply(db,event,"out")
+            route=db.execute("SELECT thread FROM commitment_routes WHERE id=?",(cid,)).fetchone()
+            self._apply(db,event,"out",route[0] if route else None)
         return event
 
-    def receive(self,event):
+    def receive(self,event,*,thread=None):
         with closing(self.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
-            return self._apply(db,event,"in")
+            return self._apply(db,event,"in",thread)
 
     def pending(self):
         with closing(self.connect()) as db:
@@ -111,3 +142,31 @@ class CollaborationStore:
     def mark_sent(self,event_id):
         with closing(self.connect()) as db,db:
             db.execute("UPDATE events SET sent=1 WHERE event_id=? AND direction='out'",(event_id,))
+
+
+    def event_thread(self,eid):
+        with closing(self.connect()) as db:
+            row=db.execute("SELECT thread FROM event_routes WHERE event_id=?",(eid,)).fetchone()
+            return row[0] if row else None
+
+    def claim_github_post(self,eid):
+        """Durable pre-POST reservation: never replay an ambiguous request."""
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM events WHERE event_id=? AND direction='out' AND sent=0",(eid,)).fetchone():
+                return False
+            return db.execute("INSERT OR IGNORE INTO github_attempts VALUES (?)",(eid,)).rowcount==1
+
+    def delivery_status(self):
+        with closing(self.connect()) as db:
+            return dict(pending=db.execute("SELECT count(*) FROM events WHERE direction='out' AND sent=0").fetchone()[0],
+                reconciliation_required=db.execute("""SELECT count(*) FROM events e JOIN github_attempts a
+                    ON e.event_id=a.event_id WHERE e.sent=0""").fetchone()[0])
+
+    def messages(self,thread):
+        if thread not in self.threads:
+            raise ProtocolError("thread_denied")
+        with closing(self.connect()) as db:
+            rows=db.execute("""SELECT e.body FROM events e JOIN event_routes r ON e.event_id=r.event_id
+                WHERE r.thread=? AND e.outcome='applied' ORDER BY e.seq DESC LIMIT 100""",(thread,)).fetchall()
+        return [e for e in (decode(row[0]) for row in reversed(rows)) if e["type"]=="conversation.message"][-10:]

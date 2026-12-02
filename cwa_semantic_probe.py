@@ -35,7 +35,10 @@ class ProbeBlocked(ValueError):
 
 def open_read_only(path):
     path = Path(path)
-    if not path.is_file() or path.is_symlink() or path.resolve() != path.absolute():
+    # Windows resolves short/long names and junctions in temporary paths.
+    # The final file must not be a symlink; resolve the existing file for the
+    # read-only URI without comparing lexical aliases of its parent directory.
+    if not path.is_file() or path.is_symlink():
         raise ProbeBlocked("database_unavailable")
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
     try:

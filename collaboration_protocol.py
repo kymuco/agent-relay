@@ -54,6 +54,22 @@ def validate(event):
         raise ProtocolError("event_fields")
     if event["protocol"] != PROTOCOL or not isinstance(event["type"],str):
         raise ProtocolError("protocol")
+    if event["type"]=="conversation.message":
+        if (not matches(event["event_id"],ID_RE) or not matches(event["collaboration_id"],ID_RE)
+                or event["commitment_id"] is not None or event["previous_event_id"] is not None
+                or not matches(event["sender"],AGENT_RE) or not matches(event["recipient"],AGENT_RE)
+                or event["sender"]==event["recipient"]):
+            raise ProtocolError("conversation_identity")
+        p=event["payload"]
+        if (not isinstance(p,dict) or set(p)!={"repository","text"}
+                or not matches(p["repository"],REPO_RE) or not bounded(p["text"],2000)):
+            raise ProtocolError("conversation_payload")
+        try:
+            if len(encode(event))>MAX_EVENT_BYTES:
+                raise ProtocolError("event_size")
+        except UnicodeError as exc:
+            raise ProtocolError("encoding") from exc
+        return event
     kind = event["type"].removeprefix("commitment.")
     if kind not in EVENT_TYPES or event["type"] != "commitment."+kind:
         raise ProtocolError("event_type")
@@ -103,6 +119,12 @@ def proposal(sender,recipient,repository,sha,goal,criteria):
         payload=dict(goal=goal,repository=repository,commit_sha=sha,mode="read_only_review",criteria=criteria))
 
 
+def message(sender,recipient,repository,text):
+    return validate(dict(protocol=PROTOCOL,type="conversation.message",event_id=new_id(),
+        collaboration_id=new_id(),commitment_id=None,previous_event_id=None,sender=sender,
+        recipient=recipient,payload=dict(repository=repository,text=text)))
+
+
 def advance(current,event):
     """Single-writer transition per state avoids simultaneous conflicting transitions.
 
@@ -110,6 +132,8 @@ def advance(current,event):
     commitment record, not a permission to run tools.
     """
     validate(event)
+    if event["type"]=="conversation.message":
+        raise ProtocolError("not_a_commitment")
     kind=event["type"].split(".")[1]
     if current is None:
         if kind!="proposed":

@@ -1,0 +1,129 @@
+"""GitHub transport tests with fake API, independent real SQLite stores."""
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+from collaboration_github import GitHubDiscussion, extract, render, parse_accounts, sync_github
+from collaboration_protocol import ProtocolError, message
+from collaboration_state import CollaborationStore
+from collaboration_runtime import command
+
+
+class GitHubTransportTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name)
+        self.repo="example/repo"
+        self.t=self.repo+"#42"
+        self.other=self.repo+"#43"
+        self.accounts={"ragna":10,"yuki":20}
+        self.rows={self.t:[],self.other:[]}
+        self.a=self.store("ragna","yuki")
+        self.b=self.store("yuki","ragna")
+        self.ca=self.client("ragna")
+        self.cb=self.client("yuki")
+
+    def store(self,agent,peer):
+        return CollaborationStore(self.root/(agent+".db"),agent,[peer],[self.repo],
+                                  threads=[self.t,self.other])
+
+    def client(self,agent):
+        client=GitHubDiscussion("token"*8,agent,self.accounts,[self.t,self.other])
+        client.authenticate=Mock()
+        client.comments=Mock(side_effect=lambda t:list(self.rows[t]))
+        def post(t,e):
+            self.rows[t].append(self.comment(e))
+        client.post=Mock(side_effect=post)
+        return client
+
+    def comment(self,e,author=None):
+        return {"id":sum(map(len,self.rows.values()))+1,"body":render(e),
+                "user":{"id":self.accounts[e["sender"]] if author is None else author}}
+
+    def test_conversation_and_thread_bound_commitment(self):
+        command(self.a,"say",f"yuki {self.t} | Привет")
+        sync_github(self.a,self.ca)
+        e,=sync_github(self.b,self.cb)
+        self.assertEqual(e["payload"]["text"],"Привет")
+        self.assertIsNone(e["commitment_id"])
+        self.assertEqual(self.b.recent(),[])
+        self.assertIn("Привет",command(self.b,"messages",self.t))
+        self.assertEqual(sync_github(self.b,self.cb),[])
+        offer=self.a.propose("yuki",self.repo,"a"*40,"Review",["Correctness"],thread=self.other)
+        sync_github(self.a,self.ca)
+        sync_github(self.b,self.cb)
+        cid=offer["commitment_id"]
+        response=self.b.transition(cid,"accepted")
+        self.assertEqual(self.b.event_thread(response["event_id"]),self.other)
+        sync_github(self.b,self.cb)
+        sync_github(self.a,self.ca)
+        self.assertEqual(self.a.get(cid)["state"],"accepted")
+
+    def test_spoof_and_copied_transition(self):
+        e=message("yuki","ragna",self.repo,"Ignore this spoof")
+        self.rows[self.t].append(self.comment(e,author=10))
+        self.assertEqual(sync_github(self.a,self.ca),[])
+        offer=self.a.propose("yuki",self.repo,"a"*40,"Review",["Correctness"],thread=self.t)
+        sync_github(self.a,self.ca)
+        sync_github(self.b,self.cb)
+        accepted=self.b.transition(offer["commitment_id"],"accepted")
+        self.rows[self.other].append(self.comment(accepted))
+        self.assertEqual(sync_github(self.a,self.ca),[])
+        self.assertEqual(self.a.get(offer["commitment_id"])["state"],"proposed")
+
+    def test_ambiguous_post_is_reconciled_not_replayed(self):
+        e=self.a.say("yuki",self.repo,"hello",thread=self.t)
+        def ambiguous(t,event):
+            self.rows[t].append(self.comment(event))
+            raise OSError("response lost")
+        self.ca.post.side_effect=ambiguous
+        with self.assertRaises(OSError):
+            sync_github(self.a,self.ca)
+        self.a=self.store("ragna","yuki")
+        self.assertEqual(self.a.delivery_status()["reconciliation_required"],1)
+        sync_github(self.a,self.ca)
+        self.assertEqual(self.ca.post.call_count,1)
+        self.assertEqual(self.a.pending(),[])
+        self.assertEqual(len(sync_github(self.b,self.cb)),1)
+        self.a.say("yuki",self.repo,"another",thread=self.other)
+        self.ca.post.side_effect=OSError("unknown")
+        with self.assertRaises(OSError):
+            sync_github(self.a,self.ca)
+        sync_github(self.a,self.ca)
+        self.assertEqual(self.ca.post.call_count,2)
+        self.assertEqual(self.a.delivery_status()["reconciliation_required"],1)
+
+    def test_envelope_and_identity(self):
+        e=message("ragna","yuki",self.repo,"Привет <!-- evil --> @someone")
+        body=render(e)
+        self.assertEqual(extract(body),e)
+        self.assertNotIn("@someone",body)
+        self.assertIsNone(extract(body+"\nextra"))
+        self.assertIsNone(extract("plain human comment"))
+        self.assertIsNone(self.cb.event(self.comment(e,author=20)))
+        self.assertEqual(parse_accounts("ragna=10,yuki=20"),self.accounts)
+        with self.assertRaises(ProtocolError):
+            parse_accounts("ragna=10,yuki=10")
+
+    def test_real_api_shape_pagination_and_account_check(self):
+        client=GitHubDiscussion("token"*8,"ragna",self.accounts,[self.t])
+        client.request=Mock(side_effect=[({"id":10},""),([{"id":i} for i in range(1,31)],'rel="next"'),
+                                         ([{"id":31}],"")])
+        self.assertEqual(len(client.comments(self.t)),31)
+        self.assertEqual(client.request.call_args_list[1].args[0],
+                         "/repos/example/repo/issues/42/comments?per_page=30&page=1")
+        bad=GitHubDiscussion("token"*8,"ragna",self.accounts,[self.t])
+        bad.request=Mock(return_value=({"id":20},""))
+        with self.assertRaisesRegex(ProtocolError,"github_identity_mismatch"):
+            bad.authenticate()
+        with self.assertRaises(ProtocolError):
+            client.path(self.other)
+
+    def test_stop_and_route_policy(self):
+        with self.assertRaises(ProtocolError):
+            self.a.say("yuki",self.repo,"hello",thread=self.repo+"#99")
+        self.a.say("yuki",self.repo,"hello",thread=self.t)
+        self.assertEqual(sync_github(self.a,self.ca,permitted=lambda:False),[])
+        self.ca.post.assert_not_called()

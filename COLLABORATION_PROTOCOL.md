@@ -119,3 +119,8 @@ using ID yuki, peer ragna, separate token and a locally authorized repository.
 The Python modules can also be reused directly. No dependency on Ragna's
 internal database, CWA, Telegram or model provider. NA-08.2 will add autonomous
 read-only review cognition and explicit local authorization to execute it.
+
+
+## GitHub transport (NA-08.1.1)
+
+GitHub is now primary; see [GitHub Collaboration Transport](GITHUB_COLLABORATION.md). The above mailbox remains supported with COLLABORATION_TRANSPORT=http. The envelope also supports conversation.message as defined in the GitHub specification.

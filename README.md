@@ -2153,3 +2153,8 @@ See [Collaboration Protocol v1](COLLABORATION_PROTOCOL.md) for the neutral
 HTTP mailbox, durable independent commitment stores, Ragna's owner-only
 commands and Yuki integration specification. Disabled by default; no model
 or native work dispatch. Existing autonomous mission grants are unchanged.
+
+
+### NA-08.1.1 — GitHub Collaboration Transport
+
+GitHub is the default coordination transport. See [GitHub collaboration](GITHUB_COLLABORATION.md) for setup, Issue/PR protocol, identity checks and ordinary messages. Use COLLABORATION_TRANSPORT=http for the original mailbox. No server required for GitHub mode; no autonomous model dispatch yet.

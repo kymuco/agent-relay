@@ -5,19 +5,39 @@ import json
 from collaboration_protocol import ProtocolError
 
 
+def target(store,value):
+    if store.threads:
+        if value not in store.threads:
+            raise ProtocolError("thread_denied")
+        return value.rsplit("#",1)[0],value
+    return value,None
+
+
 def command(store,verb,arg):
     if verb=="status":
-        return "\n".join(f'{c["commitment_id"]} · {c["proposer"]} → {c["performer"]} · {c["state"]}'
-                         for c in store.recent()) or "Нет обязательств."
+        status=store.delivery_status()
+        lines=[f"Outbox: {status['pending']} · reconciliation required: {status['reconciliation_required']}"]
+        lines.extend(f'{c["commitment_id"]} · {c["proposer"]} → {c["performer"]} · {c["state"]}' for c in store.recent())
+        return "\n".join(lines)
     if verb=="show":
         c=store.get(arg.strip())
         return json.dumps(c,ensure_ascii=False,indent=2)[:3700] if c else "Обязательство не найдено."
-    if verb=="propose":
+    if verb=="messages":
+        return "\n\n".join(e["sender"]+": "+e["payload"]["text"] for e in store.messages(arg.strip())) or "Нет сообщений."
+    if verb=="say":
+        prefix,sep,body=arg.partition("|")
+        if not sep or len(prefix.split())!=2:
+            raise ProtocolError("say_syntax")
+        peer,value=prefix.split()
+        repo,thread=target(store,value)
+        event=store.say(peer,repo,body.strip(),thread=thread)
+    elif verb=="propose":
         pieces=arg.split("|")
         if len(pieces)!=3 or len(pieces[0].split())!=3:
             raise ProtocolError("propose_syntax")
-        peer,repo,sha=pieces[0].split()
-        event=store.propose(peer,repo,sha,pieces[1].strip(),[x.strip() for x in pieces[2].split(";")])
+        peer,value,sha=pieces[0].split()
+        repo,thread=target(store,value)
+        event=store.propose(peer,repo,sha,pieces[1].strip(),[x.strip() for x in pieces[2].split(";")],thread=thread)
     elif verb in ("accept","reject","work","deliver","block","review","complete","cancel"):
         kind=dict(accept="accepted",reject="rejected",work="working",deliver="delivered",
                   block="blocked",review="reviewed",complete="completed",cancel="cancelled")[verb]
@@ -37,6 +57,8 @@ def command(store,verb,arg):
             payload={}
         event=store.transition(cid,kind,payload)
     else:
-        return ("propose <peer> <owner/repo> <sha> | <goal> | <criteria; criteria>\n"
+        return ("say <peer> <owner/repo#number> | <message>\n"
+                "messages <owner/repo#number>\n"
+                "propose <peer> <owner/repo[#number]> <sha> | <goal> | <criteria; criteria>\n"
                 "status · show <id> · accept/reject/work/deliver/block/review/complete/cancel <id> [details]")
-    return "Commitment · "+event["type"]+" · "+event["commitment_id"]+"\nСохранено в outbox. Доставка ожидается. Исполнение не разрешено."
+    return "Commitment · "+event["type"]+" · "+(event["commitment_id"] or event["event_id"])+"\nСохранено в outbox. Доставка ожидается. Исполнение не разрешено."
