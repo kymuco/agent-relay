@@ -32,7 +32,18 @@ def parse_action(text,capabilities):
         action=data.get("action")
         if not isinstance(action,str) or action not in capabilities:
             raise ProtocolError("capability_denied")
-        if action=="propose_review":
+        if action=="propose_task":
+            from collaboration_tasks import validate_plan
+            if set(data)!={"action","tasks"}:
+                raise ProtocolError("task_plan_format")
+            validate_plan({"plan_id":"0"*32,"tasks":data["tasks"]})
+        elif action in ("accept_task","counter_propose"):
+            from collaboration_protocol import ID_RE,DIGEST_RE
+            fields={"action","plan_id","plan_sha256"}|({"reason"} if action=="counter_propose" else set())
+            if (set(data)!=fields or not matches(data["plan_id"],ID_RE) or not matches(data["plan_sha256"],DIGEST_RE)
+                    or (action=="counter_propose" and not bounded(data["reason"],1000))):
+                raise ProtocolError("task_decision_format")
+        elif action=="propose_review":
             if (set(data)!={"action","commit_sha","goal","criteria"}
                     or not matches(data["commit_sha"],SHA_RE) or not bounded(data["goal"],1200)
                     or not isinstance(data["criteria"],list) or not 1<=len(data["criteria"])<=8

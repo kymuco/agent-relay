@@ -55,6 +55,9 @@ def validate(event):
         raise ProtocolError("event_fields")
     if event["protocol"] != PROTOCOL or not isinstance(event["type"],str):
         raise ProtocolError("protocol")
+    if event["type"].startswith("shared.plan.") or event["type"]=="shared.task.result":
+        from collaboration_tasks import validate_event
+        return validate_event(event)
     if event["type"] in ("shared.mission.offered","shared.mission.joined"):
         return validate_shared(event)
     if event["type"]=="conversation.message":
@@ -175,8 +178,8 @@ def manifest_digest(m):
 
 
 def validate_manifest(m):
-    if not isinstance(m,dict) or set(m)!={"schema","mission_id","initiator","participant",
-            "repository","thread","goal","criteria","created_at","deadline","turns"}:
+    fields={"schema","mission_id","initiator","participant","repository","thread","goal","criteria","created_at","deadline","turns"}
+    if not isinstance(m,dict) or set(m) not in (fields,fields|{"work_paths"}):
         raise ProtocolError("manifest_fields")
     if (m["schema"]!=MANIFEST_SCHEMA or not matches(m["mission_id"],ID_RE)
             or not matches(m["initiator"],AGENT_RE) or not matches(m["participant"],AGENT_RE)
@@ -188,6 +191,10 @@ def validate_manifest(m):
             or not 0<m["created_at"]<m["deadline"]<=m["created_at"]+7200
             or type(m["turns"]) is not int or not 1<=m["turns"]<=24):
         raise ProtocolError("manifest_scope")
+    if "work_paths" in m:
+        from collaboration_tasks import valid_paths
+        if not valid_paths(m["work_paths"],16):
+            raise ProtocolError("manifest_work_paths")
     return m
 
 

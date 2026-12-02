@@ -31,6 +31,12 @@ def render(event):
         visible="Shared mission: "+m["goal"]+"\n\n"+"\n".join("- "+x for x in m["criteria"])+"\n\nManifest SHA-256: "+p["manifest_sha256"]
     elif event["type"]=="shared.mission.joined":
         visible="Joined shared mission "+event["collaboration_id"]+" · manifest "+p["manifest_sha256"]
+    elif event["type"]=="shared.plan.proposed":
+        visible="Proposed division of work:\n\n"+"\n\n".join(t["agent"]+": "+t["goal"]+"\nFiles: "+", ".join(t["paths"]) for t in p["plan"]["tasks"])
+    elif event["type"].startswith("shared.plan."):
+        visible=event["type"]+" · "+p["plan_id"]+(" · "+p["reason"] if "reason" in p else "")
+    elif event["type"]=="shared.task.result":
+        visible="Local mission "+p["status"]+" · "+p["mission_id"]+(" · "+p["head_sha"] if p["head_sha"] else "")
     elif event["type"]=="commitment.proposed":
         visible=p["goal"]+"\n\nCommit: "+p["commit_sha"]+"\n\n"+"\n".join("- "+x for x in p["criteria"])
     else:

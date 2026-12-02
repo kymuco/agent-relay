@@ -90,6 +90,9 @@ class CollaborationStore:
                 bound_thread=(event["payload"]["manifest"]["thread"] if event["type"]=="shared.mission.offered" else event["payload"]["thread"])
                 if thread!=bound_thread:
                     raise ProtocolError("shared_thread_mismatch")
+            if event["type"].startswith("shared.plan.") or event["type"]=="shared.task.result":
+                if thread!=event["payload"]["thread"]:
+                    raise ProtocolError("shared_thread_mismatch")
             new=advance(current,event) if event["type"].startswith("commitment.") else None
         except ProtocolError as exc:
             if direction=="out":

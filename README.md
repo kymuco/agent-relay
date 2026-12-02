@@ -2173,3 +2173,8 @@ Use `/colab` (legacy `/collab` alias). Opt in to bounded owner-started dialogue 
 ### NA-08.4 — shared mission admission
 
 `/colab shared` and `/colab shared-manifest` offer one immutable planning goal. A separately configured peer may auto-join under local policy. Both start initiative automatically; no peer-triggered development authority. See GITHUB_COLLABORATION.md.
+
+
+### NA-08.5 — negotiated shared work
+
+`/colab shared-work` enables an explicitly scoped development manifest; independently opted-in agents negotiate a two-task plan and launch their existing native missions on separate branches. See GITHUB_COLLABORATION.md. No merge or shared completion.

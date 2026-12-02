@@ -59,6 +59,7 @@ def command(store,verb,arg):
     else:
         return ("shared <peer> <owner/repo#number> <minutes> <turns> | <goal> | <criteria; criteria>\n"
                 "shared-manifest <peer> <owner/repo#number> | <JSON> · shared-status\n"
+                "shared-work <peer> <owner/repo#number> | <JSON with work_paths>\n"
                 "start <peer> <owner/repo#number> <minutes> <turns> | <goal>\n"
                 "start-work <peer> <owner/repo#number> <minutes> <turns> <project> <decisions> <tasks> <workers> | <goal> | <criteria>\n"
                 "dialogue <peer> <owner/repo#number> <minutes> <turns> | <goal>\n"

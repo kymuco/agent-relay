@@ -63,6 +63,7 @@ class MissionPolicy:
     chat_id: int
     generation: int
     execution_enabled: bool = False
+    shared_work_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -228,6 +229,8 @@ class MissionStore:
             reason = "owner_or_chat_changed"
         elif policy.projects.get(grant["project"]) != grant["repository"]:
             reason = "project_scope_changed"
+        elif grant.get("shared_origin") is not None and not policy.shared_work_enabled:
+            reason = "shared_work_disabled"
         elif grant.get("execution_grant") is True and not policy.execution_enabled:
             reason = "execution_disabled"
         elif now < (renewal[0] if renewal else grant["created_at"]):
@@ -243,7 +246,7 @@ class MissionStore:
                admission_preview: bool = False, execution_grant: bool = False,
                arm_review: bool = False, integration: bool = False,
                format_recovery: bool = False, autonomous: bool = False,
-               auto_completion: bool = False, auto_evidence: bool = False) -> dict:
+               auto_completion: bool = False, auto_evidence: bool = False, shared_origin=None) -> dict:
         request.validate()
         if type(auto_evidence) is not bool or (auto_evidence and not auto_completion):
             raise MissionRejected("evidence_requires_auto_completion")
@@ -262,8 +265,14 @@ class MissionStore:
             raise MissionRejected("execution_not_enabled")
         if admission_preview and not arm_cognition:
             raise MissionRejected("preview_requires_cognition")
-        if (type(owner_user_id) is not int or owner_user_id not in policy.owners
-                or type(message_id) is not int or message_id <= 0):
+        if shared_origin is not None:
+            from collaboration_tasks import valid_origin
+            if (not policy.shared_work_enabled or not valid_origin(shared_origin) or message_id is not None
+                    or not autonomous or not auto_evidence):
+                raise MissionRejected("shared_origin_denied")
+        elif type(message_id) is not int or not 0<message_id<(1<<62):
+            raise MissionRejected("owner_not_allowed")
+        if type(owner_user_id) is not int or owner_user_id not in policy.owners:
             raise MissionRejected("owner_not_allowed")
         repository = policy.projects.get(request.project)
         if not repository:
@@ -273,6 +282,18 @@ class MissionStore:
             db.execute("BEGIN IMMEDIATE")
             self.journal._check_identity(db)
             self._refresh(db, policy, now)
+            if shared_origin is not None:
+                if now+request.minutes*60>shared_origin["deadline"]:
+                    raise MissionRejected("shared_deadline")
+                db.execute("""CREATE TABLE IF NOT EXISTS mission_shared_origins (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, origin TEXT UNIQUE NOT NULL, mission_id TEXT UNIQUE)""")
+                from collaboration_protocol import encode
+                origin_key=encode(shared_origin).decode("utf-8")
+                if db.execute("SELECT 1 FROM mission_shared_origins WHERE origin=?",(origin_key,)).fetchone():
+                    raise MissionRejected("shared_origin_used")
+                seq=db.execute("INSERT INTO mission_shared_origins(origin) VALUES (?)",(origin_key,)).lastrowid
+                # Internal source slot in a disjoint namespace; not a Telegram message ID.
+                message_id=(1<<62)+seq
             # A replay cannot create a new grant even after expiry or revocation.
             if (db.execute("SELECT 1 FROM missions WHERE chat_id=? AND message_id=?",
                           (policy.chat_id, message_id)).fetchone()
@@ -323,6 +344,9 @@ class MissionStore:
                 "execution_grant": execution_grant is True,
                 "format_recovery": format_recovery is True and arm_cognition is True,
             }
+            if shared_origin is not None:
+                grant["shared_origin"]=shared_origin
+                db.execute("UPDATE mission_shared_origins SET mission_id=? WHERE origin=?",(grant["mission_id"],origin_key))
             if integration:
                 grant["base_required"] = True
                 grant["integration_branch"] = ("agentrelay/" + self.journal.agent_id
@@ -351,6 +375,16 @@ class MissionStore:
                               VALUES (?,?,?,?,'ready')""",
                            (grant["mission_id"],policy.chat_id,owner_user_id,message_id))
             return self._with_cognition(db, self._row((body, "active", None, None)))
+
+    def by_shared_origin(self,origin) -> dict | None:
+        from collaboration_protocol import encode
+        with closing(self.journal._connect()) as db:
+            self.journal._check_identity(db)
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mission_shared_origins'").fetchone():
+                return None
+            return self._with_cognition(db,self._row(db.execute("""SELECT m.grant_body,m.status,m.ended_at,m.end_reason
+                FROM missions m JOIN mission_shared_origins o ON o.mission_id=m.mission_id WHERE o.origin=?""",
+                (encode(origin).decode("utf-8"),)).fetchone()))
 
     def by_origin(self,chat_id:int,message_id:int) -> dict | None:
         """Read an exact original local grant; no refresh or execution authority."""

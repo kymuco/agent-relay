@@ -221,6 +221,7 @@ class Config:
     collaboration_cognition_enabled: bool = False
     collaboration_cognition_ack: bool = False
     collaboration_auto_join: bool = False
+    collaboration_shared_work: bool = False
     collaboration_join_owner: int = 0
     collaboration_join_max_minutes: int = 120
     collaboration_join_max_turns: int = 12
@@ -416,6 +417,7 @@ class Config:
             collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
+            collaboration_shared_work=os.getenv('COLLABORATION_SHARED_WORK','off').strip().lower()=='on',
             collaboration_join_owner=int(os.getenv('COLLABORATION_JOIN_OWNER_ID','0') or '0'),
             collaboration_join_max_minutes=int(os.getenv('COLLABORATION_JOIN_MAX_MINUTES','120') or '120'),
             collaboration_join_max_turns=int(os.getenv('COLLABORATION_JOIN_MAX_TURNS','12') or '12'),
@@ -722,6 +724,8 @@ class AgentRelay:
         self._collaboration_next_poll = 0.0
         self.dialogues = None
         self._shared_join_policy = None
+        if config.collaboration_shared_work and (not config.collaboration_cognition_enabled or not config.mission_execution_enabled):
+            raise ValueError('Shared work requires collaboration cognition and native mission execution')
         if config.collaboration_auto_join:
             from collaboration_shared import JoinPolicy
             if not config.collaboration_cognition_enabled or not config.collaboration_cognition_ack:
@@ -1759,7 +1763,8 @@ class AgentRelay:
                     if alias in self.work_projects and alias in self.config.action_auto_projects}
         return MissionPolicy(self.config.mission_allowed_user_ids, projects,
                              self.config.chat_id, self.control.generation() if generation is None else generation,
-                             execution_enabled=self.config.mission_execution_enabled is True)
+                             execution_enabled=self.config.mission_execution_enabled is True,
+                             shared_work_enabled=self.config.collaboration_shared_work is True and self.config.collaboration_cognition_enabled is True)
 
     def _handle_collaboration_command(self,message,*,expected_generation=None):
         raw=message.get("text")
@@ -1781,7 +1786,7 @@ class AgentRelay:
         try:
             if store is None:
                 reply="Collaboration отключён."
-            elif verb in ("shared","shared-manifest","shared-status"):
+            elif verb in ("shared","shared-manifest","shared-work","shared-status"):
                 from collaboration_shared import command as shared_command
                 dialogues=getattr(self,"dialogues",None)
                 generation=self.control.generation() if expected_generation is None else expected_generation
@@ -1791,7 +1796,7 @@ class AgentRelay:
                     reply=shared_command(dialogues,verb,arg,owner=sender["id"],generation=generation,message_id=message["message_id"])
                 else:
                     reply=self.control.admit(generation,lambda:shared_command(dialogues,verb,arg,owner=sender["id"],
-                        generation=generation,message_id=message["message_id"]))
+                        generation=generation,message_id=message["message_id"],work_enabled=self.config.collaboration_shared_work))
                     if reply is None:
                         reply="Collaboration приостановлен."
             elif verb in ("dialogue","dialogues","end-dialogue","start","start-work"):
@@ -1868,6 +1873,44 @@ class AgentRelay:
             LOG.info("NA-08.3 local mission admitted · %s",mission["mission_id"])
         self.control.admit(generation,launch)
 
+    def _tick_shared_work(self,dialogues,generation):
+        from collaboration_tasks import claim_launch,launch_result,observe,native_goal,DECISIONS,TASKS,WORKERS
+        from mission_state import MissionRequest
+        if self.missions is None:
+            return
+        policy=self._mission_policy(generation)
+        observe(dialogues,self.missions.by_shared_origin,generation,policy.owners)
+        if not policy.shared_work_enabled or not policy.execution_enabled:
+            return
+        def launch():
+            current=self.missions.latest(policy)
+            if current and current["status"]=="active":
+                return
+            claim=claim_launch(dialogues,generation,policy.owners)
+            if claim is None:
+                return
+            origin=claim["origin"]
+            aliases=[k for k,v in policy.projects.items() if v==claim["thread"].rsplit("#",1)[0]]
+            minutes=int((origin["deadline"]-time.time())//60)
+            if len(aliases)!=1 or minutes<1:
+                launch_result(dialogues,claim,"blocked")
+                return
+            task=claim["task"]
+            req=MissionRequest(aliases[0],minutes,DECISIONS,TASKS,WORKERS,native_goal(task),tuple(task["criteria"]))
+            try:
+                self._colab_work_policy(req,claim["thread"],generation)
+                mission=self.missions.create(req,owner_user_id=claim["owner"],message_id=None,policy=policy,
+                    arm_cognition=True,admission_preview=True,execution_grant=True,arm_review=True,
+                    integration=True,format_recovery=True,autonomous=True,auto_completion=True,auto_evidence=True,
+                    shared_origin=origin)
+            except (ValueError,MissionRejected) as exc:
+                launch_result(dialogues,claim,"blocked")
+                LOG.warning("Shared task admission blocked (%s)",type(exc).__name__)
+                return
+            launch_result(dialogues,claim,"launched",mission["mission_id"])
+            LOG.info("NA-08.5 shared task admitted · %s",mission["mission_id"])
+        self.control.admit(generation,launch)
+
     def _tick_collaboration(self):
         store=getattr(self,"collaboration",None)
         if store is None or self.control.paused or self._shutdown.is_set():
@@ -1900,6 +1943,8 @@ class AgentRelay:
                                 before_post=lambda eid:dialogues.publishable(eid,generation))
                     if permitted():
                         self.control.admit(generation,lambda:admit_shared(dialogues,join_policy,generation,self.config.mission_allowed_user_ids))
+                        from collaboration_tasks import admit as admit_plans
+                        self.control.admit(generation,lambda:admit_plans(dialogues,generation,self.config.mission_allowed_user_ids))
                 else:
                     events=sync(store,self.collaboration_client,permitted=permitted)
                 if dialogues is not None and self.config.collaboration_cognition_enabled and permitted():
@@ -1909,11 +1954,14 @@ class AgentRelay:
                     if registry is not None:
                         forbidden.update(registry.get(lane) for lane in ("mission","coordinator","developer"))
                     self._tick_colab_native_bridge(dialogues,generation)
+                    self._tick_shared_work(dialogues,generation)
                     run_dialogue_once(dialogues,self.control,self._collaboration_cwa_client,self._cwa_send,
                                       generation=generation,permitted=permitted,forbidden_ids=forbidden,
                                       development_enabled=self.config.mission_execution_enabled,
-                                      owners=self.config.mission_allowed_user_ids)
+                                      owners=self.config.mission_allowed_user_ids,
+                                      shared_work_enabled=self.config.collaboration_shared_work)
                     self._tick_colab_native_bridge(dialogues,generation)
+                    self._tick_shared_work(dialogues,generation)
                 if events and self._run_permitted(generation):
                     lines=["Collaboration · received (no execution)"]+[
                         f'{e["sender"]} · {e["type"]} · {e["commitment_id"] or e["event_id"]}' for e in events]
@@ -2974,6 +3022,17 @@ class AgentRelay:
                         raise ValueError('Mission commit lineage or remote head mismatch')
                     if not permitted():
                         return
+                    live_mission=self.missions.latest(self._mission_policy(generation))
+                    if live_mission and live_mission.get('mission_id')==mission_id and live_mission.get('shared_origin'):
+                        from artifact_registry import _tree_entries
+                        from mission_scope_evidence import delta
+                        origin=live_mission['shared_origin']
+                        parent_identity=read_commit_identity(repo,expected_parent,permitted=permitted)
+                        before=_tree_entries(repo,parent_identity['tree'],permitted=permitted) if parent_identity else None
+                        after=_tree_entries(repo,child['tree'],permitted=permitted)
+                        if before is None or after is None or not permitted() or any(
+                                change['path'] not in origin['paths'] for change in delta(before,after)):
+                            raise ValueError('Shared task commit scope unavailable or outside agreed paths')
                     # Store the parsed report (untrusted claims) in the same
                     # SQLite transaction as the independent Git lineage proof.
                     # No later artifact/verification failure can erase this.

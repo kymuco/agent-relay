@@ -224,3 +224,43 @@ Status reports digest, role, local state and admission outcomes. The second
 command shows local dialogue IDs for end-dialogue. Local stop is not remote
 revocation or shared completion. File attachment ingestion, task negotiation
 and autonomous development are future stages. Inline text and JSON only.
+
+
+## NA-08.5 — negotiated shared development
+
+Both owners must explicitly opt in locally with COLLABORATION_SHARED_WORK=on,
+in addition to existing collaboration cognition, native mission execution,
+repository/project, workspace, artifact and unittest configuration. The
+recipient also needs auto-join enabled. The normal shared command remains
+discussion-only. Only an explicit shared-work command authorizes a development
+manifest; it contains the exact file paths that may be assigned.
+
+    /colab@ragnacobot shared-work yuki kymuco/github-workspace#42 | {"minutes":60,"turns":12,"goal":"Build two small independent utilities","criteria":["Both utilities tested"],"work_paths":["first.py","test_first.py","second.py","test_second.py"]}
+
+A model proposes two independent tasks, each with agent, goal, criteria
+and 1–4 exact paths from work_paths. Paths must be disjoint, including case
+and ancestor checks. The initiator serializes proposals; the partner can
+accept the exact plan digest or reject with a counterproposal in prose.
+Up to three plan versions; an accepted plan is immutable. Both runtimes
+use shared.plan.proposed / accepted / rejected events with manifest and
+plan digests; each locally admits one assigned task, only after acceptance
+is observed (or the participant's acceptance comment is confirmed sent).
+No shared execution credentials or direct commands to a peer computer.
+Each local NA-07 mission has at most 12 decisions, 4 tasks, 4 worker turns
+and remaining whole minutes before the shared deadline. The repository
+must map unambiguously to an authorized local project. Existing single
+active mission constraint applies. Existing native mission grants are
+unchanged. Typed shared_origin is stored with the native grant; internal
+source slots >= 2^62 are not Telegram IDs. A claimed launch is reconciled
+by exact origin, not replayed. Turning off shared-work invalidates active
+shared native missions on refresh. Closing only the dialogue does not
+revoke an already admitted native mission; use /stop or /mission revoke.
+
+Each commit's complete Git leaf delta is checked against the agreed paths
+before accepting lineage or running native tests. This is post-write
+admission, not a sandbox preventing the worker from making a bad commit.
+Out-of-scope or unavailable trees block verification; no remote rollback.
+Terminal local status and exact integration head, if available, are
+published as shared.task.result while the session remains live. Peer
+results are claims, not independent verification. No PR creation, merge,
+common base synchronization, final integration or shared completion yet.

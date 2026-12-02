@@ -85,16 +85,19 @@ def attach(db,store,m,*,role,owner,generation,now,baseline,origin=None):
     return sid
 
 
-def start(dialogues,peer,thread,minutes,turns,goal,criteria,*,owner,generation,message_id):
+def start(dialogues,peer,thread,minutes,turns,goal,criteria,*,owner,generation,message_id,work_paths=None):
     store=dialogues.store
     if (peer not in store.peers or thread not in store.threads or type(owner) is not int or owner<=0
             or type(message_id) is not int or message_id<=0 or type(generation) is not int or generation<0
             or type(minutes) is not int or not 1<=minutes<=120):
         raise ProtocolError("shared_scope")
     now=int(dialogues.clock())
-    m=validate_manifest(dict(schema=MANIFEST_SCHEMA,mission_id=new_id(),initiator=store.agent,
+    m=dict(schema=MANIFEST_SCHEMA,mission_id=new_id(),initiator=store.agent,
         participant=peer,repository=thread.rsplit("#",1)[0],thread=thread,goal=goal,criteria=criteria,
-        created_at=now,deadline=now+minutes*60,turns=turns))
+        created_at=now,deadline=now+minutes*60,turns=turns)
+    if work_paths is not None:
+        m["work_paths"]=work_paths
+    validate_manifest(m)
     with closing(store.connect()) as db,db:
         db.execute("BEGIN IMMEDIATE")
         if (db.execute("SELECT 1 FROM shared_sessions WHERE owner_message_id=?",(message_id,)).fetchone()
@@ -201,11 +204,13 @@ def publishable(db,eid,now,generation):
     return row is None or (row[0] in ("active","exhausted") and row[1]>now and row[2]==generation)
 
 
-def command(dialogues,verb,arg,*,owner,generation,message_id):
+def command(dialogues,verb,arg,*,owner,generation,message_id,work_enabled=False):
     if verb=="shared-status":
         rows,seen=status(dialogues,generation)
+        from collaboration_tasks import status as plan_status
         return "\n".join([f'{x["id"]} · {x["role"]} · {x["state"]} · {x["used"]}/{x["turns"]}\nManifest: {x["digest"]}'
-                          for x in rows]+["Admission: "+str(seen)])[:3700]
+                          for x in rows]+["Admission: "+str(seen),plan_status(dialogues)])[:3700]
+    work_paths=None
     if verb=="shared":
         parts=arg.split("|")
         if len(parts)!=3 or len(parts[0].split())!=4:
@@ -220,8 +225,18 @@ def command(dialogues,verb,arg,*,owner,generation,message_id):
             raise ProtocolError("shared_manifest_syntax")
         peer,thread=prefix.split()
         data=decode(raw)
-        if not isinstance(data,dict) or set(data)!={"minutes","turns","goal","criteria"}:
+        fields={"minutes","turns","goal","criteria"}
+        if verb=="shared-work":
+            fields.add("work_paths")
+            if not work_enabled:
+                raise ProtocolError("shared_work_disabled")
+        if not isinstance(data,dict) or set(data)!=fields:
             raise ProtocolError("shared_manifest_fields")
         minutes,turns,goal,criteria=(data[k] for k in ("minutes","turns","goal","criteria"))
-    m=start(dialogues,peer,thread,minutes,turns,goal,criteria,owner=owner,generation=generation,message_id=message_id)
-    return "Shared Mission · "+m["mission_id"]+"\nManifest: "+manifest_digest(m)+"\nПредложение сохранено. Ожидается локальный допуск партнёра; разработка не разрешена."
+        if verb=="shared-work":
+            from collaboration_tasks import valid_paths
+            work_paths=data["work_paths"]
+            if not valid_paths(work_paths,16):
+                raise ProtocolError("manifest_work_paths")
+    m=start(dialogues,peer,thread,minutes,turns,goal,criteria,owner=owner,generation=generation,message_id=message_id,work_paths=work_paths)
+    return "Shared Mission · "+m["mission_id"]+"\nManifest: "+manifest_digest(m)+"\nПредложение сохранено. "+("Разработка только после согласования плана и локального допуска." if work_paths else "Только планирование.")
