@@ -352,6 +352,14 @@ class MissionStore:
                            (grant["mission_id"],policy.chat_id,owner_user_id,message_id))
             return self._with_cognition(db, self._row((body, "active", None, None)))
 
+    def by_origin(self,chat_id:int,message_id:int) -> dict | None:
+        """Read an exact original local grant; no refresh or execution authority."""
+        with closing(self.journal._connect()) as db:
+            self.journal._check_identity(db)
+            return self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE chat_id=? AND message_id=?",
+                (chat_id,message_id)).fetchone()))
+
     def latest(self, policy: MissionPolicy) -> dict | None:
         """Refresh expiry/authority against current Host facts; no work binding."""
         with closing(self.journal._connect()) as db, db:

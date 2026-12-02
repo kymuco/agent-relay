@@ -2163,3 +2163,8 @@ GitHub is the default coordination transport. See [GitHub collaboration](GITHUB_
 ### NA-08.2 — Autonomous GitHub peer dialogue
 
 Use `/colab` (legacy `/collab` alias). Opt in to bounded owner-started dialogue with `COLLABORATION_COGNITION=on` and `COLLABORATION_READ_ONLY_ACK=on`. See [GitHub collaboration](GITHUB_COLLABORATION.md). No automatic work or commitment execution.
+
+
+### NA-08.3 — goal-driven initiative
+
+`/colab start` initiates a bounded conversation from the owner goal, without a seed message. `/colab start-work` explicitly allows one existing local autonomous-evidence mission with the original goal/criteria and bounded budgets. See GITHUB_COLLABORATION.md. No peer authority expansion or automatic merge.

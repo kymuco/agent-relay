@@ -1,27 +1,45 @@
 """Bridge between durable dialogue grants and one isolated CWA call."""
 from collaboration_cognition import parse_reply, prompt_for
 from collaboration_protocol import ProtocolError
+from collaboration_capabilities import parse_action
+from mission_state import parse_request
 
 
-def dialogue_command(dialogues,verb,arg,*,owner,generation):
+def dialogue_command(dialogues,verb,arg,*,owner,generation,message_id=None,work_policy=None):
     if verb=="dialogues":
-        return "\n".join(f'{x["id"]} · {x["thread"]} · {x["peer"]} · {x["state"]} · {x["used"]}/{x["max_turns"]}'
+        return "\n".join(f'{x["id"]} · {x["thread"]} · {x["peer"]} · {x["state"]} · {x["used"]}/{x["max_turns"]}' + (f' · native={x["initiative"]} · mission={x["mission_id"] or "-"}' if x["initiative"] else "")
                          for x in dialogues.status(generation)) or "Нет автономных диалогов."
     if verb=="end-dialogue":
         return "Диалог закрыт." if dialogues.close(arg.strip(),owner) else "Диалог не найден или уже закрыт."
+    if verb=="start-work":
+        # Explicit original owner intent. Never synthesize a mission from peer text.
+        parts=arg.split("|")
+        if len(parts)!=3 or len(parts[0].split())!=8 or work_policy is None:
+            raise ProtocolError("start_work_syntax")
+        peer,thread,minutes,turns,project,decisions,tasks,workers=parts[0].split()
+        request=parse_request(f"{project} {minutes} {decisions} {tasks} {workers}|{parts[1]}|{parts[2]}")
+        work_policy(request,thread)
+        work=dict(project=project,max_decisions=request.max_decisions,max_tasks=request.max_tasks,
+                  max_worker_turns=request.max_worker_turns,criteria=list(request.criteria))
+        sid=dialogues.start(peer,thread,int(minutes),int(turns),request.goal,owner=owner,generation=generation,
+                            origin_message_id=message_id,work=work)
+        return f"Initiative · {sid} · active\nСамостоятельный первый ход; разрешена одна локальная миссия NA-07 по исходной цели. "
     prefix,sep,goal=arg.partition("|")
     parts=prefix.split()
     if not sep or len(parts)!=4:
         raise ProtocolError("dialogue_syntax")
     peer,thread,minutes,turns=parts
-    sid=dialogues.start(peer,thread,int(minutes),int(turns),goal.strip(),owner=owner,generation=generation)
+    sid=dialogues.start(peer,thread,int(minutes),int(turns),goal.strip(),owner=owner,generation=generation,
+                        origin_message_id=message_id if verb=="start" else None)
+    if verb=="start":
+        return f"Initiative · {sid} · active\nСамостоятельный первый ход. Обсуждение и предложения ревью, без разработки."
     return f"Dialogue · {sid} · active\nОжидаю новое сообщение {peer} в {thread}. Бюджет: {turns} ответов / {minutes} мин. Только обсуждение."
 
 
-def run_dialogue_once(dialogues,control,client,send,*,generation,permitted,forbidden_ids=()):
+def run_dialogue_once(dialogues,control,client,send,*,generation,permitted,forbidden_ids=(),development_enabled=False,owners=None):
     if not permitted():
         return False
-    claim=control.admit(generation,lambda:dialogues.claim(generation))
+    claim=control.admit(generation,lambda:dialogues.claim(generation,development_enabled=development_enabled,owners=owners))
     if claim is None:
         return False
     if not permitted():
@@ -38,7 +56,7 @@ def run_dialogue_once(dialogues,control,client,send,*,generation,permitted,forbi
         dialogues.finish(claim,failure="identity_failed")
         return True
     try:
-        decision=parse_reply(getattr(result,"text",None))
+        decision=parse_action(getattr(result,"text",None),claim["capabilities"])
     except ProtocolError:
         dialogues.finish(claim,failure="format_failed")
         return True

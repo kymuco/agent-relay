@@ -57,7 +57,9 @@ def command(store,verb,arg):
             payload={}
         event=store.transition(cid,kind,payload)
     else:
-        return ("dialogue <peer> <owner/repo#number> <minutes> <turns> | <goal>\n"
+        return ("start <peer> <owner/repo#number> <minutes> <turns> | <goal>\n"
+                "start-work <peer> <owner/repo#number> <minutes> <turns> <project> <decisions> <tasks> <workers> | <goal> | <criteria>\n"
+                "dialogue <peer> <owner/repo#number> <minutes> <turns> | <goal>\n"
                 "dialogues · end-dialogue <id>\n"
                 "say <peer> <owner/repo#number> | <message>\n"
                 "messages <owner/repo#number>\n"

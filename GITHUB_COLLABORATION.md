@@ -139,3 +139,42 @@ Disabling cognition closes active dialogue grants. In-flight network
 requests cannot be recalled. Manual /colab commands and individual mission
 authority remain separate. This milestone implements discussion only;
 formal source review/delegation requires a separately authorized later lane.
+
+
+## NA-08.3 — goal-driven initiative and capability selection
+
+Same transport, same CWA client and dialogue limits. No extra server.
+An owner may start a goal-driven session instead of a reactive dialogue:
+
+    /colab@ragnacobot start yuki kymuco/github-workspace#42 30 8 | Обсудите архитектуру и предложите план
+
+The first model turn is reserved from the goal itself, without waiting for
+a peer message or manual say. It can send a message, propose an exact-SHA
+read-only review commitment, wait or stop. Incoming authenticated peer
+messages can wake subsequent turns. The model sees a Host-backed capability
+catalog. This stage does not automatically accept or perform peer reviews.
+
+Optional explicitly authorized local development mode:
+
+    /colab@ragnacobot start-work yuki kymuco/github-workspace#42 60 8 demo 16 4 4 | Develop the specified component | Correctness; tests pass
+
+The numbers are total session minutes, local coordination turns, then
+NA-07 project alias, decision budget, task budget and worker-turn budget.
+Requires existing NA-07 autonomous-evidence configuration for the same
+repository. The original human command authorizes at most one local mission
+with exactly its goal and criteria, within remaining whole minutes, using
+the existing MissionStore and isolated branch. The model may select develop;
+it cannot invent additional scope, substitute a peer's goal, or grant work
+to the peer. Both budgets are separate and bounded. Existing single-active
+mission constraint applies. No merge.
+
+The original Telegram message ID is reserved durably. Launch reservation
+precedes MissionStore creation, no blind replay after interruption. Exact
+origin lookup can reconcile an existing mission and supply a terminal Host
+observation as a new initiative trigger (if session time and turns remain).
+A blocked/unknown launch is visible via dialogues; no automatic reissue.
+Closing a coordination dialogue stops new coordination, not an already
+admitted separate local mission; revoke that mission using /mission or
+stop the runtime. No permission to run tools is granted by peer comments.
+Automatic shared mission joining, negotiation of subtasks, autonomous
+peer review execution and manifest import remain future milestones.

@@ -1763,14 +1763,15 @@ class AgentRelay:
         try:
             if store is None:
                 reply="Collaboration отключён."
-            elif verb in ("dialogue","dialogues","end-dialogue"):
+            elif verb in ("dialogue","dialogues","end-dialogue","start","start-work"):
                 from collaboration_dialogue_runtime import dialogue_command
                 dialogues=getattr(self,"dialogues",None)
                 generation=self.control.generation() if expected_generation is None else expected_generation
-                if dialogues is None or (verb=="dialogue" and not self.config.collaboration_cognition_enabled):
+                if dialogues is None or (verb in ("dialogue","start","start-work") and not self.config.collaboration_cognition_enabled):
                     reply="Автономный диалог отключён."
-                elif verb=="dialogue":
-                    reply=self.control.admit(generation,lambda:dialogue_command(dialogues,verb,arg,owner=sender["id"],generation=generation))
+                elif verb in ("dialogue","start","start-work"):
+                    reply=self.control.admit(generation,lambda:dialogue_command(dialogues,verb,arg,owner=sender["id"],generation=generation,
+                        message_id=message["message_id"],work_policy=lambda request,thread:self._colab_work_policy(request,thread,generation)))
                     if reply is None:
                         reply="Collaboration приостановлен."
                 else:
@@ -1787,6 +1788,54 @@ class AgentRelay:
         self.api.call("sendMessage",{"chat_id":self.config.chat_id,"text":reply[:3900],
             "reply_parameters":{"message_id":message["message_id"],"allow_sending_without_reply":True}})
         return True
+
+    def _colab_work_policy(self,request,thread,generation):
+        from collaboration_protocol import ProtocolError
+        policy=self._mission_policy(generation)
+        if (self.missions is None or not policy.execution_enabled or self.config.action_mode!="execute"
+                or not self.config.mission_cognition_enabled or self.mission_cognition is None
+                or self.work is None or self.config.work_executor!="github"
+                or request.project not in self._test_evidence_projects()
+                or policy.projects.get(request.project)!=thread.rsplit("#",1)[0]
+                or request.max_decisions<2):
+            raise ProtocolError("native_mission_unavailable")
+
+    def _tick_colab_native_bridge(self,dialogues,generation):
+        from collaboration_initiative import claim_launch,launch_result,observe_local_missions
+        from mission_state import MissionRequest
+        if self.missions is None:
+            return
+        observe_local_missions(dialogues,lambda msg:self.missions.by_origin(self.config.chat_id,msg))
+        if not self.config.mission_execution_enabled or not self._run_permitted(generation):
+            return
+        def launch():
+            # Reserve before crossing databases. No automatic retry after a crash.
+            claim=claim_launch(dialogues,generation,self.config.mission_allowed_user_ids)
+            if claim is None:
+                return
+            w=claim["work"]
+            minutes=int((claim["deadline"]-time.time())//60)
+            if minutes<1:
+                launch_result(dialogues,claim,"blocked")
+                return
+            req=MissionRequest(w["project"],minutes,w["max_decisions"],w["max_tasks"],
+                               w["max_worker_turns"],claim["goal"],tuple(w["criteria"]))
+            try:
+                self._colab_work_policy(req,claim["thread"],generation)
+                mission=self.missions.create(req,owner_user_id=claim["owner"],message_id=claim["message_id"],
+                    policy=self._mission_policy(generation),arm_cognition=True,admission_preview=True,
+                    execution_grant=True,arm_review=True,integration=True,format_recovery=True,
+                    autonomous=True,auto_completion=True,auto_evidence=True)
+            except (ValueError, OSError, sqlite3.Error, MissionRejected) as exc:
+                # Keep claimed on ambiguous DB failure; exact-origin observation
+                # can reconcile a committed mission, but never launch another.
+                if isinstance(exc,(ValueError,MissionRejected)):
+                    launch_result(dialogues,claim,"blocked")
+                LOG.warning("Collaboration native bridge deferred (%s)",type(exc).__name__)
+                return
+            launch_result(dialogues,claim,"launched",mission["mission_id"])
+            LOG.info("NA-08.3 local mission admitted · %s",mission["mission_id"])
+        self.control.admit(generation,launch)
 
     def _tick_collaboration(self):
         store=getattr(self,"collaboration",None)
@@ -1823,8 +1872,12 @@ class AgentRelay:
                     registry=self._collaboration_registry
                     if registry is not None:
                         forbidden.update(registry.get(lane) for lane in ("mission","coordinator","developer"))
+                    self._tick_colab_native_bridge(dialogues,generation)
                     run_dialogue_once(dialogues,self.control,self._collaboration_cwa_client,self._cwa_send,
-                                      generation=generation,permitted=permitted,forbidden_ids=forbidden)
+                                      generation=generation,permitted=permitted,forbidden_ids=forbidden,
+                                      development_enabled=self.config.mission_execution_enabled,
+                                      owners=self.config.mission_allowed_user_ids)
+                    self._tick_colab_native_bridge(dialogues,generation)
                 if events and self._run_permitted(generation):
                     lines=["Collaboration · received (no execution)"]+[
                         f'{e["sender"]} · {e["type"]} · {e["commitment_id"] or e["event_id"]}' for e in events]
