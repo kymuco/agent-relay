@@ -59,6 +59,8 @@ class DialogueStore:
             tasks.initialize(db)
             from collaboration_integration import initialize as initialize_integration
             initialize_integration(db)
+            from collaboration_completion import initialize as initialize_completion
+            initialize_completion(db)
             # Unknown in-flight model turns are never replayed on restart.
             db.execute("UPDATE dialogue_turns SET state='interrupted' WHERE state='claimed'")
 
@@ -128,6 +130,9 @@ class DialogueStore:
                 if common:
                     extra,plan=tasks.context(db,common,shared_work_enabled and ("base" not in common["manifest"] or shared_integration_enabled))
                     caps.update(extra)
+                    if "base" in common["manifest"] and plan and plan["state"]=="accepted":
+                        # The Host owns progress after plan acceptance. Do not let chat stop verification.
+                        continue
                 shared_trigger=shared.trigger(db,common) if common else None
                 internal=(shared_trigger,"shared_mission_started",common["manifest"]) if shared_trigger else initiative.trigger(db,sid,details)
                 if internal:

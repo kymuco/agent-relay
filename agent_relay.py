@@ -1904,7 +1904,8 @@ class AgentRelay:
                 return
             origin=claim["origin"]
             aliases=[k for k,v in policy.projects.items() if v==claim["thread"].rsplit("#",1)[0]]
-            minutes=int((origin["deadline"]-time.time())//60)
+            # Leave a bounded tail for the PR and joint verification stages.
+            minutes=int((origin["deadline"]-time.time())//60)-(5 if "base" in origin else 0)
             if len(aliases)!=1 or minutes<1:
                 launch_result(dialogues,claim,"blocked")
                 return
@@ -1923,6 +1924,57 @@ class AgentRelay:
             launch_result(dialogues,claim,"launched",mission["mission_id"])
             LOG.info("NA-08.5 shared task admitted · %s",mission["mission_id"])
         self.control.admit(generation,launch)
+
+    def _verify_shared_checkpoint(self,cp,permitted,generation):
+        from local_execution import execution_record
+        policy=self._mission_policy(generation)
+        repo,branch,sha=cp["repository"],cp["branch"],cp["head_sha"]
+        aliases=[k for k,v in policy.projects.items() if v==repo and k in self._test_evidence_projects()]
+        if len(aliases)!=1 or not policy.execution_enabled or not policy.shared_integration_enabled:
+            return None
+        project=aliases[0]
+        source=self.work_projects[project]
+        if not permitted() or not verify_remote_branch(source,repo,branch,sha):
+            return None
+        plan=admit_plan(dict(route="local",preset="unittest",reason="Shared integrated checkpoint verification"),
+                        sha,self._verification_capabilities(project))
+        if plan["admission"]!="admitted" or plan["route"]!="local" or plan.get("preset")!="unittest":
+            return None
+        work_id=1+int(cp["plan_id"][:15],16)
+        workspace=prepare_workspace(source,self.workspace_root,repo,sha,bot_id=self.bot_id,
+                                    work_id=work_id,permitted=permitted)
+        if not workspace or workspace["status"]!="prepared" or not permitted():
+            return None
+        if not verify_remote_branch(source,repo,branch,sha) or not permitted():
+            return None
+        execution=run_local_tests(source,self.workspace_root,repo,sha,workspace,"unittest",
+            timeout=self.config.work_timeout_seconds,permitted=permitted,structured=True)
+        observed=execution_record(execution,workspace,sha)
+        if not observed or not permitted():
+            return None
+        if verify_prepared_workspace(source,self.workspace_root,repo,sha,workspace["workspace_id"],permitted=permitted) is None:
+            return None
+        if not permitted() or not verify_remote_branch(source,repo,branch,sha) or not permitted():
+            return None
+        return observed
+
+    def _tick_shared_completion(self,dialogues,generation,permitted,forbidden):
+        from collaboration_completion import tick
+        if not self._native_worker_lock.acquire(blocking=False):
+            return
+        try:
+            result=tick(dialogues,self.collaboration_client,generation,self.config.mission_allowed_user_ids,
+                permitted=permitted,verify=lambda cp,live:self._verify_shared_checkpoint(cp,live,generation),
+                send=self._cwa_send,cwa_client=self._collaboration_cwa_client,forbidden_ids=forbidden)
+        finally:
+            self._native_worker_lock.release()
+        if result and permitted():
+            cp=result["checkpoint"]
+            LOG.info("NA-08.7 shared completion · %s · %s",cp["shared_id"],result["completion_sha256"])
+            self.api.call("sendMessage",{"chat_id":self.config.chat_id,"text":
+                "Shared mission completed · "+cp["shared_id"]+"\n"+cp["repository"]+"\n"+
+                cp["branch"]+" @ "+cp["head_sha"]+"\n"+
+                "Both assessments approved · "+result["completion_sha256"]+"\nNo default branch merge."})
 
     def _tick_collaboration(self):
         store=getattr(self,"collaboration",None)
@@ -1981,6 +2033,7 @@ class AgentRelay:
                         tick(dialogues,self.collaboration_client,generation,self.config.mission_allowed_user_ids,
                              permitted=permitted,send=self._cwa_send,cwa_client=self._collaboration_cwa_client,
                              forbidden_ids=forbidden)
+                        self._tick_shared_completion(dialogues,generation,permitted,forbidden)
                 if events and self._run_permitted(generation):
                     lines=["Collaboration · received (no execution)"]+[
                         f'{e["sender"]} · {e["type"]} · {e["commitment_id"] or e["event_id"]}' for e in events]

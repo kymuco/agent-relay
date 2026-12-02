@@ -294,7 +294,7 @@ def publishable(db,eid,now,generation):
     if not row:
         return True
     e=decode(row[0])
-    if not (e["type"].startswith("shared.plan.") or e["type"]=="shared.task.result"):
+    if not (e["type"].startswith("shared.plan.") or e["type"] in ("shared.task.result","shared.goal.assessed")):
         return True
     state=db.execute("""SELECT d.state,d.deadline,d.generation FROM shared_sessions s JOIN dialogues d ON s.dialogue_id=d.id
         WHERE s.id=?""",(e["collaboration_id"],)).fetchone()

@@ -55,6 +55,9 @@ def validate(event):
         raise ProtocolError("event_fields")
     if event["protocol"] != PROTOCOL or not isinstance(event["type"],str):
         raise ProtocolError("protocol")
+    if event["type"]=="shared.goal.assessed":
+        from collaboration_completion import validate_event
+        return validate_event(event)
     if event["type"].startswith("shared.plan.") or event["type"]=="shared.task.result":
         from collaboration_tasks import validate_event
         return validate_event(event)

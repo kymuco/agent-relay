@@ -2183,3 +2183,8 @@ Use `/colab` (legacy `/collab` alias). Opt in to bounded owner-started dialogue 
 ### NA-08.6 — isolated integration
 
 Opt in with COLLABORATION_SHARED_INTEGRATION=on on both agents. Shared work pins one base SHA, opens task PRs against an isolated review base, reviews exact peer source, and constructs a new isolated result branch only after mutual approval. No default branch writes or shared completion. See GITHUB_COLLABORATION.md.
+
+
+### NA-08.7 — shared goal completion
+
+Both opted-in Hosts independently verify and test the exact integrated checkpoint, assess every original criterion and exchange matching votes. Only two positive votes admit completion. No default-branch merge; failed verification remains blocked. See GITHUB_COLLABORATION.md.

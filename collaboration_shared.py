@@ -211,8 +211,9 @@ def command(dialogues,verb,arg,*,owner,generation,message_id,work_enabled=False,
         rows,seen=status(dialogues,generation)
         from collaboration_tasks import status as plan_status
         from collaboration_integration import status as integration_status
+        from collaboration_completion import status as completion_status
         return "\n".join([f'{x["id"]} · {x["role"]} · {x["state"]} · {x["used"]}/{x["turns"]}\nManifest: {x["digest"]}'
-                          for x in rows]+["Admission: "+str(seen),plan_status(dialogues),integration_status(dialogues)])[:3700]
+                          for x in rows]+["Admission: "+str(seen),plan_status(dialogues),integration_status(dialogues),completion_status(dialogues)])[:3700]
     work_paths=None
     if verb=="shared":
         parts=arg.split("|")

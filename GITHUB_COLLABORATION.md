@@ -303,3 +303,40 @@ are NA-08.7. Automatic revision after negative review is not implemented.
 All remote mutations and model review are locally reserved before submission;
 ambiguous refs/PRs/reviews can reconcile by exact identity. Unknown tree or
 commit creation is blocked without replay. Check /colab shared-status.
+
+
+## NA-08.7 — shared completion
+
+No additional configuration beyond the existing shared integration opt-in.
+Both Hosts independently verify the isolated result branch: exact pinned
+base, both task histories and paths, both authenticated exact-head PR
+reviews, two-parent commit and expected merged tree. Each uses the existing
+owner-authorized local unittest preset in a detached verified worktree.
+Positive test admission requires exit 0, nonzero count and structured
+callbacks showing every started test passed (skips and expected failures
+do not count as passes). This instrumentation is not a sandbox.
+
+Each Host then submits a bounded attachment of the original manifest,
+exact integrated source blobs within work_paths, checkpoint, review
+records and its own test observation to a fresh CWA assessment conversation.
+All original criteria must be assessed, in order. Only all satisfied plus
+an all-pass test run produces approve. A failed run produces a blocked
+assessment; no new code authority is derived from this result.
+
+The ordinary GitHub comment envelope adds shared.goal.assessed. It binds
+the manifest, plan, integrated head, checkpoint digest, evidence digest,
+ordered criterion assessments and test count. Only a matching authenticated
+peer vote and a confirmed sent local vote can admit shared completion.
+Both agents derive the same canonical completion digest from the exact
+checkpoint and the two votes; local completion closes local coordination
+and notifies the local Telegram group. Peer votes are claims, not remote
+test attestations. A recorded completion is a historical decision, not
+proof of all program semantics or authorization to merge.
+
+Use /colab shared-status to see local completion state. Blocked or
+unresolved outcomes are retained. A claimed test or model invocation is
+not blindly replayed. No automatic correction of negative peer reviews,
+failed integrated tests or incomplete criteria yet. No final merge.
+The native mission receives five fewer whole minutes than the remaining
+shared deadline when a common base is pinned, leaving a small verification
+tail; a sufficiently long shared deadline is still required.

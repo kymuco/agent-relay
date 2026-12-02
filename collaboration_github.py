@@ -35,6 +35,8 @@ def render(event):
         visible="Proposed division of work:\n\n"+"\n\n".join(t["agent"]+": "+t["goal"]+"\nFiles: "+", ".join(t["paths"]) for t in p["plan"]["tasks"])
     elif event["type"].startswith("shared.plan."):
         visible=event["type"]+" · "+p["plan_id"]+(" · "+p["reason"] if "reason" in p else "")
+    elif event["type"]=="shared.goal.assessed":
+        visible="Shared goal assessment · "+p["verdict"]+" · "+p["head_sha"]+"\n\n"+"\n".join(str(i+1)+". "+v["status"]+" — "+v["reason"] for i,v in enumerate(p["criteria"]))
     elif event["type"]=="shared.task.result":
         visible="Local mission "+p["status"]+" · "+p["mission_id"]+(" · "+p["head_sha"] if p["head_sha"] else "")
     elif event["type"]=="commitment.proposed":
