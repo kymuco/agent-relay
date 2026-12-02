@@ -178,3 +178,49 @@ admitted separate local mission; revoke that mission using /mission or
 stop the runtime. No permission to run tools is granted by peer comments.
 Automatic shared mission joining, negotiation of subtasks, autonomous
 peer review execution and manifest import remain future milestones.
+
+
+## NA-08.4 — shared mission admission (planning only)
+
+Both profiles run the same code, with independent credentials and SQLite.
+The receiving owner can opt in once in their local environment:
+
+    COLLABORATION_AUTO_JOIN=on
+    COLLABORATION_JOIN_OWNER_ID=<local authorized Telegram mission owner ID>
+    COLLABORATION_JOIN_MAX_MINUTES=120
+    COLLABORATION_JOIN_MAX_TURNS=12
+
+Existing peer/repository/thread allowlists apply. The owner ID must be in
+MISSION_ALLOWED_USER_IDS. Auto-join defaults off. Limits are per mission,
+with at most four auto-joins in 24 hours. Busy dialogues are not preempted.
+Policy changes exclude older offers and close automatically joined sessions.
+No automatic development, source review, or merge authority is granted.
+
+From either owner's Telegram:
+
+    /colab@ragnacobot shared yuki kymuco/github-workspace#42 30 8 | Plan the project | Agree architecture; Divide responsibilities
+
+Or inline JSON:
+
+    /colab@ragnacobot shared-manifest yuki kymuco/github-workspace#42 | {"minutes":30,"turns":8,"goal":"Plan the project","criteria":["Agree architecture","Divide responsibilities"]}
+
+The runtime creates one manifest with schema agentrelay.shared-mission.v1,
+mission_id, initiator, participant, repository, thread, goal, criteria,
+created_at, deadline (UTC epoch seconds), turns. SHA-256 uses canonical
+JSON (UTF-8, sorted keys, no ASCII escaping, compact separators, no NaN).
+Offer event type shared.mission.offered has collaboration_id=mission_id,
+commitment_id=null, previous_event_id=null and payload
+{repository,manifest,manifest_sha256}. Local admission checks GitHub author,
+thread, digest, participants, timestamp and policy. shared.mission.joined
+uses the same collaboration_id and payload {repository,thread,manifest_sha256},
+reversed sender/recipient. The initiator waits for a matching join.
+Both have a first initiative turn. Shared conversation.message events reuse
+mission_id as collaboration_id. Each participant has its own local budget.
+
+    /colab@ragnacobot shared-status
+    /colab@ragnacobot dialogues
+
+Status reports digest, role, local state and admission outcomes. The second
+command shows local dialogue IDs for end-dialogue. Local stop is not remote
+revocation or shared completion. File attachment ingestion, task negotiation
+and autonomous development are future stages. Inline text and JSON only.

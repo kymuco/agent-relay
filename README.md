@@ -2168,3 +2168,8 @@ Use `/colab` (legacy `/collab` alias). Opt in to bounded owner-started dialogue 
 ### NA-08.3 — goal-driven initiative
 
 `/colab start` initiates a bounded conversation from the owner goal, without a seed message. `/colab start-work` explicitly allows one existing local autonomous-evidence mission with the original goal/criteria and bounded budgets. See GITHUB_COLLABORATION.md. No peer authority expansion or automatic merge.
+
+
+### NA-08.4 — shared mission admission
+
+`/colab shared` and `/colab shared-manifest` offer one immutable planning goal. A separately configured peer may auto-join under local policy. Both start initiative automatically; no peer-triggered development authority. See GITHUB_COLLABORATION.md.

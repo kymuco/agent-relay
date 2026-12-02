@@ -26,6 +26,11 @@ def render(event):
     p=event["payload"]
     if event["type"]=="conversation.message":
         visible=p["text"]
+    elif event["type"]=="shared.mission.offered":
+        m=p["manifest"]
+        visible="Shared mission: "+m["goal"]+"\n\n"+"\n".join("- "+x for x in m["criteria"])+"\n\nManifest SHA-256: "+p["manifest_sha256"]
+    elif event["type"]=="shared.mission.joined":
+        visible="Joined shared mission "+event["collaboration_id"]+" · manifest "+p["manifest_sha256"]
     elif event["type"]=="commitment.proposed":
         visible=p["goal"]+"\n\nCommit: "+p["commit_sha"]+"\n\n"+"\n".join("- "+x for x in p["criteria"])
     else:

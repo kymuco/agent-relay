@@ -220,6 +220,10 @@ class Config:
     collaboration_github_accounts: str = ''
     collaboration_cognition_enabled: bool = False
     collaboration_cognition_ack: bool = False
+    collaboration_auto_join: bool = False
+    collaboration_join_owner: int = 0
+    collaboration_join_max_minutes: int = 120
+    collaboration_join_max_turns: int = 12
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -411,6 +415,10 @@ class Config:
             collaboration_github_accounts=os.getenv('COLLABORATION_GITHUB_ACCOUNTS','').strip(),
             collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
+            collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
+            collaboration_join_owner=int(os.getenv('COLLABORATION_JOIN_OWNER_ID','0') or '0'),
+            collaboration_join_max_minutes=int(os.getenv('COLLABORATION_JOIN_MAX_MINUTES','120') or '120'),
+            collaboration_join_max_turns=int(os.getenv('COLLABORATION_JOIN_MAX_TURNS','12') or '12'),
         ))
 
 
@@ -713,6 +721,14 @@ class AgentRelay:
         self._collaboration_thread = None
         self._collaboration_next_poll = 0.0
         self.dialogues = None
+        self._shared_join_policy = None
+        if config.collaboration_auto_join:
+            from collaboration_shared import JoinPolicy
+            if not config.collaboration_cognition_enabled or not config.collaboration_cognition_ack:
+                raise ValueError('Auto-join requires enabled collaboration cognition')
+            self._shared_join_policy=JoinPolicy(config.collaboration_join_owner,config.collaboration_join_max_minutes,
+                                               config.collaboration_join_max_turns)
+            self._shared_join_policy.validate(config.mission_allowed_user_ids)
         self._collaboration_registry = registry
         self._collaboration_cwa_client = collaboration_cwa_client
         if config.collaboration_cognition_enabled and (not config.collaboration_enabled
@@ -746,6 +762,8 @@ class AgentRelay:
                 self.dialogues=DialogueStore(self.collaboration)
                 if not config.collaboration_cognition_enabled:
                     self.dialogues.disable()
+                from collaboration_shared import configure as configure_shared
+                configure_shared(self.dialogues,self._shared_join_policy,self.control.generation(),config.mission_allowed_user_ids)
         if self.missions is not None:
             self.missions.recover_cognition(enabled=config.mission_cognition_enabled)
             self.missions.recover_dispatch()
@@ -1763,6 +1781,19 @@ class AgentRelay:
         try:
             if store is None:
                 reply="Collaboration отключён."
+            elif verb in ("shared","shared-manifest","shared-status"):
+                from collaboration_shared import command as shared_command
+                dialogues=getattr(self,"dialogues",None)
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                if dialogues is None or (verb!="shared-status" and not self.config.collaboration_cognition_enabled):
+                    reply="Shared Mission отключён."
+                elif verb=="shared-status":
+                    reply=shared_command(dialogues,verb,arg,owner=sender["id"],generation=generation,message_id=message["message_id"])
+                else:
+                    reply=self.control.admit(generation,lambda:shared_command(dialogues,verb,arg,owner=sender["id"],
+                        generation=generation,message_id=message["message_id"]))
+                    if reply is None:
+                        reply="Collaboration приостановлен."
             elif verb in ("dialogue","dialogues","end-dialogue","start","start-work"):
                 from collaboration_dialogue_runtime import dialogue_command
                 dialogues=getattr(self,"dialogues",None)
@@ -1861,9 +1892,14 @@ class AgentRelay:
                 # Even after cognition is disabled, stale automatic replies must not
                 # be published. Keep the durable dialogue gate when records exist.
                 if dialogues is not None:
+                    from collaboration_shared import configure as configure_shared, admit as admit_shared
+                    join_policy=self._shared_join_policy if self.config.collaboration_cognition_enabled else None
+                    self.control.admit(generation,lambda:configure_shared(dialogues,join_policy,generation,self.config.mission_allowed_user_ids))
                     self.control.admit(generation,lambda:dialogues.prune(generation))
                     events=sync(store,self.collaboration_client,permitted=permitted,
                                 before_post=lambda eid:dialogues.publishable(eid,generation))
+                    if permitted():
+                        self.control.admit(generation,lambda:admit_shared(dialogues,join_policy,generation,self.config.mission_allowed_user_ids))
                 else:
                     events=sync(store,self.collaboration_client,permitted=permitted)
                 if dialogues is not None and self.config.collaboration_cognition_enabled and permitted():

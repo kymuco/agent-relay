@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import uuid
 
@@ -54,6 +55,8 @@ def validate(event):
         raise ProtocolError("event_fields")
     if event["protocol"] != PROTOCOL or not isinstance(event["type"],str):
         raise ProtocolError("protocol")
+    if event["type"] in ("shared.mission.offered","shared.mission.joined"):
+        return validate_shared(event)
     if event["type"]=="conversation.message":
         if (not matches(event["event_id"],ID_RE) or not matches(event["collaboration_id"],ID_RE)
                 or event["commitment_id"] is not None or event["previous_event_id"] is not None
@@ -119,9 +122,9 @@ def proposal(sender,recipient,repository,sha,goal,criteria):
         payload=dict(goal=goal,repository=repository,commit_sha=sha,mode="read_only_review",criteria=criteria))
 
 
-def message(sender,recipient,repository,text):
+def message(sender,recipient,repository,text,*,collaboration_id=None):
     return validate(dict(protocol=PROTOCOL,type="conversation.message",event_id=new_id(),
-        collaboration_id=new_id(),commitment_id=None,previous_event_id=None,sender=sender,
+        collaboration_id=collaboration_id or new_id(),commitment_id=None,previous_event_id=None,sender=sender,
         recipient=recipient,payload=dict(repository=repository,text=text)))
 
 
@@ -160,3 +163,75 @@ def advance(current,event):
     if kind not in kinds or event["sender"]!=actor or event["recipient"]!=(performer if actor==proposer else proposer):
         raise ProtocolError("transition_denied")
     return {**current,"state":kind,"last_event_id":event["event_id"],"last_payload":event["payload"]}
+
+
+MANIFEST_SCHEMA="agentrelay.shared-mission.v1"
+DIGEST_RE=re.compile(r"[0-9a-f]{64}")
+THREAD_RE=re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}#[1-9][0-9]{0,9}")
+
+
+def manifest_digest(m):
+    return hashlib.sha256(encode(m)).hexdigest()
+
+
+def validate_manifest(m):
+    if not isinstance(m,dict) or set(m)!={"schema","mission_id","initiator","participant",
+            "repository","thread","goal","criteria","created_at","deadline","turns"}:
+        raise ProtocolError("manifest_fields")
+    if (m["schema"]!=MANIFEST_SCHEMA or not matches(m["mission_id"],ID_RE)
+            or not matches(m["initiator"],AGENT_RE) or not matches(m["participant"],AGENT_RE)
+            or m["initiator"]==m["participant"] or not matches(m["repository"],REPO_RE)
+            or not matches(m["thread"],THREAD_RE) or m["thread"].rsplit("#",1)[0]!=m["repository"]
+            or not bounded(m["goal"],1200) or not isinstance(m["criteria"],list)
+            or not 1<=len(m["criteria"])<=8 or any(not bounded(x,400) for x in m["criteria"])
+            or type(m["created_at"]) is not int or type(m["deadline"]) is not int
+            or not 0<m["created_at"]<m["deadline"]<=m["created_at"]+7200
+            or type(m["turns"]) is not int or not 1<=m["turns"]<=24):
+        raise ProtocolError("manifest_scope")
+    return m
+
+
+def validate_shared(e):
+    if (not matches(e["event_id"],ID_RE) or not matches(e["collaboration_id"],ID_RE)
+            or e["commitment_id"] is not None or e["previous_event_id"] is not None
+            or not matches(e["sender"],AGENT_RE) or not matches(e["recipient"],AGENT_RE)
+            or e["sender"]==e["recipient"]):
+        raise ProtocolError("shared_identity")
+    p=e["payload"]
+    if not isinstance(p,dict):
+        raise ProtocolError("shared_payload")
+    if e["type"]=="shared.mission.offered":
+        if set(p)!={"repository","manifest","manifest_sha256"}:
+            raise ProtocolError("shared_offer")
+        m=validate_manifest(p["manifest"])
+        if (p["repository"]!=m["repository"] or p["manifest_sha256"]!=manifest_digest(m)
+                or e["collaboration_id"]!=m["mission_id"] or e["sender"]!=m["initiator"]
+                or e["recipient"]!=m["participant"]):
+            raise ProtocolError("manifest_identity")
+    else:
+        if (set(p)!={"repository","thread","manifest_sha256"}
+                or not matches(p["repository"],REPO_RE) or not matches(p["thread"],THREAD_RE)
+                or p["thread"].rsplit("#",1)[0]!=p["repository"] or not matches(p["manifest_sha256"],DIGEST_RE)):
+            raise ProtocolError("shared_join")
+    try:
+        if len(encode(e))>MAX_EVENT_BYTES:
+            raise ProtocolError("event_size")
+    except UnicodeError as exc:
+        raise ProtocolError("encoding") from exc
+    return e
+
+
+def shared_event(kind,m):
+    validate_manifest(m)
+    if kind not in ("offered","joined"):
+        raise ProtocolError("shared_event_type")
+    offer=kind=="offered"
+    payload=dict(repository=m["repository"],manifest_sha256=manifest_digest(m))
+    if offer:
+        payload["manifest"]=m
+    else:
+        payload["thread"]=m["thread"]
+    return validate(dict(protocol=PROTOCOL,type="shared.mission."+kind,event_id=new_id(),
+        collaboration_id=m["mission_id"],commitment_id=None,previous_event_id=None,
+        sender=m["initiator"] if offer else m["participant"],
+        recipient=m["participant"] if offer else m["initiator"],payload=payload))

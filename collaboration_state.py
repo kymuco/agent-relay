@@ -86,7 +86,11 @@ class CollaborationStore:
                         raise ProtocolError("thread_mismatch")
             elif thread is not None:
                 raise ProtocolError("thread_unexpected")
-            new=None if event["type"]=="conversation.message" else advance(current,event)
+            if event["type"].startswith("shared.mission."):
+                bound_thread=(event["payload"]["manifest"]["thread"] if event["type"]=="shared.mission.offered" else event["payload"]["thread"])
+                if thread!=bound_thread:
+                    raise ProtocolError("shared_thread_mismatch")
+            new=advance(current,event) if event["type"].startswith("commitment.") else None
         except ProtocolError as exc:
             if direction=="out":
                 raise
