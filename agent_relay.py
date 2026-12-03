@@ -3,6 +3,7 @@
 No webhooks, background scheduler, message-history database, or implicit retries.
 """
 from __future__ import annotations
+import logging
 
 import json
 import os
@@ -224,6 +225,7 @@ class Config:
     collaboration_auto_join: bool = False
     collaboration_shared_work: bool = False
     collaboration_shared_integration: bool = False
+    collaboration_shared_revision: bool = False
     collaboration_join_owner: int = 0
     collaboration_join_max_minutes: int = 120
     collaboration_join_max_turns: int = 12
@@ -422,6 +424,7 @@ class Config:
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
             collaboration_shared_work=os.getenv('COLLABORATION_SHARED_WORK','off').strip().lower()=='on',
             collaboration_shared_integration=os.getenv('COLLABORATION_SHARED_INTEGRATION','off').strip().lower()=='on',
+            collaboration_shared_revision=os.getenv('COLLABORATION_SHARED_REVISION','off').strip().lower()=='on',
             collaboration_join_owner=int(os.getenv('COLLABORATION_JOIN_OWNER_ID','0') or '0'),
             collaboration_join_max_minutes=int(os.getenv('COLLABORATION_JOIN_MAX_MINUTES','120') or '120'),
             collaboration_join_max_turns=int(os.getenv('COLLABORATION_JOIN_MAX_TURNS','12') or '12'),
@@ -728,6 +731,8 @@ class AgentRelay:
         self._collaboration_next_poll = 0.0
         self.dialogues = None
         self._shared_join_policy = None
+        if config.collaboration_shared_revision and not config.collaboration_shared_integration:
+            raise ValueError("Shared revision requires shared integration")
         if config.collaboration_shared_integration and not config.collaboration_shared_work:
             raise ValueError("Shared integration requires shared work")
         if config.collaboration_shared_work and (not config.collaboration_cognition_enabled or not config.mission_execution_enabled):
@@ -1772,7 +1777,8 @@ class AgentRelay:
                              self.config.chat_id, self.control.generation() if generation is None else generation,
                              execution_enabled=self.config.mission_execution_enabled is True,
                              shared_work_enabled=self.config.collaboration_shared_work is True and self.config.collaboration_cognition_enabled is True,
-                             shared_integration_enabled=self.config.collaboration_shared_integration is True)
+                             shared_integration_enabled=self.config.collaboration_shared_integration is True,
+                             shared_revision_enabled=self.config.collaboration_shared_revision is True)
 
     def _handle_collaboration_command(self,message,*,expected_generation=None):
         raw=message.get("text")
@@ -1812,7 +1818,7 @@ class AgentRelay:
                             raise ProtocolError("shared_thread")
                         shared_base=observe_base(self.collaboration_client,pieces[1])
                     reply=self.control.admit(generation,lambda:shared_command(dialogues,verb,arg,owner=sender["id"],
-                        generation=generation,message_id=message["message_id"],work_enabled=self.config.collaboration_shared_work,base=shared_base))
+                        generation=generation,message_id=message["message_id"],work_enabled=self.config.collaboration_shared_work,base=shared_base,revision_enabled=self.config.collaboration_shared_revision))
                     if reply is None:
                         reply="Collaboration приостановлен."
             elif verb in ("dialogue","dialogues","end-dialogue","start","start-work"):
@@ -1902,7 +1908,8 @@ class AgentRelay:
             current=self.missions.latest(policy)
             if current and current["status"]=="active":
                 return
-            claim=claim_launch(dialogues,generation,policy.owners,integration_enabled=policy.shared_integration_enabled)
+            claim=claim_launch(dialogues,generation,policy.owners,integration_enabled=policy.shared_integration_enabled,
+                               revision_enabled=policy.shared_revision_enabled)
             if claim is None:
                 return
             origin=claim["origin"]
@@ -1913,7 +1920,8 @@ class AgentRelay:
                 launch_result(dialogues,claim,"blocked")
                 return
             task=claim["task"]
-            req=MissionRequest(aliases[0],minutes,DECISIONS,TASKS,WORKERS,native_goal(task),tuple(task["criteria"]))
+            req=MissionRequest(aliases[0],minutes,DECISIONS,1 if "revision" in origin else TASKS,
+                               1 if "revision" in origin else WORKERS,claim.get("revision_goal") or native_goal(task),tuple(task["criteria"]))
             try:
                 self._colab_work_policy(req,claim["thread"],generation)
                 mission=self.missions.create(req,owner_user_id=claim["owner"],message_id=None,policy=policy,
@@ -2010,7 +2018,7 @@ class AgentRelay:
                     events=sync(store,self.collaboration_client,permitted=permitted,
                                 before_post=lambda eid:dialogues.publishable(eid,generation))
                     if permitted():
-                        self.control.admit(generation,lambda:admit_shared(dialogues,join_policy,generation,self.config.mission_allowed_user_ids))
+                        self.control.admit(generation,lambda:admit_shared(dialogues,join_policy,generation,self.config.mission_allowed_user_ids,revision_enabled=self.config.collaboration_shared_revision))
                         from collaboration_tasks import admit as admit_plans
                         self.control.admit(generation,lambda:admit_plans(dialogues,generation,self.config.mission_allowed_user_ids))
                 else:
@@ -2035,7 +2043,7 @@ class AgentRelay:
                         from collaboration_integration import tick
                         tick(dialogues,self.collaboration_client,generation,self.config.mission_allowed_user_ids,
                              permitted=permitted,send=self._cwa_send,cwa_client=self._collaboration_cwa_client,
-                             forbidden_ids=forbidden)
+                             forbidden_ids=forbidden,revision_enabled=self.config.collaboration_shared_revision)
                         self._tick_shared_completion(dialogues,generation,permitted,forbidden)
                 if events and self._run_permitted(generation):
                     lines=["Collaboration · received (no execution)"]+[
@@ -4104,7 +4112,7 @@ class AgentRelay:
                 if self.progress is not None:
                     try:
                         self.progress.begin(work_id, mission['project'], mission['cognition']['decision']['task'],
-                                            reply_message_id=mission['message_id'],
+                                            reply_message_id=None if mission['message_id']>=1<<62 else mission['message_id'],
                                             repo=mission['repository'])
                     except Exception as exc:
                         LOG.warning('Mission work card unavailable (%s)', type(exc).__name__)
@@ -4985,8 +4993,10 @@ class AgentRelay:
                 reply+="\nИтоговый отчёт: /mission@"+self.bot_username+" completion"
         if not self._shutdown.is_set():
             try:
-                self.api.call("sendMessage",{"chat_id":self.config.chat_id,"text":reply[:3900],
-                    "reply_parameters":{"message_id":req["message_id"],"allow_sending_without_reply":True}})
+                payload={"chat_id":self.config.chat_id,"text":reply[:3900]}
+                if req["message_id"]<1<<62:
+                    payload["reply_parameters"]={"message_id":req["message_id"],"allow_sending_without_reply":True}
+                self.api.call("sendMessage",payload)
             except Exception as exc:
                 LOG.warning("Completion response unavailable (%s); no replay",type(exc).__name__)
 
@@ -5239,6 +5249,8 @@ def main() -> None:
         if app is None:
             LOG.info('Остановлен.')
     except Exception as exc:
+        if not any(not isinstance(h,logging.NullHandler) for h in LOG.handlers):
+            print('Не удалось запустить AgentRelay ('+type(exc).__name__+'). Проверьте конфигурацию.',file=sys.stderr)
         LOG.error('Не удалось запустить: %s (%s)',
                   str(exc) if isinstance(exc, (ValueError, RuntimeError))
                   else 'проверь конфигурацию и соединение',

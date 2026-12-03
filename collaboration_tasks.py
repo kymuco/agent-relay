@@ -54,6 +54,7 @@ def validate_event(e):
     allowed=[fields|extra]
     if e["type"]=="shared.task.result":
         allowed.append(fields|extra|{"branch","completion_sha256"})
+        allowed.append(fields|extra|{"branch","completion_sha256","revision"})
     if (set(p) not in allowed or not matches(p["repository"],REPO_RE)
             or not matches(p["thread"],THREAD_RE) or p["thread"].rsplit("#",1)[0]!=p["repository"]
             or not matches(p["manifest_sha256"],DIGEST_RE) or not matches(p["plan_id"],ID_RE)
@@ -73,6 +74,10 @@ def validate_event(e):
         if ((p["branch"] is not None and not valid_task_branch(p["branch"],p["mission_id"]))
                 or (p["completion_sha256"] is not None and not matches(p["completion_sha256"],DIGEST_RE))):
             raise ProtocolError("task_result_identity")
+    if "revision" in p:
+        from collaboration_revision import valid_revision
+        if not valid_revision(p["revision"]) or p["mission_id"]==p["revision"]["previous_mission_id"]:
+            raise ProtocolError("task_revision")
     if len(encode(e))>MAX_EVENT_BYTES:
         raise ProtocolError("event_size")
     return e
@@ -98,6 +103,8 @@ def initialize(db):
         body BLOB NOT NULL,state TEXT NOT NULL, decision_event TEXT,
         launch TEXT NOT NULL DEFAULT 'unused',mission_id TEXT,result BLOB,peer_result BLOB)""")
     db.execute("CREATE TABLE IF NOT EXISTS shared_plan_seen(event_id TEXT PRIMARY KEY,outcome TEXT NOT NULL)")
+    from collaboration_revision import initialize as initialize_revision
+    initialize_revision(db)
 
 
 def current(db,mid):
@@ -194,9 +201,11 @@ def admit(dialogues,generation,owners):
                             db.execute("UPDATE shared_plans SET state=?,decision_event=? WHERE id=?",
                                        ("accepted" if kind.endswith("accepted") else "rejected",e["event_id"],p["plan_id"]))
                             outcome="applied"
-                        elif kind=="shared.task.result" and last["state"]=="accepted" and last["peer_result"] is None:
-                            db.execute("UPDATE shared_plans SET peer_result=? WHERE id=?",(encode(p),p["plan_id"]))
-                            outcome="applied"
+                        elif kind=="shared.task.result" and last["state"]=="accepted":
+                            from collaboration_revision import accept_result
+                            if accept_result(db,m,last["peer_result"],p):
+                                db.execute("UPDATE shared_plans SET peer_result=? WHERE id=?",(encode(p),p["plan_id"]))
+                                outcome="applied"
             db.execute("INSERT INTO shared_plan_seen VALUES (?,?)",(e["event_id"],outcome))
 
 
@@ -216,7 +225,10 @@ def native_goal(task):
 def valid_origin(origin):
     from collaboration_protocol import valid_base
     fields={"shared_id","manifest_sha256","plan_id","plan_sha256","actor","paths","deadline"}
-    return (isinstance(origin,dict) and set(origin) in (fields,fields|{"base"})
+    from collaboration_revision import valid_revision
+    return (isinstance(origin,dict) and set(origin) in (fields,fields|{"base"},fields|{"base","revision"})
+            and ("revision" not in origin or (valid_revision(origin["revision"]) and origin["base"]=={
+                "ref":"refs/heads/"+origin["revision"]["previous_branch"],"sha":origin["revision"]["previous_head"]}))
             and ("base" not in origin or valid_base(origin["base"]))
             and matches(origin["shared_id"],ID_RE) and matches(origin["plan_id"],ID_RE)
             and matches(origin["manifest_sha256"],DIGEST_RE) and matches(origin["plan_sha256"],DIGEST_RE)
@@ -224,7 +236,12 @@ def valid_origin(origin):
             and type(origin["deadline"]) is int and origin["deadline"]>0)
 
 
-def claim_launch(dialogues,generation,owners,*,integration_enabled=False):
+def claim_launch(dialogues,generation,owners,*,integration_enabled=False,revision_enabled=False):
+    if integration_enabled and revision_enabled:
+        from collaboration_revision import claim as claim_revision
+        revision=claim_revision(dialogues,generation,owners)
+        if revision is not None:
+            return revision
     now=int(dialogues.clock())
     with closing(dialogues.store.connect()) as db,db:
         db.execute("BEGIN IMMEDIATE")
@@ -248,6 +265,9 @@ def claim_launch(dialogues,generation,owners,*,integration_enabled=False):
 
 
 def launch_result(dialogues,claim,state,mid=None):
+    if "revision" in claim["origin"]:
+        from collaboration_revision import launched
+        return launched(dialogues,claim,state,mid)
     with closing(dialogues.store.connect()) as db,db:
         db.execute("UPDATE shared_plans SET launch=?,mission_id=? WHERE id=? AND launch='claimed'",
                    (state,mid,claim["plan_id"]))
@@ -255,6 +275,8 @@ def launch_result(dialogues,claim,state,mid=None):
 
 def observe(dialogues,lookup,generation,owners):
     """Reconcile exact typed origin and publish only observed terminal status."""
+    from collaboration_revision import observe as observe_revision
+    observe_revision(dialogues,lookup,generation,owners)
     store=dialogues.store
     with closing(store.connect()) as db:
         rows=db.execute("""SELECT p.id,p.body,s.manifest,p.mission_id,d.owner,d.generation,d.state,d.deadline

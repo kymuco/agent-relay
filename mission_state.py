@@ -65,6 +65,7 @@ class MissionPolicy:
     execution_enabled: bool = False
     shared_work_enabled: bool = False
     shared_integration_enabled: bool = False
+    shared_revision_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -230,6 +231,8 @@ class MissionStore:
             reason = "owner_or_chat_changed"
         elif policy.projects.get(grant["project"]) != grant["repository"]:
             reason = "project_scope_changed"
+        elif (grant.get("shared_origin") or {}).get("revision") and not policy.shared_revision_enabled:
+            reason = "shared_revision_disabled"
         elif (grant.get("shared_origin") or {}).get("base") and not policy.shared_integration_enabled:
             reason = "shared_integration_disabled"
         elif grant.get("shared_origin") is not None and not policy.shared_work_enabled:
@@ -272,7 +275,8 @@ class MissionStore:
             from collaboration_tasks import valid_origin
             if (not policy.shared_work_enabled or not valid_origin(shared_origin) or message_id is not None
                     or not autonomous or not auto_evidence
-                    or ("base" in shared_origin and not policy.shared_integration_enabled)):
+                    or ("base" in shared_origin and not policy.shared_integration_enabled)
+                    or ("revision" in shared_origin and (not policy.shared_revision_enabled or request.max_tasks!=1 or request.max_worker_turns!=1))):
                 raise MissionRejected("shared_origin_denied")
         elif type(message_id) is not int or not 0<message_id<(1<<62):
             raise MissionRejected("owner_not_allowed")

@@ -85,7 +85,7 @@ def attach(db,store,m,*,role,owner,generation,now,baseline,origin=None):
     return sid
 
 
-def start(dialogues,peer,thread,minutes,turns,goal,criteria,*,owner,generation,message_id,work_paths=None,base=None):
+def start(dialogues,peer,thread,minutes,turns,goal,criteria,*,owner,generation,message_id,work_paths=None,base=None,revision_limit=None):
     store=dialogues.store
     if (peer not in store.peers or thread not in store.threads or type(owner) is not int or owner<=0
             or type(message_id) is not int or message_id<=0 or type(generation) is not int or generation<0
@@ -99,6 +99,8 @@ def start(dialogues,peer,thread,minutes,turns,goal,criteria,*,owner,generation,m
         m["work_paths"]=work_paths
     if base is not None:
         m["base"]=base
+    if revision_limit is not None:
+        m["revision_limit"]=revision_limit
     validate_manifest(m)
     with closing(store.connect()) as db,db:
         db.execute("BEGIN IMMEDIATE")
@@ -111,7 +113,7 @@ def start(dialogues,peer,thread,minutes,turns,goal,criteria,*,owner,generation,m
     return m
 
 
-def admit(dialogues,policy,generation,owners):
+def admit(dialogues,policy,generation,owners,*,revision_enabled=False):
     store=dialogues.store
     now=int(dialogues.clock())
     if policy is not None:
@@ -152,6 +154,8 @@ def admit(dialogues,policy,generation,owners):
                 m=p["manifest"]
                 if policy is None:
                     outcome="auto_join_disabled"
+                elif "revision_limit" in m and not revision_enabled:
+                    outcome="revision_not_enabled"
                 elif (m["thread"]!=thread or m["created_at"]<since or stamp<since
                         or not m["created_at"]<=stamp<=m["deadline"] or now>=m["deadline"]
                         or m["deadline"]-m["created_at"]>policy.max_minutes*60
@@ -206,7 +210,7 @@ def publishable(db,eid,now,generation):
     return row is None or (row[0] in ("active","exhausted") and row[1]>now and row[2]==generation)
 
 
-def command(dialogues,verb,arg,*,owner,generation,message_id,work_enabled=False,base=None):
+def command(dialogues,verb,arg,*,owner,generation,message_id,work_enabled=False,base=None,revision_enabled=False):
     if verb=="shared-status":
         rows,seen=status(dialogues,generation)
         from collaboration_tasks import status as plan_status
@@ -215,6 +219,7 @@ def command(dialogues,verb,arg,*,owner,generation,message_id,work_enabled=False,
         return "\n".join([f'{x["id"]} · {x["role"]} · {x["state"]} · {x["used"]}/{x["turns"]}\nManifest: {x["digest"]}'
                           for x in rows]+["Admission: "+str(seen),plan_status(dialogues),integration_status(dialogues),completion_status(dialogues)])[:3700]
     work_paths=None
+    revision_limit=None
     if verb=="shared":
         parts=arg.split("|")
         if len(parts)!=3 or len(parts[0].split())!=4:
@@ -234,6 +239,11 @@ def command(dialogues,verb,arg,*,owner,generation,message_id,work_enabled=False,
             fields.add("work_paths")
             if not work_enabled:
                 raise ProtocolError("shared_work_disabled")
+        if verb=="shared-work" and isinstance(data,dict) and "revision_limit" in data:
+            if not revision_enabled or base is None or type(data["revision_limit"]) is not int or data["revision_limit"]!=1:
+                raise ProtocolError("revision_not_enabled")
+            fields.add("revision_limit")
+            revision_limit=data["revision_limit"]
         if not isinstance(data,dict) or set(data)!=fields:
             raise ProtocolError("shared_manifest_fields")
         minutes,turns,goal,criteria=(data[k] for k in ("minutes","turns","goal","criteria"))
@@ -242,5 +252,5 @@ def command(dialogues,verb,arg,*,owner,generation,message_id,work_enabled=False,
             work_paths=data["work_paths"]
             if not valid_paths(work_paths,16):
                 raise ProtocolError("manifest_work_paths")
-    m=start(dialogues,peer,thread,minutes,turns,goal,criteria,owner=owner,generation=generation,message_id=message_id,work_paths=work_paths,base=base)
+    m=start(dialogues,peer,thread,minutes,turns,goal,criteria,owner=owner,generation=generation,message_id=message_id,work_paths=work_paths,base=base,revision_limit=revision_limit)
     return "Shared Mission · "+m["mission_id"]+"\nManifest: "+manifest_digest(m)+"\nПредложение сохранено. "+("Разработка только после согласования плана и локального допуска." if work_paths else "Только планирование.")

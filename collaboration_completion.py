@@ -91,6 +91,8 @@ def checkpoint(git,m,plan,results):
     reviews={}
     for actor in (m["initiator"],m["participant"]):
         task=next(t for t in plan["tasks"] if t["agent"]==actor)
+        from collaboration_revision import verify_result
+        verify_result(git,m,plan,actor,results[actor])
         item=inspect_result(git,m,task,results[actor])
         items[actor]=item
         prs=git.prs(item["branch"],base)

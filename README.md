@@ -2201,3 +2201,16 @@ boundary or independently verified write attribution. The separate
 `COLLABORATION_TOKEN` is still authenticated by the Host. This setting does not
 make the main, coordinator, or cognition contexts read-only; their documented
 read-only acknowledgement conditions remain unchanged.
+
+
+### NA-08.8.1 bounded peer revision
+
+Both profiles must opt in with `COLLABORATION_SHARED_REVISION=on` (requires
+shared integration). New `shared-work` JSON may specify `"revision_limit":1`.
+A peer's authenticated exact-SHA `revise` review can then admit at most one
+new native mission per actor, pinned to the rejected result and limited to
+its original task paths, one commit, and the original shared deadline. Old
+missions are not reopened; earlier branches and reviews stay historical.
+New results must reference the preceding SHA and review digest. New reviews
+are bound to the replacement SHA. Unknown reviews and second revisions block.
+This does not provide a sandbox or permit changes outside existing scope.

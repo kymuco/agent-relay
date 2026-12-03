@@ -189,7 +189,7 @@ class WorkProgress:
                              stop_pending=bool(rec.get("stop_confirm_user")))
 
     def begin(self, work_id: int, project: str, task: str,
-              *, reply_message_id: int, thread_id: int | None = None,
+              *, reply_message_id: int | None, thread_id: int | None = None,
               repo: str = "") -> bool:
         with self._lock:
             rec: dict[str, Any] = {
@@ -206,9 +206,10 @@ class WorkProgress:
                 "chat_id": self.chat_id,
                 "text": text, "parse_mode": "HTML",
                 "reply_markup": self._markup(rec),
-                "reply_parameters": {"message_id": reply_message_id,
-                                     "allow_sending_without_reply": True},
             }
+            if type(reply_message_id) is int and 0<reply_message_id<(1<<62):
+                payload["reply_parameters"]={"message_id": reply_message_id,
+                                             "allow_sending_without_reply": True}
             if thread_id is not None:
                 payload["message_thread_id"] = thread_id
             # An ambiguous initial send is not retried.

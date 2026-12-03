@@ -182,7 +182,7 @@ def manifest_digest(m):
 
 def validate_manifest(m):
     fields={"schema","mission_id","initiator","participant","repository","thread","goal","criteria","created_at","deadline","turns"}
-    if not isinstance(m,dict) or set(m) not in (fields,fields|{"work_paths"},fields|{"work_paths","base"}):
+    if not isinstance(m,dict) or set(m) not in (fields,fields|{"work_paths"},fields|{"work_paths","base"},fields|{"work_paths","base","revision_limit"}):
         raise ProtocolError("manifest_fields")
     if (m["schema"]!=MANIFEST_SCHEMA or not matches(m["mission_id"],ID_RE)
             or not matches(m["initiator"],AGENT_RE) or not matches(m["participant"],AGENT_RE)
@@ -198,6 +198,8 @@ def validate_manifest(m):
         from collaboration_tasks import valid_paths
         if not valid_paths(m["work_paths"],16):
             raise ProtocolError("manifest_work_paths")
+    if "revision_limit" in m and (type(m["revision_limit"]) is not int or m["revision_limit"]!=1):
+        raise ProtocolError("manifest_revision_limit")
     if "base" in m and not valid_base(m["base"]):
         raise ProtocolError("manifest_base")
     return m
