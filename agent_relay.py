@@ -201,6 +201,7 @@ class Config:
     action_execute_ack: bool = False
     action_claim_file: str = '.agent-relay-action-claims.sqlite3'
     work_developer_auth_file: str = ''
+    work_github_login: str = ''
     agent_profile: str = ''
     agent_name: str = ''
     verify_final_text: bool = True
@@ -394,6 +395,7 @@ class Config:
             action_execute_ack=execute_ack,
             action_claim_file=os.getenv('ACTION_CLAIM_FILE', '.agent-relay-action-claims.sqlite3'),
             work_developer_auth_file=os.getenv('WORK_DEVELOPER_AUTH_FILE', '').strip(),
+            work_github_login=os.getenv('WORK_GITHUB_LOGIN', '').strip(),
             action_auto_projects=frozenset(x.strip() for x in os.getenv('ACTION_AUTO_PROJECTS', '').split(',') if x.strip()),
             action_observation_file=os.getenv('ACTION_OBSERVATION_FILE', '.agent-relay-action-observations.json'),
             verify_final_text=os.getenv('CWA_VERIFY_FINAL_TEXT', 'on').strip().lower() not in ('off', '0', 'false'),
@@ -812,7 +814,8 @@ class AgentRelay:
                 raise ValueError('GitHub work clients must be independent from Telegram chat')
             self._background = BackgroundDeveloper(
                 coordinator_client, developer_client,
-                registry, self._cwa_send, agent_name=self.agent_name)
+                registry, self._cwa_send, agent_name=self.agent_name,
+                github_login=config.work_github_login)
         self._shutdown = threading.Event()
         self._thread_lock = threading.Lock()
         self._managed_threads: set[threading.Thread] = set()

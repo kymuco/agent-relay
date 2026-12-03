@@ -313,18 +313,36 @@ def response_conversation_id(result: Any) -> str:
     return cid
 
 
+def github_account_instruction(login: str) -> str:
+    """Operator-selected connector identity; a model instruction, not an ACL."""
+    if not isinstance(login,str) or (login and not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?",login)):
+        raise ValueError("invalid WORK_GITHUB_LOGIN")
+    if not login:
+        return ""
+    return ("[AgentRelay / developer connector identity]\n"
+            "Use ONLY the GitHub connector connection whose authenticated login is "+login+
+            ". Before any repository operation call the authenticated-user/login tool "
+            "using that connection; verify its returned login equals "+login+
+            " (case-insensitive). For every subsequent GitHub tool call, including writes, "
+            "select the same account explicitly. Never fall back to another connection. "
+            "If account selection or identity verification is unavailable or mismatched, "
+            "return the requested blocked JSON without repository changes. "
+            "The operator-selected identity does not widen repository or task authority.\n\n")
+
+
 class BackgroundDeveloper:
     """Two conversations, two distinct CWA clients; main Telegram lane is free."""
 
     def __init__(self, coordinator_client: Any, developer_client: Any,
                  registry: ChatRegistry, send: Callable[..., Any], *,
-                 agent_name: str = 'assistant'):
+                 agent_name: str = 'assistant', github_login: str = ''):
         if coordinator_client is developer_client:
             raise ValueError("work lanes must use separate CWA clients")
         self.coordinator = coordinator_client
         self.developer = developer_client
         self.registry = registry
         self.agent_name = agent_name
+        self.account_instruction = github_account_instruction(github_login)
         self.send = send
 
     def _turn(self, lane: str, client: Any, prompt: str, *, work_id: int) -> str:
@@ -332,6 +350,8 @@ class BackgroundDeveloper:
         conversation = self.registry.get(lane)
         if conversation:
             params["conversation"] = conversation
+        if lane == "developer":
+            prompt = self.account_instruction + prompt
         result = self.send(prompt, purpose=f"work#{work_id}.{lane}", client=client, **params)
         returned_id = response_conversation_id(result)
         if not conversation:

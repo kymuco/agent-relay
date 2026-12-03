@@ -2188,3 +2188,16 @@ Opt in with COLLABORATION_SHARED_INTEGRATION=on on both agents. Shared work pins
 ### NA-08.7 — shared goal completion
 
 Both opted-in Hosts independently verify and test the exact integrated checkpoint, assess every original criterion and exchange matching votes. Only two positive votes admit completion. No default-branch merge; failed verification remains blocked. See GITHUB_COLLABORATION.md.
+
+
+### Developer connector account selection
+
+When several GitHub accounts are connected to the same ChatGPT account, set
+`WORK_GITHUB_LOGIN=kymuco` (or the agent's own GitHub login) in that profile.
+Every Developer turn, including repairs, instructs the model to verify the
+selected connector identity and explicitly use that account, or return blocked.
+Empty preserves legacy behavior. This is a model instruction, not a credential
+boundary or independently verified write attribution. The separate
+`COLLABORATION_TOKEN` is still authenticated by the Host. This setting does not
+make the main, coordinator, or cognition contexts read-only; their documented
+read-only acknowledgement conditions remain unchanged.
