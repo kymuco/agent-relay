@@ -100,6 +100,8 @@ def record_body(m,req,preview,*,head,observed_at,now):
                                  "used_worker_turns","max_worker_turns")},
         completion_kind="host_admitted_model_assessment",
         semantic_certification=False,execution_authorized=False,merge_authorized=False)
+    if m.get("semantic_repair"):
+        record["semantic_repair"]=m["semantic_repair"]
     if "post_goal" in req["identity"]:
         record["post_goal_assessment"]=dict(identity=req["identity"]["post_goal"],
             authority=m["goal_evaluation"]["request"]["post_goal_authority"],

@@ -223,6 +223,8 @@ def build_manifest(mission):
         coverage="incomplete" if gaps else "observed",
         conflicts=conflicts,gaps=gaps,limitations=limitations,
         goal_evaluated=False,execution_authorized=False)
+    if mission.get("semantic_repair"):
+        manifest["semantic_repair"]=mission["semantic_repair"]
     return {**manifest,"manifest_sha256":digest(manifest)}
 
 

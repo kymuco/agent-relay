@@ -53,8 +53,12 @@ def readiness(m):
     """Historical evidence readiness, independent of whether a grant is live."""
     if not enabled(m):
         return "not_opted_in"
-    if not source_bundle(m):
+    source=source_bundle(m)
+    if not source:
         return "source_not_ready"
+    repair=m.get("semantic_repair")
+    if repair and not set(repair["paths"]) <= {x["path"] for x in source["request"]["paths"]}:
+        return "repair_source_coverage_incomplete"
     if not test_provenance(m):
         return "tests_not_ready"
     if not scope_bundle(m):

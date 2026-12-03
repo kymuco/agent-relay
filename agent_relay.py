@@ -211,6 +211,7 @@ class Config:
     mission_cognition_ack: bool = False
     mission_execution_enabled: bool = False
     mission_goal_attachment: bool = False
+    mission_self_correction: bool = False
     collaboration_enabled: bool = False
     collaboration_url: str = ''
     collaboration_id: str = ''
@@ -410,6 +411,7 @@ class Config:
             mission_cognition_ack=os.getenv('MISSION_COGNITION_READ_ONLY_ACK', 'off').strip().lower() == 'on',
             mission_execution_enabled=os.getenv('MISSION_EXECUTION', 'off').strip().lower() == 'on',
             mission_goal_attachment=goal_attachment=='on',
+            mission_self_correction=os.getenv('MISSION_SELF_CORRECTION','off').strip().lower()=='on',
             collaboration_enabled=os.getenv('COLLABORATION_ENABLED','off').strip().lower()=='on',
             collaboration_url=os.getenv('COLLABORATION_MAILBOX_URL','').strip(),
             collaboration_id=os.getenv('COLLABORATION_AGENT_ID','').strip(),
@@ -654,6 +656,8 @@ class AgentRelay:
             raise ValueError('Mission cognition requires explicit read-only acknowledgement, owners and independent CWA client')
         if config.mission_execution_enabled and (not config.mission_cognition_enabled or config.action_mode != 'execute'):
             raise ValueError('Mission execution requires enabled mission cognition and Native Agency execute')
+        if config.mission_self_correction and not config.mission_execution_enabled:
+            raise ValueError('Semantic self-correction requires native mission execution')
         if config.mission_goal_attachment and not config.mission_cognition_enabled:
             raise ValueError('Mission goal attachment requires enabled mission cognition')
         me = api.call('getMe')
@@ -1778,7 +1782,8 @@ class AgentRelay:
                              execution_enabled=self.config.mission_execution_enabled is True,
                              shared_work_enabled=self.config.collaboration_shared_work is True and self.config.collaboration_cognition_enabled is True,
                              shared_integration_enabled=self.config.collaboration_shared_integration is True,
-                             shared_revision_enabled=self.config.collaboration_shared_revision is True)
+                             shared_revision_enabled=self.config.collaboration_shared_revision is True,
+                             semantic_repair_enabled=getattr(self.config,'mission_self_correction',False) is True)
 
     def _handle_collaboration_command(self,message,*,expected_generation=None):
         raw=message.get("text")
@@ -2117,6 +2122,8 @@ class AgentRelay:
                         reply += '\nДополнительно разрешены оценка цели, один ограниченный повтор её формата и один повтор формата каждой накопительной оценки и завершение после полной проверки Host в пределах исходного срока и бюджета.'
                     if auto_evidence:
                         reply += '\nАвтоматический сбор Source/Test/Scope: по исходному разрешению; подробные native unittest используются повторно без запуска.'
+                    if mission.get("semantic_repair_policy"):
+                        reply += '\nNA-07.9.1: одно семантическое исправление в исходной ветке, сроке и бюджете; новая оценка только нового SHA.'
                 elif mission and preview:
                     reply += '\nNA-07.5.1: предварительная проверка допуска, без исполнения.'
             elif verb == 'review':
@@ -2256,6 +2263,9 @@ class AgentRelay:
             elif verb == 'goal-recovery' and not argument:
                 policy=self._mission_policy()
                 reply=goal_recovery_status(self.missions.latest(policy),policy)
+            elif verb == 'semantic-repair' and not argument:
+                from mission_semantic_repair import status as semantic_status
+                reply=semantic_status(self.missions.latest(self._mission_policy()))
             elif verb == 'goal-evaluation':
                 criterion=argument.strip().upper()
                 if criterion and not re.fullmatch(r'C0[1-8]',criterion):
@@ -2502,7 +2512,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete / start-autonomous-evidence (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · goal-diagnostics · evaluate-goal · retry-goal <mission_id> · post-retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-recover <mission_id> · source-evidence · scope-acquire <mission_id> · scope-evidence [page] · auto-evidence · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete / start-autonomous-evidence (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · goal-diagnostics · semantic-repair · evaluate-goal · retry-goal <mission_id> · post-retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-recover <mission_id> · source-evidence · scope-acquire <mission_id> · scope-evidence [page] · auto-evidence · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -3110,16 +3120,23 @@ class AgentRelay:
                     if not permitted():
                         return
                     live_mission=self.missions.latest(self._mission_policy(generation))
-                    if live_mission and live_mission.get('mission_id')==mission_id and live_mission.get('shared_origin'):
+                    if live_mission and live_mission.get('mission_id')==mission_id:
+                        origin=live_mission.get('shared_origin') or {}
+                        repair=live_mission.get('semantic_repair') or {}
+                        allowed_paths=set(origin['paths']) if origin else None
+                        if repair.get('parent_sha')==expected_parent:
+                            allowed_paths=set(repair['paths']) if allowed_paths is None else allowed_paths & set(repair['paths'])
+                    else:
+                        allowed_paths=None
+                    if allowed_paths is not None:
                         from artifact_registry import _tree_entries
                         from mission_scope_evidence import delta
-                        origin=live_mission['shared_origin']
                         parent_identity=read_commit_identity(repo,expected_parent,permitted=permitted)
                         before=_tree_entries(repo,parent_identity['tree'],permitted=permitted) if parent_identity else None
                         after=_tree_entries(repo,child['tree'],permitted=permitted)
                         if before is None or after is None or not permitted() or any(
-                                change['path'] not in origin['paths'] for change in delta(before,after)):
-                            raise ValueError('Shared task commit scope unavailable or outside agreed paths')
+                                change['path'] not in allowed_paths for change in delta(before,after)):
+                            raise ValueError('Mission commit scope unavailable or outside agreed paths')
                     # Store the parsed report (untrusted claims) in the same
                     # SQLite transaction as the independent Git lineage proof.
                     # No later artifact/verification failure can erase this.
@@ -4207,7 +4224,9 @@ class AgentRelay:
                     **({'native_task_no':task_no} if task_no>2 else {}),
                     human_request=json.dumps({'goal':mission['goal'],'criteria':mission['criteria'],
                         'repository':mission['repository'],'scope':mission['scope'],
-                        'previous_result_DATA_ONLY':predecessor},ensure_ascii=False))
+                        'previous_result_DATA_ONLY':predecessor,
+                        **({'semantic_repair_DATA_ONLY':mission['semantic_repair']}
+                           if (mission.get('semantic_repair') or {}).get('task_no')==task_no else {})},ensure_ascii=False))
             finally:
                 try:
                     self.work.stop(expected_id=work_id)
@@ -4222,7 +4241,9 @@ class AgentRelay:
                 self._start_managed_thread(threading.Thread(target=run_reserved,daemon=True,
                     name=f'AgentRelayMissionSecond-{work_id}'))
                 launched = True
-                if task_no>2:
+                if (mission.get('semantic_repair') or {}).get('task_no')==task_no:
+                    LOG.info('NA-07.9.1 · semantic repair task %s work #%s reserved',task_no,work_id)
+                elif task_no>2:
                     LOG.info('NA-07.6.3.4.4.3 · autonomous task %s work #%s reserved',task_no,work_id)
                 elif mission.get('autonomous_dispatch'):
                     LOG.info('NA-07.6.3.4.4.1 · autonomous second work #%s reserved',work_id)

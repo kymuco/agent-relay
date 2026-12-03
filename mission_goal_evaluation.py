@@ -151,6 +151,10 @@ def build_contract(mission):
                 task_budget_used=cp["task_budget_used"],
                 used_decisions_at_claim=scope["request"]["authority"]["used_decisions_at_claim"],
                 bundle_sha256=scope["observation_sha256"],observation=scope["observation"]),scope["observation"])
+    if mission.get("semantic_repair"):
+        repair=mission["semantic_repair"]
+        add("R01","historical_semantic_repair","context","host_repair_archive",
+            repair,repair)
     # Coverage diagnostics may justify uncertainty, but never by themselves
     # substantiate a positive or negative semantic claim about the source.
     add("M01","manifest_diagnostics","context","host_manifest",

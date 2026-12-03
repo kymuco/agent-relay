@@ -93,11 +93,15 @@ def _verified_history(mission, *, require_latest_review=True):
         if decision["action"]!="propose_task" or decision["task"]!=t.get("task"):
             return None
         # An observed stopping decision cannot be silently bypassed.
-        if no<len(ledger) and parsed_review["action"]!="propose_task":
-            return None
         if no>1 and previous_review!=decision:
             return None
-        previous_review=parsed_review
+        if no<len(ledger) and parsed_review["action"]!="propose_task":
+            from mission_semantic_repair import transition
+            if not transition(mission,t,ledger[no]):
+                return None
+            previous_review=ledger[no]["decision"]
+        else:
+            previous_review=parsed_review
         parent,tree=sha,proof["tree_sha"]
         work_ids.add(wid);events.add(event);commits.add(sha);proposals.add(proposal)
     if (integration.get("head_sha")!=parent or integration.get("event_id")!=event
@@ -117,9 +121,15 @@ def native_admissions_valid(mission, ledger):
     if type(initial_budget.get("used_decisions")) is not int:
         return False
     from mission_review_recovery import extra_debits
+    from mission_semantic_repair import archived_debits, transition
+    repair=mission.get("semantic_repair") or {}
+    debits=archived_debits(mission)
+    repair_no=repair.get("task_no",0)
     for index in range(1,len(ledger)):
         t,previous=ledger[index],ledger[index-1]
         c=t.get("admission") or {}
+        if bool(c.get("semantic_repair")) != (repair_no==index+1) or (c.get("semantic_repair") and not transition(mission,previous,t)):
+            return False
         if (t.get("authority")!="autonomous_grant" or c.get("schema_version")!=1
                 or c.get("outcome")!="eligible_preview"
                 or c.get("reason")!="requires_fresh_remote_and_dispatch_admission"
@@ -140,9 +150,10 @@ def native_admissions_valid(mission, ledger):
         budget=c.get("budget") or {}
         if (any(budget.get(k)!=mission[k] for k in ("max_tasks","max_worker_turns","max_decisions"))
                 or budget.get("used_tasks")!=index or budget.get("used_worker_turns")!=index
-                or budget.get("used_decisions")!=initial_budget["used_decisions"]+index-1+extra_debits(ledger[:index])):
+                or budget.get("used_decisions")!=initial_budget["used_decisions"]+index-1+extra_debits(ledger[:index])
+                    +(debits if 2<repair_no<=index+1 else 0)):
             return False
-    return mission["used_decisions"]-mission.get("goal_evaluation_used_decisions",0)==initial_budget["used_decisions"]+len(ledger)-2+extra_debits(ledger)+int(
+    return mission["used_decisions"]-mission.get("goal_evaluation_used_decisions",0)-debits==initial_budget["used_decisions"]-(debits if repair_no==2 else 0)+len(ledger)-2+extra_debits(ledger)+int(
         (ledger[-1].get("review") or {}).get("claimed_at") is not None)
 
 
@@ -176,9 +187,14 @@ def evaluate_autonomous(mission, policy, facts, *, now: int):
         return outcome("wait","checkpoint_not_ready_or_unverified")
     last=ledger[-1]
     decision=last["review"]["decision"]
+    repair=None
     if decision["action"]!="propose_task":
-        return outcome("stop",decision["action"],task_no=last["task_no"],
-                       base_sha=last["result"]["commit_sha"])
+        from mission_semantic_repair import proposal
+        repair=proposal(mission,policy,now) if decision["action"]=="propose_finish" else None
+        if repair is None:
+            return outcome("stop",decision["action"],task_no=last["task_no"],
+                           base_sha=last["result"]["commit_sha"])
+        decision=repair["decision"]
     if (mission["used_decisions"]>=mission["max_decisions"]
             or mission["used_tasks"]>=mission["max_tasks"]
             or mission["used_worker_turns"]>=mission["max_worker_turns"]):
@@ -199,5 +215,7 @@ def evaluate_autonomous(mission, policy, facts, *, now: int):
         grant_sha256=digest(mission["autonomous_grant"]),history_sha256=digest(ledger),
         budget={k:mission[k] for k in ("used_tasks","used_worker_turns","used_decisions",
                                       "max_tasks","max_worker_turns","max_decisions")})
+    if repair:
+        identity["semantic_repair"]=repair
     return outcome("eligible_preview","requires_fresh_remote_and_dispatch_admission",
                    **identity,proposal_sha256=digest(identity))

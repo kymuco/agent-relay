@@ -158,6 +158,7 @@ def accumulated_review_prompt(mission: dict, agent_name: str) -> str:
         recoveries=mission.get("recoveries",[]),renewal=mission.get("renewal"),
         autonomous_grant=mission.get("autonomous_grant"),
         autonomous_dispatch=mission.get("autonomous_dispatch"),
+        **({"semantic_repair_DATA_ONLY":mission["semantic_repair"]} if mission.get("semantic_repair") else {}),
         remaining={kind:mission["max_"+kind]-mission["used_"+kind]
                    for kind in ("decisions","tasks","worker_turns")})
     return (

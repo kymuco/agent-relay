@@ -2214,3 +2214,23 @@ missions are not reopened; earlier branches and reviews stay historical.
 New results must reference the preceding SHA and review digest. New reviews
 are bound to the replacement SHA. Unknown reviews and second revisions block.
 This does not provide a sandbox or permit changes outside existing scope.
+
+
+### NA-07.9.1 — semantic self-correction
+
+`MISSION_SELF_CORRECTION=on` is a local opt-in for **new** autonomous-evidence
+missions (including shared native sub-missions). Existing grants are not
+amended. Requires native execution, at least two task/worker slots, and
+remaining decision/time budget. At most one semantic repair may follow a
+validated observed stopping assessment with partial/unsatisfied criteria
+supported by exact source evidence; unknown evidence, transport failure,
+manual evidence epochs, and exhausted/expired grants do not grant repair.
+The Host derives a bounded task, passes all findings as data, and reuses the
+same branch and exact parent. Only the earlier observed artifact paths (also
+within any shared allowlist) can change; the Developer must return all these
+files as required artifacts for the new assessment. The original raw
+assessment/evidence records are archived atomically with the task reservation.
+Original review, deadline and global budget stay intact. A fresh assessment
+epoch has up to two format attempts; prior assessment decisions still count.
+An interrupted reservation is not replayed. Read-only status:
+`/mission@<bot> semantic-repair`. This is not a sandbox or proof of semantics.

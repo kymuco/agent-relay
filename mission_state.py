@@ -66,6 +66,7 @@ class MissionPolicy:
     shared_work_enabled: bool = False
     shared_integration_enabled: bool = False
     shared_revision_enabled: bool = False
+    semantic_repair_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -203,6 +204,8 @@ class MissionStore:
             initialize_goal(db)
             initialize_goal_history(db)
             initialize_completion(db)
+            from mission_semantic_repair import initialize as initialize_semantic_repair
+            initialize_semantic_repair(db)
 
     @staticmethod
     def _row(row):
@@ -231,6 +234,8 @@ class MissionStore:
             reason = "owner_or_chat_changed"
         elif policy.projects.get(grant["project"]) != grant["repository"]:
             reason = "project_scope_changed"
+        elif grant.get("semantic_repair_policy") and not policy.semantic_repair_enabled:
+            reason = "semantic_repair_disabled"
         elif (grant.get("shared_origin") or {}).get("revision") and not policy.shared_revision_enabled:
             reason = "shared_revision_disabled"
         elif (grant.get("shared_origin") or {}).get("base") and not policy.shared_integration_enabled:
@@ -367,6 +372,9 @@ class MissionStore:
                 grant["accumulated_retry_policy"] = dict(AUTO_REVIEW_RETRY)
             if auto_evidence:
                 grant["evidence_policy"] = dict(AUTO_EVIDENCE)
+                if policy.semantic_repair_enabled and request.max_tasks>1 and request.max_worker_turns>1:
+                    from mission_semantic_repair import POLICY
+                    grant["semantic_repair_policy"]=dict(POLICY)
             body = json.dumps(grant, ensure_ascii=False, sort_keys=True)
             db.execute("""INSERT INTO missions(mission_id, chat_id, message_id, grant_body, status)
                           VALUES (?, ?, ?, ?, 'active')""",
@@ -578,6 +586,11 @@ class MissionStore:
             scope_row=read_scope_evidence(db,mission["mission_id"])
             if scope_row:
                 mission["scope_evidence"]=scope_row
+            from mission_semantic_repair import read as read_semantic_repair
+            repair=read_semantic_repair(db,mission["mission_id"])
+            if repair:
+                mission["semantic_repair"]=repair
+                mission["used_decisions"]+=repair["evaluation_debits"]
             goal_eval=read_goal(db,mission["mission_id"])
             if goal_eval:
                 mission["goal_evaluation"]=goal_eval
@@ -1614,6 +1627,9 @@ class MissionStore:
             if not cp or cp!=latest_review.get("checkpoint"):
                 return None
             mid,n=mission["mission_id"],candidate["task_no"]
+            if candidate.get("semantic_repair"):
+                from mission_semantic_repair import archive
+                archive(db,mission,candidate)
             db.execute("""INSERT INTO mission_native_tasks
                 (mission_id,task_no,depends_on_task_no,branch,proposal_sha256,base_sha,decision_body,state,reserved_at)
                 VALUES (?,?,?,?,?,?,?,'reserved',?)""",(mid,n,n-1,candidate["branch"],
@@ -1864,6 +1880,9 @@ class MissionStore:
             if candidate["outcome"]!="eligible_preview" or candidate["task_no"]!=2:
                 return None
             mid = mission["mission_id"]
+            if candidate.get("semantic_repair"):
+                from mission_semantic_repair import archive
+                archive(db,mission,candidate)
             # message_id is the original human grant source. The separate
             # immutable record distinguishes automatic from explicit amendments.
             db.execute("""INSERT INTO mission_second_task

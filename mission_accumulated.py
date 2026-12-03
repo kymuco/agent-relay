@@ -70,8 +70,13 @@ def autonomous_accumulated_checkpoint(mission):
     budget=candidate.get("budget") or {}
     if (any(budget.get(k)!=mission[k] for k in ("max_tasks","max_worker_turns","max_decisions"))
             or budget.get("used_tasks")!=1 or budget.get("used_worker_turns")!=1
-            or budget.get("used_decisions")!=mission["used_decisions"]-int(bool((last.get("review") or {}).get("recovery")))-int(
+            or budget.get("used_decisions")!=mission["used_decisions"]-mission.get("goal_evaluation_used_decisions",0)-int(bool((last.get("review") or {}).get("recovery")))-int(
                 (last.get("review") or {}).get("claimed_at") is not None)):
+        return None
+    from mission_semantic_repair import transition
+    if bool(candidate.get("semantic_repair")) != ((mission.get("semantic_repair") or {}).get("task_no")==2):
+        return None
+    if candidate.get("semantic_repair") and not transition(mission,first,last):
         return None
     history=[first,{**last,"review":None}]
     return dict(mission_id=mission["mission_id"],generation=mission["generation"],
