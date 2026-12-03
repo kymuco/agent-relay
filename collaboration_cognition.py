@@ -13,6 +13,7 @@ from collaboration_protocol import ProtocolError, bounded, encode, decode, new_i
 import collaboration_initiative as initiative
 import collaboration_shared as shared
 import collaboration_tasks as tasks
+import collaboration_negotiation_recovery as recovery
 from github_work import strict_object
 
 MAX_TURNS=24
@@ -57,6 +58,7 @@ class DialogueStore:
             initiative.initialize(db)
             shared.initialize(db)
             tasks.initialize(db)
+            recovery.initialize(db)
             from collaboration_integration import initialize as initialize_integration
             initialize_integration(db)
             from collaboration_completion import initialize as initialize_completion
@@ -130,6 +132,10 @@ class DialogueStore:
                 if common:
                     extra,plan=tasks.context(db,common,shared_work_enabled and ("base" not in common["manifest"] or shared_integration_enabled))
                     caps.update(extra)
+                    repair=recovery.claim(db,sid,common,caps,plan,generation,limit-used-1,
+                                          shared_work_enabled and ("base" not in common["manifest"] or shared_integration_enabled))
+                    if repair is not None:
+                        return repair
                     if "base" in common["manifest"] and plan and plan["state"]=="accepted":
                         # The Host owns progress after plan acceptance. Do not let chat stop verification.
                         continue
@@ -181,7 +187,7 @@ class DialogueStore:
                                 capabilities=caps,shared=common,plan=plan)
         return None
 
-    def finish(self,claim,decision=None,*,conversation_id=None,failure=None):
+    def finish(self,claim,decision=None,*,conversation_id=None,failure=None,reason=None):
         """Store only fixed outcome codes; the reply itself is an outbox event."""
         eid=claim.get("trigger_id") or claim["event"]["event_id"]
         now=int(self.clock())
@@ -196,6 +202,13 @@ class DialogueStore:
                    and now<row[2] and row[5:]==(claim["thread"],claim["peer"]))
             outcome=failure or "discarded"
             reply_id=None
+            if valid and failure=="format_failed":
+                if (not isinstance(conversation_id,str) or not conversation_id.strip()
+                        or db.execute("SELECT 1 FROM dialogue_turns WHERE conversation_id=?",(conversation_id,)).fetchone()):
+                    # Direct callers may lack an identity; do not retry ambiguous responses.
+                    outcome="identity_failed"
+                    reason=outcome
+                    conversation_id=None
             if valid and decision is not None and failure is None:
                 if (not isinstance(conversation_id,str) or not conversation_id.strip()
                         or db.execute("SELECT 1 FROM dialogue_turns WHERE conversation_id=?",(conversation_id,)).fetchone()):
@@ -214,9 +227,10 @@ class DialogueStore:
                         db.execute("SAVEPOINT plan_decision")
                         try:
                             reply_id=tasks.decide(db,self.store,common,decision)
-                        except ProtocolError:
+                        except ProtocolError as exc:
                             db.execute("ROLLBACK TO plan_decision")
                             outcome="plan_rejected_by_host"
+                            reason=recovery.safe_code(str(exc),outcome)
                         finally:
                             db.execute("RELEASE plan_decision")
                     elif outcome=="propose_review" and outcome in claim.get("capabilities",{}):
@@ -228,8 +242,12 @@ class DialogueStore:
                         initiative.reserve_development(db,claim["dialogue_id"])
                     elif outcome=="stop":
                         db.execute("UPDATE dialogues SET state='closed' WHERE id=?",(claim["dialogue_id"],))
-            else:
+            elif not (valid and failure=="format_failed" and outcome=="format_failed"):
                 conversation_id=None
+            if outcome=="ignore" and recovery.actionable(claim.get("capabilities",{})):
+                reason="actionable_ignore"
+            recovery.finish(db,claim,outcome,reason or (outcome if failure else None),valid,
+                            row[3] if row else 0,row[4] if row else 0)
             if valid and row[3]>=row[4]:
                 db.execute("UPDATE dialogues SET state='exhausted' WHERE id=? AND state='active'",(claim["dialogue_id"],))
             db.execute("UPDATE dialogue_turns SET state=?,reply_id=?,conversation_id=? WHERE event_id=?",
@@ -265,6 +283,8 @@ def prompt_for(claim,agent):
               remaining_turns=claim["remaining"],latest=claim["event"]["payload"].get("text") if claim["event"] else None,
               conversation=claim["context"])
     caps=claim.get("capabilities",{})
+    if claim.get("recovery"):
+        data["recovery"]=claim["recovery"]
     if claim.get("shared"):
         data.update(manifest=claim["shared"]["manifest"],manifest_sha256=claim["shared"]["digest"],
                     trigger=claim["trigger"],capabilities=caps,plan=claim.get("plan"),host_fact=claim.get("fact"))
@@ -276,6 +296,10 @@ def prompt_for(claim,agent):
                 "Advance the immutable manifest by choosing one advertised action. Propose a plan only as initiator; "
                 "both tasks must be useful, independent, assigned to different participants and have disjoint exact paths within work_paths. "
                 "For propose_task return JSON {action,tasks:[{agent,goal,criteria,paths},...]} with exactly two tasks. "
+                "Each goal is at most 500 characters; 1–8 criteria, each at most 400 characters; 1–4 exact paths per task. "
+                "Use one JSON object only, no prose or extra keys. If recovery is present, the previous decision was not admitted; "
+                "correct it using the fixed reason, current capabilities and original evidence. Do not repeat an accepted action. "
+                "When propose_task or accept_task is available, make concrete progress rather than ignore. "
                 "For accept_task return {action,plan_id,plan_sha256}; for counter_propose add reason. "
                 "The exact plan SHA-256 is supplied below. Accept only a coherent plan within the original goal. "
                 "After mutual acceptance the Host may launch its own bounded NA-07 mission; do not claim execution or completion before Host evidence. "

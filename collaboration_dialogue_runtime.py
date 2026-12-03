@@ -57,8 +57,12 @@ def run_dialogue_once(dialogues,control,client,send,*,generation,permitted,forbi
         return True
     try:
         decision=parse_action(getattr(result,"text",None),claim["capabilities"])
-    except ProtocolError:
-        dialogues.finish(claim,failure="format_failed")
+    except ProtocolError as exc:
+        from collaboration_negotiation_recovery import safe_code
+        admitted=control.admit(generation,lambda:dialogues.finish(claim,failure="format_failed",
+            reason=safe_code(str(exc)),conversation_id=cid)) if permitted() else None
+        if admitted is None:
+            dialogues.finish(claim,failure="discarded")
         return True
     if not permitted():
         dialogues.finish(claim,failure="discarded")

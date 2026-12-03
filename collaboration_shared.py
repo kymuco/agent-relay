@@ -190,7 +190,9 @@ def status(dialogues,generation):
         rows=db.execute("""SELECT s.id,s.digest,s.role,s.ready,d.state,d.generation,d.deadline,d.used,d.max_turns
             FROM shared_sessions s JOIN dialogues d ON s.dialogue_id=d.id ORDER BY s.rowid DESC LIMIT 10""").fetchall()
         seen=db.execute("SELECT outcome,count(*) FROM shared_seen GROUP BY outcome ORDER BY outcome").fetchall()
-    return [dict(id=mid,digest=digest,role=role,used=used,turns=turns,
+        from collaboration_negotiation_recovery import describe
+        diagnostics={mid:describe(db,sid) for mid,sid in db.execute("SELECT id,dialogue_id FROM shared_sessions")}
+    return [dict(id=mid,digest=digest,role=role,used=used,turns=turns,diagnostics=diagnostics.get(mid,""),
             state=("generation_changed" if gen!=generation else "expired" if deadline<=now
                    else "awaiting_join" if state=="active" and not ready else state))
             for mid,digest,role,ready,state,gen,deadline,used,turns in rows],dict(seen)
@@ -216,7 +218,7 @@ def command(dialogues,verb,arg,*,owner,generation,message_id,work_enabled=False,
         from collaboration_tasks import status as plan_status
         from collaboration_integration import status as integration_status
         from collaboration_completion import status as completion_status
-        return "\n".join([f'{x["id"]} · {x["role"]} · {x["state"]} · {x["used"]}/{x["turns"]}\nManifest: {x["digest"]}'
+        return "\n".join([f'{x["id"]} · {x["role"]} · {x["state"]} · {x["used"]}/{x["turns"]}\nManifest: {x["digest"]}\n{x["diagnostics"]}'
                           for x in rows]+["Admission: "+str(seen),plan_status(dialogues),integration_status(dialogues),completion_status(dialogues)])[:3700]
     work_paths=None
     revision_limit=None

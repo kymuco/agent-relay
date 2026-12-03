@@ -58,5 +58,7 @@ def parse_action(text,capabilities):
             elif data["text"]!="":
                 raise ProtocolError("initiative_format")
         return data
+    except ProtocolError:
+        raise
     except (ValueError,UnicodeError,RecursionError) as exc:
         raise ProtocolError("initiative_format") from exc

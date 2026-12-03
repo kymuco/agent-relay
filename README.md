@@ -2234,3 +2234,8 @@ Original review, deadline and global budget stay intact. A fresh assessment
 epoch has up to two format attempts; prior assessment decisions still count.
 An interrupted reservation is not replayed. Read-only status:
 `/mission@<bot> semantic-repair`. This is not a sandbox or proof of semantics.
+
+
+### NA-08.8.2 — negotiation recovery
+
+Shared-work negotiation now preserves fixed parser/admission reason codes in the local collaboration database. A verified fresh model response rejected for format or plan admission, or an ignore while an actionable plan capability exists, can trigger at most two new repair turns per original observation. Each turn consumes the existing dialogue budget. Repair uses a fresh isolated conversation, the original bounded observation and a fixed reason, never rejected raw model text. Current owner, generation, deadline, manifest, plan, capabilities and work policy must still match; accepted plans are not replayed. Pending repairs survive restart; claimed/interrupted calls, ambiguous transport failures and identity failures are not retried automatically. Exhausted repair chains are reported as blocked in shared-status; a new independently admitted event can still make progress. This is bounded local recovery, not a general peer timeout/watchdog. Historical failures without a saved observation are not replayed. Use a new shared mission after closing old dialogues to exercise the new behavior.
