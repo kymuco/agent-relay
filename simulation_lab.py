@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from agent_control import ControlState
 from collaboration_cognition import DialogueStore
+from collaboration_state import CollaborationStore
 from collaboration_dialogue_runtime import run_dialogue_once
 from collaboration_github import GitHubDiscussion, sync_github, extract, render
 from collaboration_protocol import manifest_digest
