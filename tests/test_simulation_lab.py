@@ -1,0 +1,304 @@
+"""NA-08.9.1: offline multi-node scenarios. Known gaps are characterization,
+not acceptance of the desired future liveness property.
+"""
+import base64
+from contextlib import closing
+from copy import deepcopy
+from pathlib import Path
+import tempfile
+import unittest
+
+from collaboration_protocol import encode, message, ProtocolError, manifest_digest
+import collaboration_tasks as tasks
+from simulation_lab import SimulationLab, THREAD, OTHER, REPO, ACCOUNTS, WORK, propose, accept, ignore
+
+
+class SimulationTests(unittest.TestCase):
+    def lab(self):
+        tmp = tempfile.TemporaryDirectory(prefix="agentrelay-scenario-")
+        self.addCleanup(tmp.cleanup)
+        return SimulationLab(Path(tmp.name))
+
+    def test_n01_exact_agreement_and_one_reservation_per_node(self):
+        lab = self.lab()
+        lab.agree()
+        a,b = lab.a,lab.b
+        self.assertEqual(a.plan()["state"],"accepted")
+        self.assertEqual(b.plan()["state"],"accepted")
+        self.assertEqual(a.plan()["plan"],b.plan()["plan"])
+        for node,path in ((a,"a.py"),(b,"b.py")):
+            claim = node.claim_launch()
+            self.assertEqual(claim["origin"]["paths"],[path])
+            self.assertEqual(claim["origin"]["manifest_sha256"],manifest_digest(lab.manifest))
+            self.assertEqual(claim["origin"]["actor"],node.actor)
+            self.assertIsNone(node.claim_launch())
+        self.assertNotEqual(a.store.path,b.store.path)
+        self.assertTrue(all(c["isolated"] for n in (a,b) for c in n.calls))
+        self.assertIn("native_reservation",lab.jsonl())
+
+    def test_n02_invalid_then_valid_recovery(self):
+        lab = self.lab()
+        lab.join()
+        a,b = lab.a,lab.b
+        a.queue("not JSON",propose)
+        self.assertTrue(a.cognize())
+        self.assertEqual(a.last_turn()["state"],"format_failed")
+        self.assertEqual(a.store.pending(),[])
+        self.assertTrue(a.cognize())
+        self.assertEqual(a.last_turn()["state"],"propose_task")
+        self.assertEqual(a.calls[1]["recovery"]["attempt"],1)
+        self.assertEqual(a.calls[0]["manifest_sha256"],a.calls[1]["manifest_sha256"])
+        self.assertEqual(a.calls[0]["remaining"]-1,a.calls[1]["remaining"])
+        self.assertEqual(a.calls[0]["capabilities"],a.calls[1]["capabilities"])
+        self.assertNotEqual(a.calls[0]["conversation_id"],a.calls[1]["conversation_id"])
+        lab.transfer(a,b)
+        lab.accept()
+        self.assertEqual(a.session()["used"],2)
+        self.assertIsNotNone(a.claim_launch())
+
+    def test_n03_bounded_invalid_and_actionable_ignore(self):
+        for reply in ("bad JSON",ignore):
+            with self.subTest(reply=str(reply)):
+                lab = self.lab()
+                lab.join()
+                a = lab.a
+                a.queue(reply,reply,reply)
+                for _ in range(3):
+                    self.assertTrue(a.cognize())
+                self.assertFalse(a.cognize())
+                self.assertEqual(a.session()["used"],3)
+                self.assertIn("Recovery: blocked",a.session()["diagnostics"])
+                self.assertIsNone(a.claim_launch())
+                self.assertEqual(a.store.pending(),[])
+
+    def test_n03_original_budget_is_a_hard_ceiling(self):
+        lab = self.lab()
+        lab.join(turns=1)
+        a = lab.a
+        a.queue("invalid")
+        self.assertTrue(a.cognize())
+        self.assertFalse(a.cognize())
+        self.assertEqual(a.session()["used"],1)
+        self.assertEqual(a.session()["state"],"exhausted")
+
+    def test_n04_restart_pending_and_claimed(self):
+        for claimed in (False,True):
+            with self.subTest(claimed=claimed):
+                lab = self.lab()
+                lab.join()
+                a = lab.a
+                a.queue("bad")
+                self.assertTrue(a.cognize())
+                if claimed:
+                    self.assertIsNotNone(a.dialogues.claim(a.generation,owners=a.owners,
+                        shared_work_enabled=True,shared_integration_enabled=True))
+                a.restart()
+                if claimed:
+                    self.assertFalse(a.cognize())
+                    self.assertIn("interrupted",a.session()["diagnostics"])
+                    self.assertEqual(a.store.pending(),[])
+                else:
+                    a.queue(propose)
+                    self.assertTrue(a.cognize())
+                    self.assertEqual(a.store.pending()[0]["type"],"shared.plan.proposed")
+
+    def test_n05_duplicate_spoof_wrong_recipient_tampered_manifest(self):
+        lab = self.lab()
+        m = lab.offer()
+        a,b = lab.a,lab.b
+        e = a.store.pending()[0]
+        lab.github.inject(THREAD,e,author=ACCOUNTS[b.actor])
+        wrong = message(a.actor,"another",REPO,"wrong recipient")
+        lab.github.inject(THREAD,wrong)
+        tampered = deepcopy(e)
+        tampered["payload"]["manifest"]["goal"] = "different"
+        raw = base64.urlsafe_b64encode(encode(tampered)).decode("ascii")
+        lab.github.inject(THREAD,author=ACCOUNTS[a.actor],body="fake\n\n<!-- agentrelay-v1:"+raw+" -->")
+        self.assertEqual(b.sync(),[])
+        b.admit()
+        self.assertIsNone(b.session())
+        lab.transfer(a,b)
+        lab.github.inject(THREAD,e)  # same event ID, separate comment ID
+        self.assertEqual(b.sync(),[])
+        b.admit()
+        self.assertEqual(b.session()["id"],m["mission_id"])
+        self.assertEqual(b.store.delivery_status()["pending"],1)  # exactly one join
+        lab.transfer(b,a)
+        lab.propose()
+        plan_event = a.plan()["plan"]
+        lab.accept()
+        self.assertEqual(a.plan()["plan"],plan_event)
+        self.assertIsNotNone(b.claim_launch())
+        self.assertIsNone(b.claim_launch())
+
+    def test_n06_stop_and_expiry_during_cognition(self):
+        for stop in (True,False):
+            with self.subTest(stop=stop):
+                lab = self.lab()
+                lab.join()
+                a = lab.a
+                def interrupted(data):
+                    if stop:
+                        a.control.stop()
+                    else:
+                        lab.advance(1801)
+                    return propose(data)
+                a.queue(interrupted)
+                self.assertTrue(a.cognize())
+                self.assertEqual(a.last_turn()["state"],"discarded")
+                self.assertEqual(a.store.pending(),[])
+                self.assertIsNone(a.claim_launch())
+                self.assertFalse(a.cognize())
+
+    def test_n07_wrong_digest_and_outside_paths(self):
+        lab = self.lab()
+        lab.join()
+        a,b = lab.a,lab.b
+        def bad_paths(data):
+            d = propose(data)
+            d["tasks"][1]["paths"] = ["outside.py"]
+            return d
+        a.queue(bad_paths,propose)
+        self.assertTrue(a.cognize())
+        self.assertEqual(a.last_turn()["state"],"plan_rejected_by_host")
+        self.assertIsNone(a.claim_launch())
+        self.assertTrue(a.cognize())
+        lab.transfer(a,b)
+        def bad_digest(data):
+            d = accept(data)
+            d["plan_sha256"] = "0"*64
+            return d
+        b.queue(bad_digest)
+        self.assertTrue(b.cognize())
+        self.assertEqual(b.last_turn()["state"],"plan_rejected_by_host")
+        self.assertIsNone(b.claim_launch())
+        self.assertIsNone(a.claim_launch())
+        self.assertEqual(b.store.pending(),[])
+
+    def test_n08_characterization_both_wait_and_active_lock(self):
+        lab = self.lab()
+        lab.join()
+        a,b = lab.a,lab.b
+        a.queue(ignore,ignore,ignore)
+        b.queue(ignore)
+        for _ in range(3):
+            self.assertTrue(a.cognize())
+        self.assertTrue(b.cognize())
+        for _ in range(2):
+            lab.advance(10)
+            self.assertFalse(a.tick())
+            self.assertFalse(b.tick())
+        # Known gap A2: no useful next event, but both sessions still active.
+        self.assertEqual(a.session()["state"],"active")
+        self.assertEqual(b.session()["state"],"active")
+        self.assertIn("Recovery: blocked",a.session()["diagnostics"])
+        with self.assertRaisesRegex(ProtocolError,"shared_dialogue_busy"):
+            from collaboration_shared import start
+            start(a.dialogues,b.actor,THREAD,10,4,"New objective",["Check"],
+                  owner=a.owner,generation=a.generation,message_id=124)
+
+    def test_n08_characterization_peer_offline_until_expiry(self):
+        lab = self.lab()
+        lab.offer()
+        lab.github.offline.add(lab.b.actor)
+        lab.a.sync()
+        self.assertEqual(lab.b.sync(),[])
+        self.assertFalse(lab.a.cognize())
+        self.assertEqual(lab.a.session()["state"],"awaiting_join")
+        lab.advance(1801)
+        self.assertFalse(lab.a.cognize())
+        self.assertEqual(lab.a.session()["state"],"expired")
+
+    def test_n09_characterization_ambiguous_first_post_blocks_independent_event(self):
+        lab = self.lab()
+        a = lab.a
+        first = a.store.say(a.peer,REPO,"first",thread=THREAD)
+        later = a.store.say(a.peer,REPO,"independent",thread=OTHER)
+        lab.github.fault[a.actor] = "before"
+        a.sync()
+        a.restart()
+        for _ in range(3):
+            lab.advance(10)
+            a.sync()
+        self.assertEqual(lab.github.posts[first["event_id"]],1)
+        self.assertEqual(lab.github.posts[later["event_id"]],0)
+        self.assertEqual(a.store.delivery_status(),dict(pending=2,reconciliation_required=1))
+        self.assertEqual(a.store.pending()[0],first)
+
+    def test_n10_response_loss_reconciles_without_repost(self):
+        lab = self.lab()
+        a,b = lab.a,lab.b
+        e = a.store.say(a.peer,REPO,"delivered",thread=THREAD)
+        lab.github.fault[a.actor] = "after"
+        a.sync()
+        self.assertEqual(a.store.delivery_status()["reconciliation_required"],1)
+        a.restart()
+        self.assertEqual(b.sync(),[e])
+        a.sync()
+        self.assertEqual(a.store.delivery_status()["pending"],0)
+        self.assertEqual(lab.github.posts[e["event_id"]],1)
+        self.assertEqual(b.sync(),[])
+
+    def test_n11_reservation_restart_and_exact_origin_reconciliation(self):
+        lab = self.lab()
+        lab.agree()
+        a = lab.a
+        claim = a.claim_launch()
+        a.restart()
+        self.assertIsNone(a.claim_launch())
+        def observe(value):
+            tasks.observe(a.dialogues,lambda origin:value,a.generation,a.owners)
+        observe(None)
+        self.assertEqual(a.plan()["launch"],"claimed")
+        self.assertIsNone(a.plan()["mission_id"])
+        # Controlled native observation, not a real NA-07 execution.
+        fixture = dict(shared_origin=deepcopy(claim["origin"]),owner_user_id=a.owner,
+                       mission_id="1"*32,repository=REPO,status="active")
+        wrong = deepcopy(fixture)
+        wrong["shared_origin"]["paths"] = ["wrong.py"]
+        observe(wrong)
+        self.assertEqual(a.plan()["launch"],"claimed")
+        observe(fixture)
+        observe(fixture)
+        self.assertEqual(a.plan()["launch"],"launched")
+        self.assertEqual(a.plan()["mission_id"],fixture["mission_id"])
+        self.assertIsNone(a.plan()["result"])
+        self.assertIsNone(a.claim_launch())
+
+    def test_n12_stale_repair_fixture_after_accepted_plan(self):
+        lab = self.lab()
+        lab.join()
+        a = lab.a
+        a.queue("bad",propose)
+        self.assertTrue(a.cognize())
+        with closing(a.store.connect()) as db:
+            old = db.execute("SELECT * FROM negotiation_recovery").fetchone()
+        self.assertTrue(a.cognize())
+        lab.transfer(a,lab.b)
+        lab.accept()
+        self.assertEqual(a.plan()["state"],"accepted")
+        first = a.claim_launch()
+        self.assertIsNotNone(first)
+        # Deliberate stale-state fault injection. This is not a normal
+        # transition, and does not authorize an effect.
+        with closing(a.store.connect()) as db,db:
+            db.execute("INSERT OR REPLACE INTO negotiation_recovery VALUES (?,?,?,?,?,?)",old)
+        a.restart()
+        self.assertFalse(a.cognize())
+        self.assertEqual(a.plan()["state"],"accepted")
+        self.assertIn("recovery_context_changed",a.session()["diagnostics"])
+        self.assertIsNone(a.claim_launch())
+
+    def test_n13_characterization_participant_plan_snapshot_mutated_by_prompt(self):
+        lab = self.lab()
+        lab.join()
+        lab.propose()
+        b = lab.b
+        b.queue("bad")
+        self.assertTrue(b.cognize())
+        # Source-derived additional gap: prompt_for adds plan_sha256 to
+        # claim.plan in place. Saved snapshot no longer equals tasks.context.
+        self.assertFalse(b.cognize())
+        self.assertIn("recovery_context_changed",b.session()["diagnostics"])
+        self.assertEqual(b.plan()["state"],"proposed")
+        self.assertIsNone(b.claim_launch())
