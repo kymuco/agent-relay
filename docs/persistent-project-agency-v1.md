@@ -57,6 +57,54 @@ expiry, owner/chat/profile isolation, scope mismatch, rollback and Host
 command/stop fences. Run:
 `python -m unittest discover -s tests -p "test_project_kernel.py" -v`.
 
+## NA-09.2a — Durable Human Intent Inbox
+
+Opt in with `PROJECT_INTENT=on` and `PROJECT_KERNEL=on`. Explicitly
+address the local agent and use an existing project alias owned by the
+sender:
+```
+/intent@RagnaBot demo | I remembered that Android background operation is optional.
+/intent@RagnaBot list demo
+/intent@RagnaBot show INTENT_ID
+/intent@RagnaBot classify INTENT_ID requirement | Android foreground operation is enough.
+```
+The journal stores exact Telegram text, sender, chat, message/update IDs,
+receipt time and immutable project binding. The owner may record one
+advisory classification (observation, preference, idea, requirement,
+direction, prohibition, assignment, unclear). Original receipt and
+interpretation are separate records; no application, grant, task, mission,
+publication or LLM call follows. Classification is an explicit bootstrap
+operation, not automatic natural-language inference. Subsequent corrections
+can be recorded as new intents. Reads include pagination and counts.
+Receipt and interpretation remain possible while paused because they are
+metadata only, never permission to act.
+
+In direct processing, normal polling and startup drain, addressed intent
+updates are processed before cursor advancement, bypassing the volatile
+CWA queue. The transaction stores receipt and payload together; exact
+replay returns the same ID, conflicting source IDs are rejected. A
+storage/cursor error leaves the update unacknowledged by the cursor;
+polling retries (startup fails closed). Telegram reply follows commit and
+cursor advancement, best effort. A lost reply does not lose the record.
+Historical explicit intent commands are captured silently on restart
+and, when enabled, on first launch instead of the negative-offset discard
+of history; ordinary backlog is not executed. Existing Telegram retention
+and 100-page startup bound still apply. Messages already discarded before
+opt-in cannot be recovered. Invalid/unauthorized commands do not become
+model input. A persistent database failure can block subsequent polling
+updates, including stop commands; this requires operator recovery and is
+not a substitute for separate emergency control. Existing in-flight
+workers are unchanged. No broad guarantee for ordinary mentions, task
+replies or other commands yet.
+
+I01–I09 cover exact replay, scope, interpretation separation, paused
+capture, failure before commit, failure after commit, historical drain,
+sender filtering and pagination.
+
+NA-09.2b will add bounded independent cognition for interpretation and
+explicit admission, with source binding, stale-return protection and
+recovery. NA-09.4 owns actual live steering and application.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

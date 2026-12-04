@@ -242,6 +242,7 @@ class Config:
     collaboration_join_max_minutes: int = 120
     collaboration_join_max_turns: int = 12
     project_kernel_enabled: bool = False
+    project_intent_enabled: bool = False
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -445,6 +446,7 @@ class Config:
             collaboration_dynamic_priority_attention=os.getenv('COLLABORATION_DYNAMIC_PRIORITY_ATTENTION','off').strip().lower()=='on',
             collaboration_cross_lane_attention=os.getenv('COLLABORATION_CROSS_LANE_ATTENTION','off').strip().lower()=='on',
             project_kernel_enabled=os.getenv('PROJECT_KERNEL','off').strip().lower()=='on',
+            project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
             collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
@@ -686,6 +688,8 @@ class AgentRelay:
             raise ValueError('Mission goal attachment requires enabled mission cognition')
         if getattr(config,'project_kernel_enabled',False) and not config.mission_allowed_user_ids:
             raise ValueError('Project Kernel requires a named profile and explicit mission owners')
+        if getattr(config,'project_intent_enabled',False) and not getattr(config,'project_kernel_enabled',False):
+            raise ValueError('Project Intent requires Project Kernel')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -755,6 +759,10 @@ class AgentRelay:
         if getattr(config,'project_kernel_enabled',False):
             from project_kernel import ProjectKernel
             self.project_kernel = ProjectKernel(self.events)
+        self.project_intents = None
+        if getattr(config,'project_intent_enabled',False):
+            from project_intent import IntentInbox
+            self.project_intents = IntentInbox(self.project_kernel)
         self.mission_cognition = (MissionCognition(mission_client, registry, self._cwa_send,
                                                    agent_name=self.agent_name,
                                                     goal_attachment=config.mission_goal_attachment)
@@ -1217,6 +1225,8 @@ class AgentRelay:
         update_id = int(update['update_id'])
         if not preadvanced:
             if update_id < self.cursor.offset:
+                return
+            if self._consume_project_intent(update):
                 return
             self.cursor.advance(update_id + 1)  # at-most-once CWA admission
         message = update.get('message') or {}
@@ -1817,6 +1827,8 @@ class AgentRelay:
                 update_id = int(item['update_id'])
                 if update_id < self.cursor.offset:
                     continue
+                if self._consume_project_intent(item, acknowledge=False):
+                    continue
                 self.cursor.advance(update_id + 1)
                 message = item.get('message') or {}
                 control = self._control_command(message)
@@ -1876,6 +1888,45 @@ class AgentRelay:
                              shared_revision_enabled=self.config.collaboration_shared_revision is True,
                              semantic_repair_enabled=getattr(self.config,'mission_self_correction',False) is True,
                              dynamic_origins=dynamic_origins)
+
+    def _consume_project_intent(self,update,*,acknowledge=True):
+        """Explicit project intent receipt before cursor; never dispatches a model.
+        
+        A storage error must escape: advancing later updates would lose the
+        message. On replay the committed receipt returns the same identifier.
+        """
+        if getattr(self.config,"project_intent_enabled",False) is not True:
+            return False
+        message=update.get("message") or {}
+        raw=message.get("text")
+        words=raw.strip().split(maxsplit=1) if isinstance(raw,str) else []
+        if not words or words[0].lower()!=f"/intent@{self.bot_username}".lower():
+            return False
+        sender,chat=message.get("from") or {},message.get("chat") or {}
+        owner=sender.get("id")
+        update_id=int(update["update_id"])
+        reply=None
+        if (chat.get("id")==self.config.chat_id and chat.get("type") in ("group","supergroup")
+                and sender.get("is_bot") is False and type(owner) is int
+                and owner in self.config.allowed_user_ids and owner in self.config.mission_allowed_user_ids
+                and not any(k in message for k in ("forward_origin","forward_date","external_reply","quote","via_bot","sender_chat"))
+                and type(message.get("message_id")) is int and message["message_id"]>0):
+            from project_intent import command
+            try:
+                reply=command(self.project_intents,raw,owner=owner,
+                    policy=self._mission_policy(),message_id=message["message_id"],update_id=update_id)
+            except ValueError:
+                reply="Intent отклонено: проверь проект, синтаксис и идентичность источника."
+        # Only a successful database commit (or a definitive rejection) can
+        # advance the cursor. A crash before advance is safe to replay.
+        self.cursor.advance(update_id+1)
+        if acknowledge and reply:
+            try:
+                self.api.call("sendMessage",{"chat_id":self.config.chat_id,"text":reply[:3900],
+                    "reply_parameters":{"message_id":message["message_id"],"allow_sending_without_reply":True}})
+            except Exception as exc:
+                LOG.warning("Intent acknowledgement unavailable (%s)",type(exc).__name__)
+        return True
 
     def _handle_project_command(self,message,*,expected_generation=None):
         """Owner-scoped metadata only; no model, mission or worker dispatch."""
@@ -5437,7 +5488,7 @@ class AgentRelay:
             raise RuntimeError('Telegram webhook is set; remove it before starting long polling')
         startup_epoch = int(time.time())
         first_launch = self.cursor.offset == 0
-        if first_launch:
+        if first_launch and not getattr(self.config,'project_intent_enabled',False):
             # First launch: do not respond to mentions left in an old group backlog.
             prior = self.api.call('getUpdates', {'offset': -1, 'timeout': 0, 'allowed_updates': ['message', 'callback_query']})
             if prior:
@@ -5498,6 +5549,8 @@ class AgentRelay:
                 for item in updates:
                     update_id = int(item['update_id'])
                     if update_id < self.cursor.offset:
+                        continue
+                    if self._consume_project_intent(item):
                         continue
                     self.cursor.advance(update_id + 1)
                     if self._handle_progress_callback(item):
