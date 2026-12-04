@@ -474,3 +474,41 @@ deadline scoring, round-robin compatibility, lost publication without
 replay, real native expiry as a report-priority hint and native candidate scheduling without launch. No live GitHub
 or model calls in these fixtures.
 Run `python -m unittest discover -s tests -p "test_collaboration_priority.py" -v`.
+
+## NA-08.15.3 — cross-lane resource arbitration
+
+Opt in with `COLLABORATION_CROSS_LANE_ATTENTION=on`. The isolated
+collaboration client is serially shared by four configured lanes:
+legacy/shared dialogue and integration, dynamic agency, project
+initiative and natural dialogue. One configured lane per existing
+collaboration exchange gets a durable least-recently-selected slot;
+ties follow the fixed lane order. Selection occurs before external
+I/O and survives a restart, including idle or failed slots. Disabled
+lanes are excluded. No fallback to another lane within a selected slot:
+continuous dynamic progress cannot consume all project/natural slots.
+The existing dynamic priority scheduler still selects within its lane.
+
+Legacy transport sync and admission of received records remain on
+each exchange. With arbitration enabled, a failed legacy sync does not
+prevent a selected independent natural/project/dynamic turn; shared
+effects still require successful sync. All existing fresh-read,
+publication, generation and budget gates remain in force. No additional
+model call for arbitration. Emergency stop still fences admissions.
+An initiative now checks for an active native mission before consuming
+its single launch claim; it can wait without becoming falsely blocked.
+Shared and dynamic native bridges still use the same MissionStore,
+and the existing worker lock and native mission tick order remain
+unchanged. Native mission progression, Telegram control and independent
+read-only observation are not scheduled by this arbiter.
+
+This is fairness of collaboration lane visits, not a global CWA
+quota, time guarantee, shared-lane internal fairness, semantic priority,
+native worker preemption, or distributed lock. An occupied serial
+client or slow sync can delay all visits. Dynamic scans retain their
+existing 30-second throttle; a visit may do no work. Default off
+preserves the old collaboration routing order.
+
+L01–L07 cover persisted rotation, disabled lanes, Host routing,
+legacy compatibility, transport failure isolation, stop, and preservation
+of a ready initiative when the native slot is busy. Controlled I/O only.
+Run `python -m unittest discover -s tests -p "test_collaboration_lane_attention.py" -v`.

@@ -231,6 +231,7 @@ class Config:
     collaboration_dynamic_objective_completion: bool = False
     collaboration_dynamic_multiple_objectives: bool = False
     collaboration_dynamic_priority_attention: bool = False
+    collaboration_cross_lane_attention: bool = False
     collaboration_cognition_enabled: bool = False
     collaboration_cognition_ack: bool = False
     collaboration_auto_join: bool = False
@@ -441,6 +442,7 @@ class Config:
             collaboration_dynamic_objective_completion=os.getenv('COLLABORATION_DYNAMIC_OBJECTIVE_COMPLETION','off').strip().lower()=='on',
             collaboration_dynamic_multiple_objectives=os.getenv('COLLABORATION_DYNAMIC_MULTIPLE_OBJECTIVES','off').strip().lower()=='on',
             collaboration_dynamic_priority_attention=os.getenv('COLLABORATION_DYNAMIC_PRIORITY_ATTENTION','off').strip().lower()=='on',
+            collaboration_cross_lane_attention=os.getenv('COLLABORATION_CROSS_LANE_ATTENTION','off').strip().lower()=='on',
             collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
@@ -2033,6 +2035,11 @@ class AgentRelay:
         if not self.config.mission_execution_enabled or not self._run_permitted(generation):
             return
         def launch():
+            # A busy local mission is not a failed initiative. Do not consume
+            # a one-shot launch claim just because another lane owns the slot.
+            current=self.missions.latest(self._mission_policy(generation))
+            if current and current['status']=='active':
+                return
             # Reserve before crossing databases. No automatic retry after a crash.
             claim=claim_launch(dialogues,generation,self.config.mission_allowed_user_ids)
             if claim is None:
@@ -2201,22 +2208,52 @@ class AgentRelay:
                     sync=sync_once
                 dialogues=getattr(self,"dialogues",None)
                 permitted=lambda:self._run_permitted(generation)
+                natural=getattr(self,"natural_dialogue",None)
+                project=getattr(self,"project_context",None)
+                dynamic=getattr(self,"dynamic_negotiation",None)
+                bridge=getattr(self,"dynamic_native",None)
+                selected=None
+                arbitration=getattr(self.config,"collaboration_cross_lane_attention",False)
+                if arbitration and permitted():
+                    from collaboration_lane_attention import select
+                    lanes=[]
+                    if dialogues is not None and self.config.collaboration_cognition_enabled:
+                        lanes.append("shared")
+                    if natural is not None:
+                        if dynamic is not None:
+                            lanes.append("dynamic")
+                        if project is not None:
+                            lanes.append("project")
+                        lanes.append("natural")
+                    selected=self.control.admit(generation,lambda:select(store,lanes))
+                    if selected:
+                        LOG.debug("Collaboration attention · %s",selected)
+                def turn(lane):
+                    return permitted() and (not arbitration or selected==lane)
                 # Even after cognition is disabled, stale automatic replies must not
                 # be published. Keep the durable dialogue gate when records exist.
-                if dialogues is not None:
-                    from collaboration_shared import configure as configure_shared, admit as admit_shared
-                    join_policy=self._shared_join_policy if self.config.collaboration_cognition_enabled else None
-                    self.control.admit(generation,lambda:configure_shared(dialogues,join_policy,generation,self.config.mission_allowed_user_ids))
-                    self.control.admit(generation,lambda:dialogues.prune(generation))
-                    events=sync(store,self.collaboration_client,permitted=permitted,
-                                before_post=lambda eid:dialogues.publishable(eid,generation))
-                    if permitted():
-                        self.control.admit(generation,lambda:admit_shared(dialogues,join_policy,generation,self.config.mission_allowed_user_ids,revision_enabled=self.config.collaboration_shared_revision))
-                        from collaboration_tasks import admit as admit_plans
-                        self.control.admit(generation,lambda:admit_plans(dialogues,generation,self.config.mission_allowed_user_ids))
-                else:
-                    events=sync(store,self.collaboration_client,permitted=permitted)
-                if dialogues is not None and self.config.collaboration_cognition_enabled and permitted():
+                events=[]
+                try:
+                    if dialogues is not None:
+                        from collaboration_shared import configure as configure_shared, admit as admit_shared
+                        join_policy=self._shared_join_policy if self.config.collaboration_cognition_enabled else None
+                        self.control.admit(generation,lambda:configure_shared(dialogues,join_policy,generation,self.config.mission_allowed_user_ids))
+                        self.control.admit(generation,lambda:dialogues.prune(generation))
+                        events=sync(store,self.collaboration_client,permitted=permitted,
+                                    before_post=lambda eid:dialogues.publishable(eid,generation))
+                        if permitted():
+                            self.control.admit(generation,lambda:admit_shared(dialogues,join_policy,generation,self.config.mission_allowed_user_ids,revision_enabled=self.config.collaboration_shared_revision))
+                            from collaboration_tasks import admit as admit_plans
+                            self.control.admit(generation,lambda:admit_plans(dialogues,generation,self.config.mission_allowed_user_ids))
+                    else:
+                        events=sync(store,self.collaboration_client,permitted=permitted)
+                except Exception as exc:
+                    # Legacy transport and natural GitHub routes are separate.
+                    # Do not run shared effects after an incomplete shared sync.
+                    if not arbitration or selected in (None,"shared"):
+                        raise
+                    LOG.warning("Shared transport deferred (%s)",type(exc).__name__)
+                if dialogues is not None and self.config.collaboration_cognition_enabled and turn("shared"):
                     from collaboration_dialogue_runtime import run_dialogue_once
                     forbidden={self.config.conversation_id}
                     registry=self._collaboration_registry
@@ -2238,8 +2275,7 @@ class AgentRelay:
                              permitted=permitted,send=self._cwa_send,cwa_client=self._collaboration_cwa_client,
                              forbidden_ids=forbidden,revision_enabled=self.config.collaboration_shared_revision)
                         self._tick_shared_completion(dialogues,generation,permitted,forbidden)
-                natural=getattr(self,"natural_dialogue",None)
-                if natural is not None and permitted():
+                if natural is not None and permitted() and (not arbitration or selected in ("dynamic","project","natural")):
                     # Reuse the isolated collaboration CWA lane serially, not
                     # concurrently. Observation has its own managed thread.
                     from collaboration_natural_dialogue import publish_once,run_turn
@@ -2247,22 +2283,19 @@ class AgentRelay:
                     registry=self._collaboration_registry
                     if registry is not None:
                         forbidden.update(registry.get(lane) for lane in ("mission","coordinator","developer"))
-                    project=getattr(self,"project_context",None)
                     progressed=False
-                    dynamic=getattr(self,"dynamic_negotiation",None)
-                    bridge=getattr(self,"dynamic_native",None)
-                    if bridge is not None and self.missions is not None and permitted():
+                    if bridge is not None and self.missions is not None and turn("dynamic"):
                         # Observe terminal native results before another model
                         # decides whether to release or change this commitment.
                         self.control.admit(generation,lambda:bridge.observe(self.missions.by_shared_origin))
-                    if dynamic is not None:
+                    if dynamic is not None and turn("dynamic"):
                         progressed=dynamic.tick(self.control,self._collaboration_cwa_client,self._cwa_send,
                             generation=generation,owners=self.config.mission_allowed_user_ids,
                             permitted=permitted,forbidden_ids=forbidden,native=bridge)
-                    if bridge is not None and permitted():
+                    if bridge is not None and turn("dynamic"):
                         from collaboration_dynamic_native import tick as dynamic_native_tick
                         dynamic_native_tick(self,bridge,generation)
-                    if not progressed and project is not None:
+                    if not progressed and project is not None and turn("project"):
                         from collaboration_project import publish_once as project_publish,run_once as project_run
                         progressed=project_publish(project,self._natural_post_request,self.control,
                             generation=generation,owners=self.config.mission_allowed_user_ids,permitted=permitted)
@@ -2270,7 +2303,7 @@ class AgentRelay:
                             progressed=project_run(project,self.control,self._collaboration_cwa_client,self._cwa_send,
                                 generation=generation,owners=self.config.mission_allowed_user_ids,
                                 permitted=permitted,forbidden_ids=forbidden)
-                    if not progressed and not publish_once(natural,self._natural_post_request,self.control,
+                    if turn("natural") and not progressed and not publish_once(natural,self._natural_post_request,self.control,
                             generation=generation,owners=self.config.mission_allowed_user_ids,permitted=permitted):
                         run_turn(natural,self.control,self._collaboration_cwa_client,self._cwa_send,
                             generation=generation,owners=self.config.mission_allowed_user_ids,
