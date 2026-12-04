@@ -175,3 +175,22 @@ with those explicit seams, including denial of stale source/assessment returns.
 The two slices are deliberately separate: actual native grant-to-completion
 feeding the shared integration tick remains untested in this lab. Production
 runtime unchanged. CI and live acceptance are separate gates.
+
+## NA-08.9.5.3 — native-to-shared chain and combined faults
+
+V07 CI reached fresh assessment but failed an incorrect assertion: the
+current epoch counter is one, archived evaluation debits are separate.
+The assertion now checks both and still checks total mission decision usage.
+
+V08 connects the real native Host bridge, MissionStore, WorkState, evidence
+acquisition and formal completion with the shared result exchange, peer review,
+integration and two-party completion. It combines malformed cognition,
+restart, lost proposal POST response, lost native acknowledgement, and lost
+result-ref response. V09 denies native completion on unknown criteria.
+V10 exercises semantic repair after the first task, with actual fresh
+checkpoint construction, evidence claims and terminal result publication.
+All three use controlled Git object/read and worker/test/model observations,
+not a real developer process, remote repository, or semantic certification.
+No patched admission/checkpoint projections in V08–V10; V07 retains the
+older projected-evidence fixture. Production code is unchanged. The full
+threaded Host scheduler and actual model/worker calls remain outside the lab.

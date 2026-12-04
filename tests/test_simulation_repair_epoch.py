@@ -98,7 +98,12 @@ class RepairEpochSimulationTests(unittest.TestCase):
             self.assertTrue(self.store.finish_goal_evaluation(claimed["mission_id"],new,self.policy,text=json.dumps(payload)))
             final=self.store.latest(self.policy)
             self.assertTrue(final["goal_evaluation"]["evaluation"]["all_satisfied"])
-            self.assertEqual(final["goal_evaluation_used_decisions"],2)
+            # This field counts the current epoch only. The archived debit
+            # is separate but remains charged to the original mission.
+            self.assertEqual(final["goal_evaluation_used_decisions"],1)
+            self.assertEqual(final["semantic_repair"]["evaluation_debits"],1)
+            self.assertEqual(final["goal_evaluation_used_decisions"]+
+                final["semantic_repair"]["evaluation_debits"],2)
             self.assertEqual(final["used_tasks"],before["used_tasks"]+1)
             self.assertEqual(final["used_worker_turns"],before["used_worker_turns"]+1)
             self.assertEqual(final["used_decisions"],before["used_decisions"]+2)
