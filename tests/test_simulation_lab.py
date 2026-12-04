@@ -183,7 +183,7 @@ class SimulationTests(unittest.TestCase):
         self.assertIsNone(a.claim_launch())
         self.assertEqual(b.store.pending(),[])
 
-    def test_n08_characterization_both_wait_and_active_lock(self):
+    def test_n08_blocked_and_waiting_projection_preserves_lock(self):
         lab = self.lab()
         lab.join()
         a,b = lab.a,lab.b
@@ -196,16 +196,20 @@ class SimulationTests(unittest.TestCase):
             lab.advance(10)
             self.assertFalse(a.tick())
             self.assertFalse(b.tick())
-        # Known gap A2: no useful next event, but both sessions still active.
+        # Local dialogue locks remain until explicit closure or expiry;
+        # negotiation projection distinguishes the actual local situation.
         self.assertEqual(a.session()["state"],"active")
         self.assertEqual(b.session()["state"],"active")
+        self.assertEqual(a.session()["negotiation"]["state"],"blocked")
+        self.assertEqual(b.session()["negotiation"]["reason"],"awaiting_plan")
+        self.assertEqual(a.session()["negotiation"]["deadline"],lab.manifest["deadline"])
         self.assertIn("Recovery: blocked",a.session()["diagnostics"])
         with self.assertRaisesRegex(ProtocolError,"shared_dialogue_busy"):
             from collaboration_shared import start
             start(a.dialogues,b.actor,THREAD,10,4,"New objective",["Check"],
                   owner=a.owner,generation=a.generation,message_id=124)
 
-    def test_n08_characterization_peer_offline_until_expiry(self):
+    def test_n08_peer_offline_until_expiry(self):
         lab = self.lab()
         lab.offer()
         lab.github.offline.add(lab.b.actor)
@@ -213,9 +217,106 @@ class SimulationTests(unittest.TestCase):
         self.assertEqual(lab.b.sync(),[])
         self.assertFalse(lab.a.cognize())
         self.assertEqual(lab.a.session()["state"],"awaiting_join")
+        self.assertEqual(lab.a.session()["negotiation"]["reason"],"awaiting_join")
+        self.assertEqual(lab.a.session()["negotiation"]["deadline"],lab.manifest["deadline"])
         lab.advance(1801)
         self.assertFalse(lab.a.cognize())
         self.assertEqual(lab.a.session()["state"],"expired")
+        self.assertEqual(lab.a.session()["negotiation"]["state"],"expired")
+
+    def test_n08_quiet_wake_advances_plan_after_restart(self):
+        lab=self.lab()
+        lab.join()
+        a,b=lab.a,lab.b
+        a.queue(dict(action="reply",text="Discussing the plan"))
+        self.assertTrue(a.cognize())
+        self.assertEqual(a.session()["negotiation"]["reason"],"thread_outbox_pending")
+        lab.transfer(a,b)
+        self.assertFalse(a.cognize())  # arm timer only after delivery
+        due=a.session()["negotiation"]["next_check_at"]
+        self.assertEqual(due,lab.now+60)
+        lab.advance(30)
+        a.restart()
+        self.assertFalse(a.cognize())
+        self.assertEqual(a.session()["negotiation"]["next_check_at"],due)
+        lab.advance(30)
+        a.queue(propose)
+        self.assertTrue(a.cognize())
+        self.assertEqual(a.calls[-1]["trigger"],"negotiation_quiet_wake")
+        self.assertEqual(a.session()["used"],2)
+        self.assertEqual(a.session()["negotiation"]["wakes"],1)
+        lab.transfer(a,b)
+        lab.accept()
+        self.assertEqual(a.session()["negotiation"]["state"],"handed_off")
+        self.assertIsNotNone(a.claim_launch())
+        self.assertIsNone(a.claim_launch())
+        self.assertFalse(a.cognize())
+
+    def test_n08_quiet_wake_once_even_if_prose_continues(self):
+        lab=self.lab()
+        lab.join()
+        a=lab.a
+        a.queue(dict(action="reply",text="Discuss"),dict(action="reply",text="More discussion"))
+        self.assertTrue(a.cognize())
+        a.sync()
+        self.assertFalse(a.cognize())
+        lab.advance(60)
+        self.assertTrue(a.cognize())
+        a.sync()
+        lab.advance(300)
+        a.restart()
+        self.assertFalse(a.cognize())
+        self.assertEqual(a.session()["negotiation"]["reason"],"quiet_wake_exhausted")
+        self.assertEqual(a.session()["used"],2)
+
+    def test_n08_quiet_wake_not_armed_for_ambiguous_delivery_or_stop(self):
+        lab=self.lab()
+        lab.join()
+        a=lab.a
+        a.queue(dict(action="reply",text="Discuss"))
+        self.assertTrue(a.cognize())
+        lab.github.fault[a.actor]="before"
+        a.sync()
+        self.assertFalse(a.cognize())
+        self.assertEqual(a.session()["negotiation"]["state"],"reconciliation_required")
+        lab.advance(120)
+        self.assertFalse(a.cognize())
+        a.control.stop()
+        self.assertFalse(a.cognize())
+        self.assertEqual(a.session()["negotiation"]["state"],"revoked")
+        self.assertEqual(len(a.calls),1)
+
+    def test_n08_quiet_wake_does_not_override_budget_or_expiry(self):
+        for turns,delay in ((1,60),(12,1801)):
+            with self.subTest(turns=turns):
+                lab=self.lab()
+                lab.join(turns=turns)
+                a=lab.a
+                a.queue(dict(action="reply",text="Discuss"))
+                self.assertTrue(a.cognize())
+                a.sync()
+                self.assertFalse(a.cognize())
+                lab.advance(delay)
+                self.assertFalse(a.cognize())
+                self.assertEqual(a.session()["used"],1)
+                self.assertEqual(a.session()["negotiation"]["state"],"blocked" if turns==1 else "expired")
+
+    def test_n08_quiet_wake_claim_interrupted_never_replayed(self):
+        lab=self.lab()
+        lab.join()
+        a=lab.a
+        a.queue(dict(action="reply",text="Discuss"))
+        self.assertTrue(a.cognize())
+        a.sync()
+        self.assertFalse(a.cognize())
+        lab.advance(60)
+        claim=a.dialogues.claim(a.generation,owners=a.owners,shared_work_enabled=True,
+                                 shared_integration_enabled=True)
+        self.assertEqual(claim["trigger"],"negotiation_quiet_wake")
+        a.restart()
+        self.assertFalse(a.cognize())
+        self.assertEqual(a.session()["negotiation"]["reason"],"interrupted")
+        self.assertEqual(a.session()["negotiation"]["wakes"],1)
 
     def test_n09_independent_route_progress_and_same_route_fifo(self):
         lab = self.lab()

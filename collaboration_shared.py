@@ -187,15 +187,24 @@ def trigger(db,details):
 def status(dialogues,generation):
     now=int(dialogues.clock())
     with closing(dialogues.store.connect()) as db:
-        rows=db.execute("""SELECT s.id,s.digest,s.role,s.ready,d.state,d.generation,d.deadline,d.used,d.max_turns
+        rows=db.execute("""SELECT s.id,s.digest,s.role,s.ready,d.state,d.generation,d.deadline,d.used,d.max_turns,d.id,d.thread
             FROM shared_sessions s JOIN dialogues d ON s.dialogue_id=d.id ORDER BY s.rowid DESC LIMIT 10""").fetchall()
         seen=db.execute("SELECT outcome,count(*) FROM shared_seen GROUP BY outcome ORDER BY outcome").fetchall()
         from collaboration_negotiation_recovery import describe
-        diagnostics={mid:describe(db,sid) for mid,sid in db.execute("SELECT id,dialogue_id FROM shared_sessions")}
+        from collaboration_negotiation_liveness import projection,describe as describe_liveness
+        from collaboration_tasks import current
+        diagnostics={}
+        negotiation={}
+        for mid,digest,role,ready,state,gen,deadline,used,turns,sid,thread in rows:
+            value=projection(db,sid,thread,session(db,sid),current(db,mid),state=state,
+                gen=gen,generation=generation,deadline=deadline,now=now,used=used,limit=turns)
+            negotiation[mid]=value
+            diagnostics[mid]=" · ".join(x for x in (describe(db,sid),describe_liveness(value)) if x)
     return [dict(id=mid,digest=digest,role=role,used=used,turns=turns,diagnostics=diagnostics.get(mid,""),
+            negotiation=negotiation[mid],
             state=("generation_changed" if gen!=generation else "expired" if deadline<=now
                    else "awaiting_join" if state=="active" and not ready else state))
-            for mid,digest,role,ready,state,gen,deadline,used,turns in rows],dict(seen)
+            for mid,digest,role,ready,state,gen,deadline,used,turns,sid,thread in rows],dict(seen)
 
 
 def prune(db,now,generation):

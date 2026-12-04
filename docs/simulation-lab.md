@@ -40,7 +40,7 @@ effects. All remote effects in this lab are simulated.
 | N05 | Duplicate, spoofed author, wrong recipient and tampered manifest | invariant |
 | N06 | Stop and deadline during cognition | invariant |
 | N07 | Outside paths / wrong plan digest | invariant (no launch) |
-| N08 | Mutual wait, active lock and unavailable peer | characterization |
+| N08 | Explicit wait/block/expiry, one durable quiet wake, restart and authority gates | invariant (local lifecycle only) |
 | N09 | Independent route progress, same-route FIFO, multi-head reconciliation, conflict and stop gates | invariant |
 | N10 | Persisted POST with lost response reconciled once | invariant |
 | N11 | Restart after launch reservation, exact typed origin fixture | invariant |
@@ -89,3 +89,28 @@ independent collaborations and partial scan isolation are intentionally not
 solved in this slice. Reconciliation does not establish non-delivery merely
 because a remote comment is absent. No automatic abandonment of uncertain
 external effects. N09 checks these boundaries with production transport.
+
+## NA-08.9.4 — negotiation liveness
+
+Shared work status now projects local negotiation phase separately from the
+existing dialogue lock: ready, running, waiting, recovering, blocked,
+reconciliation_required, handed_off, closed, expired or revoked. It records a
+fixed reason, wake condition, next eligible check/deadline and budget. Status
+is observational, not authorization or proof of the remote peer's state.
+
+One durable quiet-time reconsideration per shared dialogue is permitted after
+an admitted successful reply, when a concrete plan action is currently
+advertised, the thread outbox is empty, no cognition/recovery is in flight or
+blocked, and no normal trigger remains. The 60-second timer starts at the first
+eligible idle observation after delivery; restart preserves its due time.
+Current policy, deadline, budget and capabilities are rechecked by claim.
+The new turn consumes the original budget and is never replayed if interrupted.
+Existing format recovery remains bounded separately. Ordinary events take
+priority; an exhausted/ambiguous recovery is not automatically retried by a
+quiet wake. This is not a general scheduler or peer failure detector.
+
+No automatic release of shared dialogue locks. Blocking can coexist with an
+outstanding peer obligation or unknown remote effect; local owner closure or
+original expiry remains the boundary. Bilateral cancellation/renewal and
+same-thread independent delivery are future work. No protocol/schema changes
+on the wire, no new external actions and no new permission.

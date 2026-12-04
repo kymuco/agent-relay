@@ -14,6 +14,7 @@ import collaboration_initiative as initiative
 import collaboration_shared as shared
 import collaboration_tasks as tasks
 import collaboration_negotiation_recovery as recovery
+import collaboration_negotiation_liveness as liveness
 from github_work import strict_object
 
 MAX_TURNS=24
@@ -59,6 +60,7 @@ class DialogueStore:
             shared.initialize(db)
             tasks.initialize(db)
             recovery.initialize(db)
+            liveness.initialize(db)
             from collaboration_integration import initialize as initialize_integration
             initialize_integration(db)
             from collaboration_completion import initialize as initialize_completion
@@ -185,6 +187,12 @@ class DialogueStore:
                                 event=e,context=context,remaining=limit-used-1,generation=generation,
                                 trigger_id=e["event_id"],trigger=e["type"] if plan_event else "peer_message",fact=e["payload"] if plan_event else None,
                                 capabilities=caps,shared=common,plan=plan)
+                # Only after ordinary triggers and repair are considered.
+                wake=liveness.claim_idle(db,sid=sid,thread=thread,peer=peer,goal=goal,
+                    common=common,plan=plan,caps=caps,generation=generation,
+                    now=now,used=used,limit=limit)
+                if wake is not None:
+                    return wake
         return None
 
     def finish(self,claim,decision=None,*,conversation_id=None,failure=None,reason=None):
@@ -302,6 +310,8 @@ def prompt_for(claim,agent):
                 "Use one JSON object only, no prose or extra keys. If recovery is present, the previous decision was not admitted; "
                 "correct it using the fixed reason, current capabilities and original evidence. Do not repeat an accepted action. "
                 "When propose_task or accept_task is available, make concrete progress rather than ignore. "
+                "A negotiation_quiet_wake is one bounded local reconsideration after a delivered reply; "
+                "advance the exact current plan if possible, not another status message. "
                 "For accept_task return {action,plan_id,plan_sha256}; for counter_propose add reason. "
                 "The exact plan SHA-256 is supplied below. Accept only a coherent plan within the original goal. "
                 "After mutual acceptance the Host may launch its own bounded NA-07 mission; do not claim execution or completion before Host evidence. "
