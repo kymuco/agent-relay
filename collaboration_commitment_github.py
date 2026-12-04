@@ -18,7 +18,7 @@ MAX_ROUTES=8
 
 
 class GitHubNegotiation:
-    def __init__(self,store,request,*,clock=time.time,legacy_routes=(),source_review=False,objective_assessment=False):
+    def __init__(self,store,request,*,clock=time.time,legacy_routes=(),source_review=False,objective_assessment=False,objective_completion=False):
         self.store,self.request,self.clock=store,request,clock
         self.legacy_routes=set(x.casefold() for x in legacy_routes)
         self.neg=Negotiation(CommitmentLedger(store.path,store.agent,store.accounts,clock=clock),
@@ -27,6 +27,14 @@ class GitHubNegotiation:
         from collaboration_dynamic_chain import initialize
         with closing(store.connect()) as db,db:
             initialize(db)
+        self.objective_completion=None
+        from collaboration_dynamic_completion import initialize as initialize_completion
+        with closing(store.connect()) as db,db:
+            initialize_completion(db)
+        if objective_completion:
+            require(objective_assessment,"objective_completion_requires_assessment")
+            from collaboration_dynamic_completion import Completion
+            self.objective_completion=Completion(self)
         self.objective_assessment=None
         self.neg.objective_assessment_enabled=objective_assessment
         if objective_assessment:
@@ -92,6 +100,16 @@ class GitHubNegotiation:
                     assessment=evaluation["assessment"] or {}
                     lines.append("Objective assessment "+evaluation["state"]
                                  + (" · "+assessment["recommendation"] if assessment else ""))
+                completed=db.execute("SELECT body FROM dynamic_objective_completions WHERE objective_id=?",(oid,)).fetchone()
+                if completed:
+                    rec=decode(completed[0])
+                    lines.append("Objective agreed complete · "+rec["candidate"]["head_sha"][:12]+" · "+rec["completion_sha256"][:12])
+                else:
+                    intent=db.execute("""SELECT x.state FROM dynamic_completion_intents i
+                        JOIN dynamic_outbox x ON x.id=i.event_id WHERE i.objective_id=?""",(oid,)).fetchone()
+                    if intent:
+                        count=db.execute("SELECT count(*) FROM dynamic_completion_votes WHERE objective_id=?",(oid,)).fetchone()[0]
+                        lines.append(f"Completion vote {intent[0]} · {count}/2 observed · local negotiation frozen")
                 for number in decode(routes):
                     r=db.execute("SELECT body FROM dynamic_route_context WHERE repository_id=? AND number=?",
                                  (m["repository_id"],number)).fetchone()
@@ -154,8 +172,11 @@ class GitHubNegotiation:
         with closing(self.store.connect()) as db:
             known=dict(db.execute("""SELECT r.remote_id,r.body FROM dynamic_receipts r
                 JOIN dynamic_events e ON e.event_id=r.event_id
-                WHERE r.repository_id=? AND r.number=? AND e.objective_id=?""",
-                (m["repository_id"],number,m["id"])))
+                WHERE r.repository_id=? AND r.number=? AND e.objective_id=?
+                UNION ALL SELECT r.remote_id,r.body FROM dynamic_receipts r
+                JOIN dynamic_completion_votes v ON v.event_id=r.event_id
+                WHERE r.repository_id=? AND r.number=? AND v.objective_id=?""",
+                (m["repository_id"],number,m["id"],m["repository_id"],number,m["id"])))
         actual={row["remote_id"]:body for row,body in parsed}
         receipt_conflicts=sum(actual.get(rid)!=body for rid,body in known.items())
         # Use chronological remote IDs to make predecessor admission stable.
@@ -239,15 +260,23 @@ class GitHubNegotiation:
         verified=self.scan(control,generation=generation,owners=owners,permitted=permitted)
         if not verified or not permitted():
             return False
-        if native is not None:
+        completion_progress=False
+        if self.objective_completion is not None:
+            completion_progress=self.objective_completion.tick(control,
+                generation=generation,owners=owners,verified=verified,permitted=permitted)
+        from collaboration_dynamic_completion import frozen
+        with closing(self.store.connect()) as db:
+            waiting=any(frozen(db,s["manifest"]["id"]) for s in self.scopes(generation,owners))
+        if not waiting and native is not None:
             require(native.github is self,"dynamic_report_bridge")
             control.admit(generation,lambda:native.queue_report(generation,owners,verified))
-        if self.source_review is not None:
+        if not waiting and self.source_review is not None:
             from collaboration_dynamic_chain import queue_ack
             queue_ack(self,control,generation=generation,owners=owners,verified=verified,permitted=permitted)
         p=control.admit(generation,lambda:self.neg.reserve(generation,owners,verified=verified,
                                                            allow_native_reports=native is not None,
-                                                           allow_chain_acks=self.source_review is not None))
+                                                           allow_chain_acks=self.source_review is not None,
+                                                           allow_completion=self.objective_completion is not None))
         if p:
             if not permitted():
                 return True
@@ -264,6 +293,8 @@ class GitHubNegotiation:
                     repository=p["repository"],repository_id=p["repository_id"],number=p["number"],
                     remote_id=row["remote_id"],generation=generation,owners=owners))
             return True
+        if waiting or completion_progress:
+            return completion_progress
         if self.source_review is not None and self.source_review.tick(control,client,send,
                 generation=generation,owners=owners,permitted=permitted,verified=verified,
                 forbidden_ids=forbidden_ids):

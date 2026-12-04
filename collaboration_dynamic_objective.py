@@ -11,7 +11,7 @@ MAX_CONTEXT=100000
 TERMINAL=("reported","acknowledged","declined","released")
 
 
-def checkpoint(neg,db,scope,*,ignore_claimed_turn=False):
+def checkpoint(neg,db,scope,*,ignore_claimed_turn=False,ignore_completion=False):
     """Stable material checkpoint. No timer or assessment creates a new one.
 
     Every item is explicitly attributed; no worker prose or local identifiers
@@ -22,8 +22,10 @@ def checkpoint(neg,db,scope,*,ignore_claimed_turn=False):
     graph=neg.ledger._graph(db,oid)
     if not graph or any(c["state"] not in TERMINAL for c in graph.values()):
         return None
-    if db.execute("SELECT 1 FROM dynamic_outbox WHERE objective_id=? AND state IN ('queued','claimed')",(oid,)).fetchone():
-        return None
+    for (eid,) in db.execute("SELECT id FROM dynamic_outbox WHERE objective_id=? AND state IN ('queued','claimed')",(oid,)):
+        if not (ignore_completion and exists(db,"dynamic_completion_intents") and db.execute(
+                "SELECT 1 FROM dynamic_completion_intents WHERE event_id=?",(eid,)).fetchone()):
+            return None
     if not ignore_claimed_turn and db.execute("SELECT 1 FROM dynamic_turns WHERE objective_id=? AND state='claimed'",(oid,)).fetchone():
         return None
     if exists(db,"dynamic_launches") and db.execute(
@@ -84,8 +86,8 @@ def checkpoint(neg,db,scope,*,ignore_claimed_turn=False):
     return value if len(encode(value))<=MAX_CONTEXT else None
 
 
-def available(neg,db,scope,verified=None,*,ignore_claimed_turn=False):
-    v=checkpoint(neg,db,scope,ignore_claimed_turn=ignore_claimed_turn)
+def available(neg,db,scope,verified=None,*,ignore_claimed_turn=False,ignore_completion=False):
+    v=checkpoint(neg,db,scope,ignore_claimed_turn=ignore_claimed_turn,ignore_completion=ignore_completion)
     if not v:
         return None
     now=int(neg.ledger.clock())

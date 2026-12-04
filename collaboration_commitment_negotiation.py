@@ -154,6 +154,9 @@ class Negotiation:
                 if db.execute("SELECT 1 FROM dynamic_turns WHERE objective_id=? AND state='claimed'",(oid,)).fetchone() or db.execute(
                     "SELECT 1 FROM dynamic_outbox WHERE objective_id=? AND state IN ('queued','claimed')",(oid,)).fetchone():
                     continue
+                from collaboration_dynamic_completion import frozen
+                if frozen(db,oid):
+                    continue
                 snapshot=self._snapshot(db,oid,scope)
                 if not snapshot["remaining_events"] or not snapshot["routes"]:
                     continue
@@ -248,7 +251,7 @@ class Negotiation:
             db.execute("UPDATE dynamic_turns SET state='queued',conversation_id=? WHERE id=?",(cid,claim["id"]))
             return True
 
-    def reserve(self,generation,owners,*,verified=None,allow_native_reports=False,allow_chain_acks=False):
+    def reserve(self,generation,owners,*,verified=None,allow_native_reports=False,allow_chain_acks=False,allow_completion=False):
         """Returns one immutable publication request, once, before adapter I/O."""
         with closing(self.ledger.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
@@ -259,6 +262,19 @@ class Negotiation:
                     continue
                 m=scope["manifest"]
                 if verified is not None and (m["repository_id"],number) not in verified:
+                    continue
+                from collaboration_dynamic_completion import is_vote,reservation,frozen
+                if is_vote(db,eid):
+                    if not allow_completion or verified is None:
+                        continue
+                    if not reservation(db,self,scope,eid,number,body,verified):
+                        db.execute("UPDATE dynamic_outbox SET state='discarded' WHERE id=?",(eid,))
+                        continue
+                    if uncertain_route(db,m["repository"],m["repository_id"],number,exclude=eid):
+                        continue
+                    db.execute("UPDATE dynamic_outbox SET state='claimed' WHERE id=?",(eid,))
+                    return dict(event_id=eid,repository=m["repository"],repository_id=m["repository_id"],number=number,body=body)
+                if frozen(db,oid):
                     continue
                 from collaboration_dynamic_reporting import is_report,valid_reservation
                 native_report=is_report(db,eid)
@@ -319,6 +335,10 @@ class Negotiation:
             require(scope is not None and number in scope["routes"],"negotiation_route")
             m=scope["manifest"]
             require(repository==m["repository"] and repository_id==m["repository_id"],"negotiation_repository")
+            from collaboration_dynamic_completion import PROTOCOL,observe,initialize
+            if e.get("protocol")==PROTOCOL:
+                initialize(db)
+                return observe(db,self,scope,e,body,number,author_id,remote_id)
             old=db.execute("SELECT number,author_id,body,event_id FROM dynamic_receipts WHERE repository_id=? AND remote_id=?",
                            (repository_id,remote_id)).fetchone()
             if old:

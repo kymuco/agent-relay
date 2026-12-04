@@ -281,6 +281,8 @@ class CommitmentLedger:
             m=decode(row[0])
             graph=self._graph(db,oid)
             used=db.execute("SELECT count(*) FROM dynamic_events WHERE objective_id=?",(oid,)).fetchone()[0]
+            from collaboration_dynamic_chain import exists
+            completion=db.execute("SELECT body FROM dynamic_objective_completions WHERE objective_id=?",(oid,)).fetchone() if exists(db,"dynamic_objective_completions") else None
         live=not row[4] and row[2]==generation and m["created_at"]<=now<row[3]
         result=[]
         for cid,c in sorted(graph.items()):
@@ -301,7 +303,8 @@ class CommitmentLedger:
                            "execution_authorized":False,"semantic_certification":False})
         return dict(objective_id=oid,objective_sha256=manifest_digest(m),authority_live=live,
                     commitments=result,budget=dict(commitments_used=len(graph),commitments_limit=m["max_commitments"],
-                    events_used=used,events_limit=m["max_events"]),objective_completed=False,
+                    events_used=used,events_limit=m["max_events"]),objective_completed=bool(completion),
+                    completion=decode(completion[0]) if completion else None,
                     execution_authorized=False,semantic_certification=False)
 
 

@@ -84,6 +84,9 @@ class DynamicNative:
 
     def _eligible(self,db,scope,c,graph):
         m=scope["manifest"]
+        from collaboration_dynamic_completion import frozen
+        if frozen(db,m["id"]):
+            return False
         task=c["offer"]
         if (c["state"]!="accepted" or task["performer"]!=self.store.agent or task["mode"]!="development"
                 or not valid_paths(task["paths"],4) or not set(task["paths"])<=set(m["paths"])

@@ -350,3 +350,50 @@ Assessment is local and visible via dynamic-status; no new publication,
 Issue, native launch, merge or automatic close. A separate shared
 objective completion contract must verify the selected whole-project
 result and obtain independent agreement.
+
+## NA-08.14.4b — two-party objective completion pilot
+
+Explicit opt-in on both Hosts: `COLLABORATION_DYNAMIC_OBJECTIVE_COMPLETION=on`
+requires objective assessment. The first contract supports two participants,
+a common chain manifest with fixed root and selected CI, exactly one
+acknowledged directly rooted development result with distinct performer
+and proposer, and no other outstanding obligations (other commitments
+must be declined or released). Multiple reported HEADs, multi-parent
+composition and deeper chains do not qualify.
+
+Each Host independently requires a current local stop_candidate assessment,
+with every original criterion referencing a local native or dependency
+observation of the same result. It independently re-reads the exact Git
+commit/parent/tree delta and selected CI job. A provider success is a
+historical observation, not independently executed tests or proof of
+semantic correctness. The vote binds the objective digest, entire sorted
+authenticated commitment event/receipt history, result and report digest,
+acknowledgement, delta, route and exact CI run/attempt/job. The local
+assessment digest is attributed, not shared as private model reasoning.
+
+At most one durable completion vote per participant/objective (separate
+two-vote ceiling, not a model turn or commitment event). Publish via the
+existing reservation and receipt barrier on the result's discussion.
+After queuing its own vote the Host fences new dynamic negotiations and
+native grants for this objective, including after restart. Incoming
+observations are still allowed. Changed history, failed publication,
+conflicting votes or expiry may leave the objective frozen/unresolved;
+no automatic revote or replay. Owner can close the local grant. A new
+objective requires a new explicit grant, not reset of the old vote.
+
+Only after a fresh bounded scan verifies all relevant receipt histories,
+both authenticated distinct matching votes, exact same CI observation,
+current local basis and own sent receipt, atomically record agreement
+and close the LOCAL dynamic objective. Both replicas derive the same
+completion digest. No remote close, automatic merge, global project
+termination, semantic certification or guarantee of simultaneous
+completion; a peer may stop before seeing the final receipt. Completed
+records are historical, not continuous monitoring of later edits or CI
+reruns. Other independent natural/project grants are unaffected. Older
+agents do not recognize this vote protocol; upgrade both peers.
+
+Z01–Z05 exercise two independent stores, controlled native completion,
+Git/CI/model observations, matching votes and local closure, lost response
+and restart, different CI identities, edited vote, failed CI and stop.
+No actual worker or CI job is executed by these fixtures.
+Run `python -m unittest discover -s tests -p "test_collaboration_dynamic_completion.py" -v`.
