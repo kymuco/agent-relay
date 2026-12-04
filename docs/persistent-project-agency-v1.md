@@ -712,6 +712,39 @@ replicas with synthetic authenticated observations, replay, scope,
 wrong author/route/hash, immutable version and Host no-dispatch.
 No claim of live Yuki compatibility.
 
+## NA-09.7b1 — Direction Revision CAS & Read-Only Transport
+
+`direction-revise PROJECT_ID | JSON` prepares the next exact candidate
+only when the latest version has both observed votes. Revision 2–32 must
+name the previous agreed digest; identity, participant accounts, repository
+and route cannot change. Only direction/criteria may change. Independent
+local owner preparation is still required. A pending candidate cannot
+replace the last agreed version, and no unilateral fork/rewrite is allowed.
+Initial v1 tables are preserved; later revisions and votes are append-only.
+The latest candidate and last agreed manifest are distinct in the read model.
+There is no reject/withdraw/replacement protocol yet: incompatible pending
+candidates require future negotiated recovery, not a unilateral reset.
+
+Opt in to `PROJECT_SHARED_DIRECTION_OBSERVE=on`. Existing natural read
+thread uses the existing GitHub negotiation adapter's authenticated user,
+repository ID and route checks. At most one prepared direction per natural
+poll, ordered by least recent scan, two pages of 50 comments. Only complete
+open-route scans admit votes; previously observed receipts must match
+author and body exactly. New votes and reconciliation commit atomically,
+or roll back together. Missing/edited receipts record a scan conflict,
+but historical agreement remains historical, not current remote proof.
+Unknown future revisions are not admitted; prepared conflicting votes
+are rejected. No remote write, no new thread, no autonomous vote
+publication, no model inference or automatic execution. Closed or
+over-cap routes require future recovery. Scan state is not a lease;
+no downstream authority consumes it in this slice.
+
+V01–V07 cover revision CAS, independent replicas, pending preservation,
+wrong scope, rollback on receipt mutation, bounded synthetic transport,
+restart and stale generation. Real GitHub/Yuki round-trip not yet tested.
+NA-09.7b2 will add explicit publication authority, durable outbox and
+reconciliation of uncertain sends before autonomous negotiation.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

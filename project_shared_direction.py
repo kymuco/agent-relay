@@ -8,7 +8,7 @@ call, remote read or cross-database mutation in this module.
 import hashlib
 from contextlib import closing
 
-from collaboration_protocol import AGENT_RE,ID_RE,REPO_RE,matches,encode,decode,manifest_digest
+from collaboration_protocol import AGENT_RE,ID_RE,REPO_RE,DIGEST_RE,matches,encode,decode,manifest_digest
 from collaboration_commitments import positive,criteria
 from collaboration_commitment_negotiation import render_message,read_message
 from project_kernel import ident,require,canonical,clean
@@ -24,7 +24,8 @@ def manifest(value):
         "number","participants","direction","criteria"},"direction_fields")
     m=value
     require(m["schema"]==SCHEMA and matches(m["id"],ID_RE)
-        and type(m["revision"]) is int and m["revision"]==1 and m["previous_sha256"] is None
+        and type(m["revision"]) is int and 1<=m["revision"]<=32
+        and (m["previous_sha256"] is None if m["revision"]==1 else matches(m["previous_sha256"],DIGEST_RE))
         and matches(m["repository"],REPO_RE) and m["repository"]==m["repository"].lower()
         and positive(m["repository_id"]) and positive(m["number"]),"direction_identity")
     ps=m["participants"]
@@ -48,8 +49,9 @@ def vote(m,actor):
 
 
 class SharedDirection:
-    def __init__(self,kernel,store):
+    def __init__(self,kernel,store,*,transport_connected=False):
         self.kernel,self.store=kernel,store
+        self.transport_connected=transport_connected
         with kernel.transaction(write=True) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS project_shared_directions(
                 project_id TEXT PRIMARY KEY REFERENCES persistent_projects(id),
@@ -62,6 +64,19 @@ class SharedDirection:
                 number INTEGER NOT NULL,remote_id INTEGER NOT NULL,author_id INTEGER NOT NULL,
                 body TEXT NOT NULL,observed_at INTEGER NOT NULL,
                 PRIMARY KEY(direction_id,actor),UNIQUE(repository_id,remote_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS project_direction_revisions(
+                direction_id TEXT NOT NULL REFERENCES project_shared_directions(direction_id),
+                revision INTEGER NOT NULL,body BLOB NOT NULL,sha TEXT NOT NULL,prepared_at INTEGER NOT NULL,
+                PRIMARY KEY(direction_id,revision))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS project_direction_revision_votes(
+                direction_id TEXT NOT NULL,revision INTEGER NOT NULL,actor TEXT NOT NULL,
+                event_id TEXT UNIQUE NOT NULL,repository_id INTEGER NOT NULL,number INTEGER NOT NULL,
+                remote_id INTEGER NOT NULL,author_id INTEGER NOT NULL,body TEXT NOT NULL,observed_at INTEGER NOT NULL,
+                PRIMARY KEY(direction_id,revision,actor),UNIQUE(repository_id,remote_id),
+                FOREIGN KEY(direction_id,revision) REFERENCES project_direction_revisions(direction_id,revision))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS project_direction_scans(
+                direction_id TEXT PRIMARY KEY REFERENCES project_shared_directions(direction_id),
+                attempted_at INTEGER NOT NULL,state TEXT NOT NULL)""")
 
     def _route(self,m):
         require(self.store.agent in m["participants"]
@@ -78,6 +93,7 @@ class SharedDirection:
     def prepare(self,pid,m,*,owner,policy,message_id):
         pid=ident(pid)
         m=manifest(m)
+        require(m['revision']==1,'direction_initial_revision')
         self._route(m)
         def apply(db,now):
             p=self.kernel.project(db,pid,owner,policy,writable=True)
@@ -105,67 +121,180 @@ class SharedDirection:
         require(not writable or current,"direction_scope_changed")
         return m,r,current
 
+    @staticmethod
+    def _revision(db,base,rev):
+        if rev==1:
+            return base
+        r=db.execute("SELECT body,sha FROM project_direction_revisions WHERE direction_id=? AND revision=?",
+            (base["id"],rev)).fetchone()
+        require(r is not None,"direction_revision_unknown")
+        m=manifest(decode(r[0]))
+        require(m["revision"]==rev and manifest_digest(m)==r[1],"direction_corrupt")
+        return m
+
+    @staticmethod
+    def _receipts(db,m):
+        sql="""SELECT actor,event_id,repository_id,number,remote_id,author_id,observed_at
+            FROM project_shared_direction_votes WHERE direction_id=? ORDER BY actor"""
+        args=(m["id"],)
+        if m["revision"]>1:
+            sql=sql.replace("project_shared_direction_votes","project_direction_revision_votes").replace(
+                "WHERE direction_id=?","WHERE direction_id=? AND revision=?")
+            args+=(m["revision"],)
+        return [dict(zip(("actor","event_id","repository_id","number","remote_id","author_id","observed_at"),r))
+            for r in db.execute(sql,args)]
+
+    def _heads(self,db,base):
+        latest=db.execute("SELECT coalesce(max(revision),1) FROM project_direction_revisions WHERE direction_id=?",
+            (base["id"],)).fetchone()[0]
+        active=None
+        for rev in range(1,latest+1):
+            m=self._revision(db,base,rev)
+            if rev>1:
+                require(active is not None and m["previous_sha256"]==manifest_digest(active)
+                    and all(m[k]==base[k] for k in ("id","repository","repository_id","number","participants")),
+                    "direction_chain")
+            if {r["actor"] for r in self._receipts(db,m)}==set(m["participants"]):
+                active=m
+            else:
+                require(rev==latest,"direction_chain")
+        return self._revision(db,base,latest),active
+
+    def revise(self,pid,m,*,owner,policy,message_id):
+        pid=ident(pid)
+        m=manifest(m)
+        require(m["revision"]>1,"direction_revision")
+        def apply(db,now):
+            base,_,_=self._read(db,pid,owner,policy,writable=True)
+            latest,active=self._heads(db,base)
+            require(active==latest and active is not None and m["revision"]==latest["revision"]+1
+                and m["previous_sha256"]==manifest_digest(active),"direction_revision_stale")
+            require(all(m[k]==base[k] for k in ("id","repository","repository_id","number","participants")),
+                "direction_revision_scope")
+            require(any(m[k]!=active[k] for k in ("direction","criteria")),"direction_revision_no_change")
+            self._route(m)
+            db.execute("INSERT INTO project_direction_revisions VALUES (?,?,?,?,?)",
+                (m["id"],m["revision"],encode(m),manifest_digest(m),now))
+            return manifest_digest(m)
+        return self.kernel.change(owner,policy,message_id,"shared_direction_revised",
+            dict(project_id=pid,manifest=m),apply)
+
     def local_vote(self,pid,*,owner,policy):
-        """Read-only exact wire draft; not publication or an observation."""
         with self.kernel.transaction() as db:
-            m,_,_=self._read(db,pid,owner,policy,writable=True)
-            return render_message(vote(m,self.store.agent),"Accept shared project direction "+m["id"])
+            base,_,_=self._read(db,pid,owner,policy,writable=True)
+            m,_=self._heads(db,base)
+            return render_message(vote(m,self.store.agent),"Accept shared project direction "+m["id"]+" rev "+str(m["revision"]))
+
+    def _observe(self,db,e,body,*,author_id,repository,repository_id,number,remote_id,policy):
+        row=db.execute("SELECT project_id,owner FROM project_shared_directions WHERE direction_id=?",
+            (ident(e.get("direction_id")),)).fetchone()
+        require(row is not None,"direction_not_found")
+        base,_,_=self._read(db,row[0],row[1],policy,writable=True)
+        rev=e.get("revision")
+        require(type(rev) is int and 1<=rev<=32,"direction_revision")
+        m=self._revision(db,base,rev)
+        actor=e.get("actor")
+        require(isinstance(actor,str) and actor in m["participants"]
+            and e==vote(m,actor) and author_id==m["participants"][actor]
+            and (repository,repository_id,number)==(m["repository"],m["repository_id"],m["number"]),
+            "direction_vote_scope")
+        self._route(m)
+        expected=(e["event_id"],repository_id,number,remote_id,author_id,body)
+        table="project_shared_direction_votes" if rev==1 else "project_direction_revision_votes"
+        keys=(m["id"],actor) if rev==1 else (m["id"],rev,actor)
+        where="direction_id=? AND actor=?" if rev==1 else "direction_id=? AND revision=? AND actor=?"
+        old=db.execute("SELECT event_id,repository_id,number,remote_id,author_id,body FROM "+table+" WHERE "+where,keys).fetchone()
+        if old:
+            require(old==expected,"direction_vote_conflict")
+            return False
+        for tab in ("project_shared_direction_votes","project_direction_revision_votes"):
+            require(not db.execute("SELECT 1 FROM "+tab+" WHERE repository_id=? AND remote_id=?",
+                (repository_id,remote_id)).fetchone(),"direction_receipt_conflict")
+        vals=keys+expected+(int(self.kernel.clock()),)
+        db.execute("INSERT INTO "+table+" VALUES ("+",".join("?" for _ in vals)+")",vals)
+        return True
 
     def observe(self,body,*,author_id,repository,repository_id,number,remote_id,policy):
-        """Trusted adapter ONLY; actual GitHub observation, never user/model data.
-
-        No Host transport invokes this seam yet. Both remote votes must be
-        observed locally. Local owner preparation alone cannot count as a vote.
-        """
         e=read_message(body)
         if not e or e.get("protocol")!=PROTOCOL:
             return False
-        require(positive(author_id) and positive(repository_id) and positive(number)
-            and positive(remote_id) and isinstance(body,str),"direction_observation")
+        require(all(positive(x) for x in (author_id,repository_id,number,remote_id)),"direction_observation")
         with self.kernel.transaction(write=True) as db:
-            row=db.execute("SELECT project_id,owner FROM project_shared_directions WHERE direction_id=?",
-                (ident(e.get("direction_id")),)).fetchone()
-            require(row is not None,"direction_not_found")
-            m,_,_=self._read(db,row[0],row[1],policy,writable=True)
-            actor=e.get("actor")
-            require(isinstance(actor,str) and actor in m["participants"]
-                and e==vote(m,actor) and author_id==m["participants"][actor]
-                and (repository,repository_id,number)==(m["repository"],m["repository_id"],m["number"]),
-                "direction_vote_scope")
-            self._route(m)
-            expected=(e["event_id"],repository_id,number,remote_id,author_id,body)
-            old=db.execute("""SELECT event_id,repository_id,number,remote_id,author_id,body
-                FROM project_shared_direction_votes WHERE direction_id=? AND actor=?""",(m["id"],actor)).fetchone()
-            if old:
-                require(old==expected,"direction_vote_conflict")
-                return False
-            require(not db.execute("""SELECT 1 FROM project_shared_direction_votes
-                WHERE repository_id=? AND remote_id=?""",(repository_id,remote_id)).fetchone(),"direction_receipt_conflict")
-            db.execute("INSERT INTO project_shared_direction_votes VALUES (?,?,?,?,?,?,?,?,?)",
-                (m["id"],actor,*expected,int(self.kernel.clock())))
-            return True
+            return self._observe(db,e,body,author_id=author_id,repository=repository,
+                repository_id=repository_id,number=number,remote_id=remote_id,policy=policy)
+
+    def next_scan(self,policy):
+        with self.kernel.transaction() as db:
+            rows=db.execute("""SELECT d.project_id,d.owner FROM project_shared_directions d
+                LEFT JOIN project_direction_scans s ON s.direction_id=d.direction_id
+                WHERE d.chat=? AND d.generation=? ORDER BY coalesce(s.attempted_at,-1),d.project_id""",
+                (policy.chat_id,policy.generation)).fetchall()
+            for pid,owner in rows:
+                if owner not in policy.owners:
+                    continue
+                m,_,current=self._read(db,pid,owner,policy)
+                if current:
+                    return pid,owner,m
+        return None
+
+    def scan_failure(self,pid,owner,policy,state):
+        require(state in ("incomplete","conflict","unavailable"),"direction_scan_state")
+        with self.kernel.transaction(write=True) as db:
+            m,_,_=self._read(db,pid,owner,policy,writable=True)
+            db.execute("INSERT OR REPLACE INTO project_direction_scans VALUES (?,?,?)",
+                (m["id"],int(self.kernel.clock()),state))
+
+    def observe_scan(self,pid,owner,rows,policy):
+        """All receipts reconciled before admitting any new vote. No partial scan."""
+        with self.kernel.transaction(write=True) as db:
+            base,_,_=self._read(db,pid,owner,policy,writable=True)
+            latest,_=self._heads(db,base)
+            self._route(base)
+            actual={r["remote_id"]:(r["author_id"],r["body"]) for r in rows}
+            require(len(actual)==len(rows),"direction_scan_duplicate")
+            for tab in ("project_shared_direction_votes","project_direction_revision_votes"):
+                for remote,author,body in db.execute("SELECT remote_id,author_id,body FROM "+tab+
+                    " WHERE direction_id=?",(base["id"],)):
+                    require(actual.get(remote)==(author,body),"direction_receipt_changed")
+            for r in sorted(rows,key=lambda r:r["remote_id"]):
+                if r["author_id"] not in base["participants"].values():
+                    continue
+                e=read_message(r["body"])
+                if not e or e.get("protocol")!=PROTOCOL or e.get("direction_id")!=base["id"]:
+                    continue
+                # Future proposals not locally prepared are not admitted.
+                rev=e.get("revision")
+                require(type(rev) is int and 1<=rev<=32,"direction_revision")
+                if rev>latest["revision"]:
+                    continue
+                self._observe(db,e,r["body"],author_id=r["author_id"],repository=base["repository"],
+                    repository_id=base["repository_id"],number=base["number"],remote_id=r["remote_id"],policy=policy)
+            db.execute("INSERT OR REPLACE INTO project_direction_scans VALUES (?,?,'observed')",
+                (base["id"],int(self.kernel.clock())))
 
     def show(self,pid,*,owner,policy):
         with self.kernel.transaction() as db:
-            m,r,current=self._read(db,pid,owner,policy)
-            rows=db.execute("""SELECT actor,event_id,repository_id,number,remote_id,author_id,observed_at
-                FROM project_shared_direction_votes WHERE direction_id=? ORDER BY actor""",(m["id"],)).fetchall()
-            receipts=[dict(zip(("actor","event_id","repository_id","number","remote_id","author_id","observed_at"),v))
-                for v in rows]
-            agreed={v["actor"] for v in receipts}==set(m["participants"])
-            return dict(manifest=m,manifest_sha256=r[1],prepared_at=r[7],
+            base,r,current=self._read(db,pid,owner,policy)
+            m,active=self._heads(db,base)
+            receipts=self._receipts(db,m)
+            scan=db.execute("SELECT attempted_at,state FROM project_direction_scans WHERE direction_id=?",(m["id"],)).fetchone()
+            agreed=active==m
+            return dict(manifest=m,manifest_sha256=manifest_digest(m),prepared_at=r[7],
                 state="agreed_observed" if agreed else "awaiting_observations",
+                active_manifest=active,active_sha256=manifest_digest(active) if active else None,
+                scan_state=scan[1] if scan else "not_observed",
                 local_scope_current=current,receipts=receipts,
                 execution_authorized=False,semantic_certification=False,
-                transport_connected=False)
+                transport_connected=self.transport_connected)
 
 
 def command(direction,verb,arg,*,owner,policy,message_id):
     args=dict(owner=owner,policy=policy)
-    if verb=="direction-prepare":
+    if verb in ("direction-prepare","direction-revise"):
         pid,sep,raw=arg.partition("|")
         require(sep and len(raw)<=MAX_BYTES,"direction_syntax")
-        did=direction.prepare(pid.strip(),decode(raw.strip()),message_id=message_id,**args)
+        operation=direction.prepare if verb=="direction-prepare" else direction.revise
+        did=operation(pid.strip(),decode(raw.strip()),message_id=message_id,**args)
         return "Shared direction prepared · "+did+" · awaiting two authenticated observations; no publication"
     if verb=="direction-vote":
         return direction.local_vote(arg.strip(),**args)
@@ -176,4 +305,6 @@ def command(direction,verb,arg,*,owner,policy,message_id):
         "Scope current: "+str(v["local_scope_current"]),
         "Direction: "+v["manifest"]["direction"],
         "Receipts: "+str(len(v["receipts"]))+"/2",
-        "No execution authority · transport not connected"])
+        "Active revision: "+str(v["active_manifest"]["revision"] if v["active_manifest"] else "-"),
+        "Scan: "+v["scan_state"],
+        "No execution authority · "+("read-only transport enabled" if v["transport_connected"] else "transport not connected")])

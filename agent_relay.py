@@ -251,6 +251,7 @@ class Config:
     project_agency_settlement_enabled: bool = False
     project_agency_runtime_enabled: bool = False
     project_shared_direction_enabled: bool = False
+    project_shared_direction_observe: bool = False
     project_planning_enabled: bool = False
     project_intent_enabled: bool = False
     project_intent_cognition: bool = False
@@ -467,6 +468,7 @@ class Config:
             project_agency_settlement_enabled=os.getenv('PROJECT_AGENCY_SETTLEMENT','off').strip().lower()=='on',
             project_agency_runtime_enabled=os.getenv('PROJECT_AGENCY_RUNTIME','off').strip().lower()=='on',
             project_shared_direction_enabled=os.getenv('PROJECT_SHARED_DIRECTION','off').strip().lower()=='on',
+            project_shared_direction_observe=os.getenv('PROJECT_SHARED_DIRECTION_OBSERVE','off').strip().lower()=='on',
             project_planning_enabled=os.getenv('PROJECT_PLANNING','off').strip().lower()=='on',
             project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
             project_intent_cognition=os.getenv('PROJECT_INTENT_COGNITION','off').strip().lower()=='on',
@@ -752,6 +754,8 @@ class AgentRelay:
                 and config.collaboration_enabled and config.collaboration_transport=='github'
                 and getattr(config,'collaboration_dynamic_negotiation',False)):
             raise ValueError('Shared Direction requires Project Kernel and GitHub dynamic negotiation')
+        if getattr(config,'project_shared_direction_observe',False) and not getattr(config,'project_shared_direction_enabled',False):
+            raise ValueError('Shared Direction observation requires Shared Direction')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -996,7 +1000,8 @@ class AgentRelay:
             if self.dynamic_negotiation is None or self.natural_collaboration is None:
                 raise ValueError('Shared Direction requires configured natural GitHub repositories')
             from project_shared_direction import SharedDirection
-            self.project_shared_direction = SharedDirection(self.project_kernel,self.natural_collaboration)
+            self.project_shared_direction = SharedDirection(self.project_kernel,self.natural_collaboration,
+                transport_connected=getattr(config,'project_shared_direction_observe',False))
         if self.missions is not None:
             self.missions.recover_cognition(enabled=config.mission_cognition_enabled)
             self.missions.recover_dispatch()
@@ -2101,7 +2106,7 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
-                    if verb in ("direction-prepare","direction-show","direction-vote"):
+                    if verb in ("direction-prepare","direction-revise","direction-show","direction-vote"):
                         direction=getattr(self,"project_shared_direction",None)
                         if direction is None:
                             return "Shared Project Direction отключён."
@@ -2185,7 +2190,7 @@ class AgentRelay:
                     if verb=="help" and getattr(self,"project_agency_runtime",None) is not None:
                         reply+="\nagency-run OBJECTIVE_ID MINUTES PLANS MISSIONS"
                     if verb=="help" and getattr(self,"project_shared_direction",None) is not None:
-                        reply+="\ndirection-prepare PROJECT_ID | JSON\ndirection-show PROJECT_ID\ndirection-vote PROJECT_ID"
+                        reply+="\ndirection-prepare PROJECT_ID | JSON\ndirection-revise PROJECT_ID | JSON\ndirection-show PROJECT_ID\ndirection-vote PROJECT_ID"
                     return reply
                 if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show","opportunities","direction-show","direction-vote"):
                     reply=run()
@@ -2516,6 +2521,14 @@ class AgentRelay:
                         self.control.admit(generation,lambda:reader.store.failure(repo,int(time.time())))
                     except (ValueError,OSError,sqlite3.Error):
                         LOG.warning("Natural observation failure status unavailable")
+            direction=getattr(self,"project_shared_direction",None)
+            if direction is not None and direction.transport_connected and permitted():
+                try:
+                    from project_direction_transport import scan_one
+                    scan_one(direction,self.dynamic_negotiation,self._mission_policy(generation),
+                        permitted=permitted,admit=lambda fn:self.control.admit(generation,fn) if permitted() else None)
+                except Exception as exc:
+                    LOG.warning("Shared direction observation deferred (%s)",type(exc).__name__)
         self._natural_thread=threading.Thread(target=observe,name="AgentRelayNaturalObservation",daemon=True)
         self._start_managed_thread(self._natural_thread)
 
