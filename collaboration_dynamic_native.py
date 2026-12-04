@@ -250,6 +250,10 @@ def tick(host,bridge,generation):
         reconcile(host,bridge)
         if not policy.execution_enabled or (active and active["status"]=="active"):
             return
+        from project_distributed_activity import advance
+        direction=getattr(host,"project_shared_direction",None)
+        if direction is not None:
+            advance(direction,bridge,policy)
         claim=bridge.claim(generation,policy.owners,allowed=lambda origin:allowed(host,origin,policy))
         if not claim:
             return

@@ -89,6 +89,8 @@ class SharedDirection:
             initialize_mapping(db)
             from project_commitment_execution import initialize as initialize_execution
             initialize_execution(db)
+            from project_distributed_activity import initialize as initialize_activity
+            initialize_activity(db)
 
     def _route(self,m):
         require(self.store.agent in m["participants"]
@@ -320,6 +322,9 @@ def command(direction,verb,arg,*,owner,policy,message_id):
         operation=direction.prepare if verb=="direction-prepare" else direction.revise
         did=operation(pid.strip(),decode(raw.strip()),message_id=message_id,**args)
         return "Shared direction prepared · "+did+" · awaiting two authenticated observations; no publication"
+    if verb in ("direction-activity","direction-activity-stop","direction-activity-show"):
+        from project_distributed_activity import command as activity_command
+        return activity_command(direction,verb,arg,owner=owner,policy=policy,message_id=message_id)
     if verb in ("direction-execute","direction-execution"):
         from project_commitment_execution import command as execution_command
         return execution_command(direction,verb,arg,owner=owner,policy=policy,message_id=message_id)

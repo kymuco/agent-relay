@@ -971,6 +971,40 @@ observations. No live provider run. Previously mapped commitments with
 a prior launch require recovery. Next: bounded automated mapping and
 consent plus result-driven distributed activity.
 
+## NA-09.7d1 — Bounded Distributed Commitment Admission
+
+`direction-activity PROJECT_ID DIRECTION_SHA DYNAMIC_OBJECTIVE_ID DYNAMIC_SHA
+MINUTES COUNT` records one local owner-authorized binding of an existing
+dynamic objective to the currently agreed direction (1–60 minutes, 1–4
+admissions, capped by the original dynamic deadline). Same pinned repository,
+participants, scope and fresh direction scan; no prior mapping or launch.
+The binding is permanent and fail-closed after expiry, revocation or direction
+change, including for previously unmapped commitments. No grant renewal yet.
+Grant does not itself accept any offer or create a Dynamic Native work grant.
+
+At an idle existing Native tick, at most one eligible independently observed
+local development commitment is mapped and consented atomically with an
+admission record. Requires existing Dynamic Native grant, exact accepted
+offer/receipt/dependencies, usable recent route, eligible paths and deadline
+within the activity grant. Count is charged at admission, not refunded on
+failure. Existing Native reservation, claim-time eligibility, dependency,
+mission admission/return and evidence gates remain authoritative. Manual
+mapping cannot bypass the binding; unrelated dynamic objectives retain old
+behavior. No second worker or mission path, no automatic graph acceptance,
+no new outbound messages or model calls. The original owner message is
+retained as grant provenance, not reused as a synthetic command.
+
+`direction-activity-show DYNAMIC_OBJECTIVE_ID` inspects the grant and local
+admissions. `direction-activity-stop GRANT_ID` revokes future admission and
+execution authority; already submitted effects cannot be undone. Assumes the
+existing single Host control lock for admission; distinct SQLite databases
+are not a distributed transaction. Expired/unresolved bindings need explicit
+future recovery. Dynamic protocol negotiation and reports retain their
+existing authority; this slice only automates local commitment admission.
+DA01–DA05 test scoped grants, exact admission, no duplicate, revoke, stale
+scope and rollback using synthetic receipts. Live distributed acceptance,
+result-driven new direction/commitment generation and recovery are pending.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

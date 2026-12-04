@@ -100,6 +100,21 @@ def snapshot(direction,active,oid,sha,cid,accepted,owner,policy,now):
                 for k in offer["dependencies"]],local_dynamic_deadline=row[3],snapshot_at=now)
 
 
+def insert_mapping(db,direction,pid,active,snap,owner,policy,now,message_id,source):
+    """Transaction-owned immutable mapping; callers validate authority and snapshot."""
+    oid=uuid.uuid4().hex
+    offer=snap["offer"]
+    v=dict(**snap,project_id=pid,objective_id=oid,owner=owner,generation=policy.generation,
+        direction=active,direction_sha256=manifest_digest(active),direction_receipts=direction._receipts(db,active),
+        source=source,source_message_id=message_id,execution_authorized=False,
+        semantic_certification=False,current_remote_authority=False)
+    db.execute("INSERT INTO project_objectives VALUES (?,?,?,?,?)",
+        (oid,pid,offer["goal"],canonical(offer["criteria"]),now))
+    db.execute("INSERT INTO project_commitment_mappings VALUES (?,?,?,?,?,?)",
+        (oid,pid,snap["dynamic"]["id"],snap["commitment_id"],canonical(v),now))
+    return oid
+
+
 def create(direction,pid,direction_sha,dynamic_id,dynamic_sha,cid,accepted,*,owner,policy,message_id):
     pid,dynamic_id,cid,accepted=map(ident,(pid,dynamic_id,cid,accepted))
     require(matches(direction_sha,DIGEST_RE) and matches(dynamic_sha,DIGEST_RE),"commitment_mapping_digest")
@@ -116,18 +131,11 @@ def create(direction,pid,direction_sha,dynamic_id,dynamic_sha,cid,accepted,*,own
         require(not db.execute("""SELECT 1 FROM project_commitment_mappings
             WHERE dynamic_objective_id=? AND commitment_id=?""",(dynamic_id,cid)).fetchone(),
             "commitment_mapping_already_exists")
+        from project_distributed_activity import binding
+        require(binding(db,dynamic_id) is None,"commitment_mapping_activity_bound")
         snap=snapshot(direction,active,dynamic_id,dynamic_sha,cid,accepted,owner,policy,now)
-        oid=uuid.uuid4().hex
-        offer=snap["offer"]
-        v=dict(**snap,project_id=pid,objective_id=oid,owner=owner,generation=policy.generation,
-            direction=active,direction_sha256=direction_sha,direction_receipts=direction._receipts(db,active),
-            source="owner_mapped_historical_commitment",source_message_id=message_id,
-            execution_authorized=False,semantic_certification=False,current_remote_authority=False)
-        db.execute("INSERT INTO project_objectives VALUES (?,?,?,?,?)",
-            (oid,pid,offer["goal"],canonical(offer["criteria"]),now))
-        db.execute("INSERT INTO project_commitment_mappings VALUES (?,?,?,?,?,?)",
-            (oid,pid,dynamic_id,cid,canonical(v),now))
-        return oid
+        return insert_mapping(db,direction,pid,active,snap,owner,policy,now,message_id,
+            "owner_mapped_historical_commitment")
     return direction.kernel.change(owner,policy,message_id,"project_commitment_mapped",
         dict(project_id=pid,direction_sha256=direction_sha,dynamic_objective_id=dynamic_id,
             dynamic_sha256=dynamic_sha,commitment_id=cid,accept_event_id=accepted),apply)

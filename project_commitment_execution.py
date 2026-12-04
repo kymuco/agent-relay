@@ -89,6 +89,9 @@ def allowed(host,origin,policy):
             db.row_factory=None
             db.execute("BEGIN")
             missions.journal._check_identity(db)
+            from project_distributed_activity import permits
+            if not permits(db,origin,policy,int(missions.clock())):
+                return False
             v=_find(db,origin)
             if v is None:
                 return True
