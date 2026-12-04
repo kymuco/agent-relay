@@ -243,10 +243,11 @@ class IntegrationTests(unittest.TestCase):
         import json
         from contextlib import closing
         self.create()
-        # Simulate the exact older schema: no base_required key or lineage rows.
+        # Simulate the exact older schema: no base_required or worker_authority key.
         with closing(self.journal._connect()) as db, db:
             grant = json.loads(db.execute("SELECT grant_body FROM missions WHERE mission_id=?",(self.mid,)).fetchone()[0])
             del grant["base_required"]
+            del grant["worker_authority"]
             db.execute("UPDATE missions SET grant_body=? WHERE mission_id=?",(json.dumps(grant),self.mid))
         self.reserve()
         self.assertFalse(self.store.pin_initial_base(self.mid,self.wid,self.policy,
