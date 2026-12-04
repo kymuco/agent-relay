@@ -347,3 +347,25 @@ appropriate ceiling. Existing explicit renewal changes lifetime, not effects
 or original limits. The contract is not a cryptographic journal-integrity
 mechanism, external connector ACL, or a new authorization for post-expiry
 verification reads. Those remain separate concerns.
+
+
+## SEC-02a — GitHub gateway policy (non-executing)
+
+`capability_gateway.py` defines an immutable Host-owned scope, strict model
+operation proposals and trusted live facts. Supported proposals are exact
+path reads at the pinned base or observed branch head, creation of an isolated
+branch from the pinned base after observed absence, and bounded UTF-8 text
+file commits at the exact observed head. File replacements/creations carry an
+expected blob SHA (null only for intended creation); the future adapter must
+independently verify blob absence/identity and regular file modes. First slice
+excludes all .github paths, .gitmodules, deletions, symlinks, arbitrary refs,
+URLs, shell commands, merge and force push. Paths are exact allowlists, not
+prefix patterns. Unknown fields and duplicate JSON keys are rejected.
+
+A positive decision is only `allow_preview`, with execution_authorized=false.
+No GitHub or CWA connection is made. No existing executor is routed through
+this policy yet. Trusted facts are supplied by the caller, not obtained by
+this module; freshness, actual tree modes, branch CAS, durable reservation,
+replay handling, credential isolation and bypass prevention belong to the
+subsequent adapter/runtime slices. The model must not be allowed to mint a
+Grant or Facts. Legacy connector execution remains outside this boundary.
