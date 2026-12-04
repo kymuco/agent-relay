@@ -21,7 +21,8 @@ def _view(kind, identity, phase, state, reason, wake, now, deadline, budget,
                 deadline=deadline, next_check_at=next_check, budget=budget,
                 recorded_state=recorded_state, head_sha=head,
                 completion_sha256=completion, outstanding=outstanding or [],
-                execution_authorized=False, semantic_certification=False)
+                execution_authorized=False, semantic_certification=False,
+                process_liveness="unknown", readiness="candidate_only" if state=="ready" else "not_established")
 
 
 def native(m, policy, now, *, paused=False, artifact_projects=(), test_projects=()):
@@ -38,7 +39,14 @@ def native(m, policy, now, *, paused=False, artifact_projects=(), test_projects=
     def add(label, record):
         if isinstance(record,dict) and record.get("state") in (
                 "claimed","reserved","bound","interrupted"):
-            pending.append(dict(lane=label,state=record["state"]))
+            item=dict(lane=label,state=record["state"])
+            req=record.get("request") or {}
+            task_no=record.get("task_no",req.get("task_no"))
+            if type(task_no) is int:
+                item["task_no"]=task_no
+            # A reservation is not proof of invocation; even a claimed
+            # operation may have been interrupted before an effect.
+            pending.append(item)
     for label in ("cognition","dispatch","review","second_task","accumulated_review",
                   "goal_evaluation","completion_attempt","scope_evidence","continuation_preview"):
         add(label,m.get(label))
@@ -49,7 +57,12 @@ def native(m, policy, now, *, paused=False, artifact_projects=(), test_projects=
     for task in ledger:
         if task.get("task_no",0)>=3:
             add("native_task",task)
-            add("native_review",task.get("review"))
+            if task.get("review"):
+                add("native_review",{**task["review"],"task_no":task["task_no"]})
+        for attempt in task.get("worker_attempts",[]):
+            if attempt.get("state") in ("reserved","invocation_started","interrupted"):
+                pending.append(dict(lane="worker_attempt",state=attempt["state"],
+                                    task_no=task["task_no"]))
     def result(phase,state,reason,wake="none",check=None):
         return _view("native",m["mission_id"],phase,state,reason,wake,now,deadline,budget,
             next_check=check,recorded_state=m["status"],
@@ -74,7 +87,7 @@ def native(m, policy, now, *, paused=False, artifact_projects=(), test_projects=
         return result("terminal","expired","deadline_elapsed_pending_refresh")
     if now<m["created_at"]:
         return result("authority","blocked","clock_before_grant","clock_or_owner_check")
-    if any(x["state"] in ("claimed","reserved","bound") for x in pending):
+    if any(x["state"] in ("claimed","reserved","bound","invocation_started") for x in pending):
         return result("operation","running","durable_claim_observed_not_process_liveness",
                       "operation_return_or_deadline",deadline)
     for label in ("recoveries","verification_recoveries"):
@@ -101,8 +114,12 @@ def native(m, policy, now, *, paused=False, artifact_projects=(), test_projects=
             return result("goal_evaluation","recovering","format_recovery_candidate","fresh_admission_or_deadline",deadline)
         return result("goal_evaluation","blocked","assessment_not_observed","owner_or_deadline",deadline)
     if goal.get("state")=="ready":
+        if budget["decisions"]["remaining"]==0:
+            return result("goal_evaluation","blocked","decision_budget_exhausted","owner_or_deadline",deadline)
         return result("goal_evaluation","ready","assessment_armed","fresh_admission_or_deadline",deadline)
     if review.get("state")=="ready":
+        if budget["decisions"]["remaining"]==0:
+            return result("review","blocked","decision_budget_exhausted","owner_or_deadline",deadline)
         return result("review","ready","review_armed","fresh_admission_or_deadline",deadline)
     if review.get("state") in ("failed","discarded"):
         return result("review","blocked","review_not_observed","recovery_or_owner_or_deadline",deadline)
@@ -115,7 +132,22 @@ def native(m, policy, now, *, paused=False, artifact_projects=(), test_projects=
             if lane:
                 return result("evidence","ready",lane+"_candidate","fresh_admission_or_deadline",deadline)
             if reason!="ready":
-                return result("evidence","waiting",reason,"observation_or_owner_or_deadline",deadline)
+                # Regression and snapshot acquisition are independent
+                # read-only lanes preceding source/scope evidence.
+                from mission_regression import candidates
+                from mission_snapshot import candidate as snapshot_candidate
+                seen={r["request"]["task_no"] for r in m.get("regression_evidence",[])}
+                if policy.execution_enabled and any(cp["task_no"] not in seen for cp in candidates(m)):
+                    return result("evidence","ready","regression_candidate","fresh_admission_or_deadline",deadline)
+                cp=snapshot_candidate(m)
+                if policy.execution_enabled and cp and not any(
+                    r["request"]["task_no"]==cp["task_no"] for r in m.get("project_snapshots",[])):
+                    return result("evidence","ready","snapshot_candidate","fresh_admission_or_deadline",deadline)
+                blocked=reason in ("grant_or_budget_not_live","artifact_project_not_enabled",
+                    "source_attempt_not_observed","test_attempt_not_passed",
+                    "local_unittest_project_not_enabled","scope_attempt_not_observed")
+                return result("evidence","blocked" if blocked else "waiting",reason,
+                              "observation_or_owner_or_deadline",deadline)
         if goal_candidate(m,policy):
             return result("goal_evaluation","ready","assessment_candidate","fresh_admission_or_deadline",deadline)
         return result("evidence","waiting","stopping_evidence_not_ready","observation_or_owner_or_deadline",deadline)
@@ -125,11 +157,14 @@ def native(m, policy, now, *, paused=False, artifact_projects=(), test_projects=
         candidate=evaluate_autonomous(m,policy,AdmissionFacts(True,False,{"status":"idle"}),now=now)
         if candidate["outcome"]=="eligible_preview":
             return result("dispatch","ready","continuation_candidate_executor_unverified","fresh_admission_or_deadline",deadline)
-        return result("dispatch","waiting",candidate["reason"],"observation_or_owner_or_deadline",deadline)
+        return result("dispatch","blocked" if candidate["outcome"] in ("deny","stop") else "waiting",
+                      candidate["reason"],"observation_or_owner_or_deadline",deadline)
     if last:
         return result("review","waiting","worker_result_or_review_pending","review_or_owner_or_deadline",deadline)
     cognition=m.get("cognition") or {}
     if cognition.get("state")=="ready":
+        if budget["decisions"]["remaining"]==0:
+            return result("cognition","blocked","decision_budget_exhausted","owner_or_deadline",deadline)
         return result("cognition","ready","initial_cognition_armed","fresh_admission_or_deadline",deadline)
     if cognition.get("state")=="observed" and (cognition.get("decision") or {}).get("action")=="propose_task":
         from mission_admission import AdmissionFacts,evaluate_admission
@@ -185,23 +220,37 @@ def shared(dialogues, policy, *, owner, identity="", missions=None, paused=False
     outstanding=[dict(lane="shared_operation",operation=k,state=s) for k,s in ops]
     if queue[0]:
         outstanding.append(dict(lane="thread_outbox",pending=queue[0],uncertain=queue[1]))
+    if plan and plan["launch"] in ("claimed","launched") and not plan["result"]:
+        outstanding.append(dict(lane="native_launch",state=plan["launch"]))
+    if rev and rev[0] in ("queued","claimed","launched") and not rev[3]:
+        outstanding.append(dict(lane="revision_launch",state=rev[0]))
     native_view=None
+    native_lookup="not_applicable"
     origin=None
     if plan and plan["state"]=="accepted":
-        origin=decode(rev[1]) if rev and rev[0] in ("queued","claimed","launched","observed") else origin_for(m,plan,store.agent)
+        origin=decode(rev[1]) if rev and rev[0] in ("queued","claimed","launched","observed") else origin_for(m,plan["plan"],store.agent)
+        native_lookup="store_unavailable"
         if missions is not None:
             observation=missions.inspect(owner_user_id=owner,shared_origin=origin)
             expected=rev[2] if rev and origin.get("revision") else plan["mission_id"]
-            if observation and (not expected or observation["mission_id"]==expected):
-                native_view=native(observation,policy,now,paused=paused,
-                    artifact_projects=artifact_projects,test_projects=test_projects)
+            native_lookup="not_observed"
+            if observation:
+                if ((expected and observation["mission_id"]!=expected)
+                        or observation.get("shared_origin")!=origin
+                        or observation.get("owner_user_id")!=owner
+                        or observation.get("repository")!=m["repository"]):
+                    native_lookup="identity_mismatch"
+                else:
+                    native_lookup="observed"
+                    native_view=native(observation,policy,now,paused=paused,
+                        artifact_projects=artifact_projects,test_projects=test_projects)
     def result(phase,state,reason,wake="none",check=None,completion=None):
         r=_view("shared",mid,phase,state,reason,wake,now,deadline,budget,
             next_check=check,recorded_state=recorded,
             head=done[1] if done and done[1] else integ[1] if integ else None,
             completion=completion,outstanding=outstanding)
         r.update(actor=store.agent,thread=thread,plan_id=pid,
-                 manifest_sha256=common["digest"],native=native_view,
+                 manifest_sha256=common["digest"],native=native_view,native_lookup=native_lookup,
                  peer_result_status=(plan.get("peer_result") or {}).get("status") if plan else None,
                  peer_runtime_state="unknown",snapshot_consistency="local_stores_observed_separately")
         return r
@@ -227,25 +276,57 @@ def shared(dialogues, policy, *, owner, identity="", missions=None, paused=False
         return result("negotiation","waiting","planning_dialogue","admitted_event_or_deadline",deadline)
     if not policy.shared_work_enabled or not policy.execution_enabled or ("base" in m and not policy.shared_integration_enabled):
         return result("authority","blocked","shared_execution_policy_disabled","owner_or_policy_change")
+    if thread not in store.threads:
+        return result("authority","blocked","thread_not_configured","owner_or_policy_change")
+    if native_lookup=="identity_mismatch":
+        return result("native_launch","reconciliation_required","native_origin_identity_mismatch",
+                      "exact_origin_or_deadline",deadline)
+    def launch_gate(tail):
+        # Match the Host's integer-minute deadline tail and project mapping.
+        # Runtime executor availability remains unknown to this view.
+        aliases=[k for k,v in policy.projects.items() if v==m["repository"]]
+        if len(aliases)!=1 or aliases[0] not in test_projects:
+            return result("authority","blocked","native_project_not_admitted","owner_or_policy_change")
+        if deadline-now<tail or deadline-now<=60:
+            return result("native_launch","blocked","insufficient_launch_time","owner_or_deadline",deadline)
+        if missions is None:
+            return result("native_launch","unknown","native_store_unavailable","local_observation_or_deadline",deadline)
+        return None
     if rev and rev[0] in ("queued","claimed","launched","blocked"):
         if not policy.shared_revision_enabled:
             return result("revision","blocked","revision_policy_disabled","owner_or_deadline",deadline)
         if rev[0]=="queued":
+            gate=launch_gate(361)
+            if gate:
+                return gate
             return result("revision","ready","revision_queued","fresh_admission_or_deadline",deadline)
         if rev[0]=="blocked":
             return result("revision","blocked","revision_launch_blocked","owner_or_deadline",deadline)
         if not native_view:
+            if native_lookup=="store_unavailable":
+                return result("revision","unknown","native_store_unavailable","local_observation_or_deadline",deadline)
             return result("revision","reconciliation_required","revision_origin_unconfirmed","exact_origin_or_deadline",deadline)
+        if rev[0]=="claimed":
+            return result("revision","reconciliation_required","revision_exists_ack_pending",
+                          "exact_origin_reconciliation_or_deadline",deadline)
         return result("revision",native_view["state"] if native_view["state"] not in TERMINAL else "waiting",
                       "local_revision_"+native_view["reason"],"native_observation_or_deadline",deadline)
     if plan["launch"]=="unused":
         if common["role"]=="participant" and sent!=(1,):
             return result("delivery","waiting","acceptance_publication_pending","publication_or_deadline",deadline)
+        gate=launch_gate(360 if "base" in m else 61)
+        if gate:
+            return gate
+        if native_view:
+            return result("native_launch","reconciliation_required","native_exists_before_reservation",
+                          "exact_origin_or_deadline",deadline)
         return result("native_launch","ready","accepted_plan_launch_candidate","fresh_admission_or_deadline",deadline)
     if plan["launch"]=="blocked":
         return result("native_launch","blocked","native_launch_blocked","owner_or_deadline",deadline)
     if not plan["result"]:
         if not native_view:
+            if native_lookup=="store_unavailable":
+                return result("native_launch","unknown","native_store_unavailable","local_observation_or_deadline",deadline)
             return result("native_launch","reconciliation_required","exact_native_origin_not_observed","native_origin_or_deadline",deadline)
         if plan["launch"]=="claimed":
             return result("native_launch","reconciliation_required","native_exists_ack_pending","exact_origin_reconciliation_or_deadline",deadline)
@@ -262,8 +343,8 @@ def shared(dialogues, policy, *, owner, identity="", missions=None, paused=False
             return result("completion","reconciliation_required" if ops else "blocked",
                           "completion_unresolved","exact_observation_or_owner_or_deadline",deadline)
         if done[0]=="verifying":
-            return result("completion","running" if ops else "waiting","verification_phase_observed",
-                          "verification_observation_or_deadline",deadline)
+            return result("completion","running" if any(k in ("shared_tests","shared_goal") for k,_ in ops) else "waiting",
+                          "verification_phase_observed","verification_observation_or_deadline",deadline)
         return result("completion","unknown","unmapped_completion_state")
     state=integ[0] if integ else None
     if state in ("task_incomplete","revision_failed","revision_exhausted","review_requires_revision"):
@@ -271,8 +352,11 @@ def shared(dialogues, policy, *, owner, identity="", missions=None, paused=False
     if state=="blocked_or_reconciliation_required":
         return result("integration","reconciliation_required" if ops else "blocked",state,
                       "exact_observation_or_owner_or_deadline",deadline)
-    if state in ("integrated","peer_reviewed"):
-        return result("completion","waiting","integrated_checkpoint_or_peer_review_observed",
+    if state=="peer_reviewed":
+        return result("integration","waiting","peer_review_observed_result_ref_not_established",
+                      "integration_observation_or_deadline",deadline)
+    if state=="integrated":
+        return result("completion","waiting","integrated_checkpoint_observed",
                       "checkpoint_verification_or_deadline",deadline)
     if state in ("awaiting_base_ref","awaiting_prs","awaiting_review","awaiting_peer_review",
                  "awaiting_revision","awaiting_peer_revision","awaiting_result_ref"):
@@ -290,7 +374,7 @@ def render(v):
     lines=[f'Lifecycle · {v["kind"]} · {v["state"].upper()}',
            f'Objective: {v["objective_id"]}',
            f'Phase: {v["phase"]} · {v["reason"]}',
-           f'Recorded state: {v["recorded_state"]}',
+           f'Recorded state: {v["recorded_state"]} · process liveness: {v["process_liveness"]}',
            f'Wake: {v["wake_on"]} · next: {stamp(v["next_check_at"])}',
            f'Deadline: {stamp(v["deadline"])}',
            "Budget: "+" · ".join(f'{k} {x["used"]}/{x["limit"]}' for k,x in v["budget"].items())]
@@ -301,6 +385,7 @@ def render(v):
     if v["kind"]=="shared":
         lines.append("Plan: "+(v["plan_id"] or "-")+" · peer result: "+(v["peer_result_status"] or "unknown"))
         lines.append("Peer runtime: unknown; snapshots observed separately.")
+        lines.append("Native lookup: "+v["native_lookup"])
         if v.get("native"):
             n=v["native"]
             lines.append(f'Native {n["objective_id"]} · {n["state"]} / {n["phase"]} / {n["reason"]}')
@@ -309,5 +394,7 @@ def render(v):
                 lines.append("Native claims: "+", ".join(x["lane"]+":"+x["state"] for x in n["outstanding"][:8]))
     for x in v["outstanding"][:12]:
         lines.append("Outstanding observation: "+str(x))
+    if len(v["outstanding"])>12:
+        lines.append(f'Additional outstanding observations: {len(v["outstanding"])-12}')
     lines.append("Read-only local observations; no admission, retry, live process proof or certification.")
     return "\n".join(lines)[:3700]

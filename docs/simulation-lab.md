@@ -222,3 +222,16 @@ candidate, unresolved launch/delivery, read-only expiry and owner isolation,
 historical joint completion, and blocked joint evaluation. Tests use the real
 simulation stores. Next: verify CI, characterize incomplete/misleading
 readiness projections, and only then consider lifecycle-driven scheduling.
+
+## NA-08.10.2 — projection integrity and readiness boundaries
+
+The first CI (809 tests) had six errors from passing the plan record instead
+of its embedded plan to origin_for. Fixed the call; no change to task admission.
+L08–L11 check deadline/project gating, missing native store versus an unresolved
+claim, outstanding operations after expiry, concurrent evidence claims, and
+revision state. Candidate readiness is explicit, process liveness unknown.
+Native/revision launch reservations remain visible even after terminal
+projection. Peer-reviewed alone is not integrated. Existing evidence
+acquisition candidates (regression/snapshot) can explain progress before
+source/scope. The projection remains advisory: no live executor check, no
+atomic cross-store view, no remote status, no scheduler or grant change.
