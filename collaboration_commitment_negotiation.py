@@ -85,15 +85,21 @@ class Negotiation:
                 "negotiation_scope")
         with closing(self.ledger.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
-            r=db.execute("SELECT body,owner,generation,deadline,closed FROM dynamic_objectives WHERE id=?",(oid,)).fetchone()
-            require(r and r[1]==owner and r[2]==generation and not r[4]
-                    and decode(r[0])["created_at"]<=int(self.ledger.clock())<r[3],"negotiation_grant")
-            old=db.execute("SELECT routes,turn_limit FROM dynamic_negotiation WHERE objective_id=?",(oid,)).fetchone()
-            if old:
-                require(old==(encode(routes),turn_limit),"negotiation_grant_conflict")
-                return False
-            db.execute("INSERT INTO dynamic_negotiation VALUES (?,?,?,0)",(oid,encode(routes),turn_limit))
-            return True
+            return self._enable(db,oid,owner,generation,routes,turn_limit)
+
+    def _enable(self,db,oid,owner,generation,routes,turn_limit):
+        require(isinstance(routes,list) and 1<=len(routes)<=8 and all(positive(x) for x in routes)
+                and routes==sorted(set(routes)) and type(turn_limit) is int and 1<=turn_limit<=MAX_TURNS,
+                "negotiation_scope")
+        r=db.execute("SELECT body,owner,generation,deadline,closed FROM dynamic_objectives WHERE id=?",(oid,)).fetchone()
+        require(r and r[1]==owner and r[2]==generation and not r[4]
+                and decode(r[0])["created_at"]<=int(self.ledger.clock())<r[3],"negotiation_grant")
+        old=db.execute("SELECT routes,turn_limit FROM dynamic_negotiation WHERE objective_id=?",(oid,)).fetchone()
+        if old:
+            require(old==(encode(routes),turn_limit),"negotiation_grant_conflict")
+            return False
+        db.execute("INSERT INTO dynamic_negotiation VALUES (?,?,?,0)",(oid,encode(routes),turn_limit))
+        return True
 
     def _snapshot(self,db,oid,scope):
         events=[decode(r[0]) for r in db.execute("SELECT body FROM dynamic_events WHERE objective_id=? ORDER BY rowid",(oid,))]

@@ -18,12 +18,16 @@ MAX_ROUTES=8
 
 
 class GitHubNegotiation:
-    def __init__(self,store,request,*,clock=time.time,legacy_routes=(),source_review=False,objective_assessment=False,objective_completion=False):
+    def __init__(self,store,request,*,clock=time.time,legacy_routes=(),source_review=False,objective_assessment=False,objective_completion=False,multiple_objectives=False):
         self.store,self.request,self.clock=store,request,clock
         self.legacy_routes=set(x.casefold() for x in legacy_routes)
         self.neg=Negotiation(CommitmentLedger(store.path,store.agent,store.accounts,clock=clock),
                              context_required=True)
         self.next_poll=0
+        self.multiple_objectives=multiple_objectives
+        from collaboration_attention import initialize as initialize_attention
+        with closing(store.connect()) as db,db:
+            initialize_attention(db)
         from collaboration_dynamic_chain import initialize
         with closing(store.connect()) as db,db:
             initialize(db)
@@ -54,16 +58,14 @@ class GitHubNegotiation:
         # The v1 outbox lives in a different database. Do not mix formal
         # protocols on a route until a common reservation mechanism exists.
         require(not any(f"{repo}#{n}" in self.legacy_routes for n in routes),"dynamic_legacy_route")
-        with closing(self.store.connect()) as db:
+        from collaboration_attention import check_registration
+        with closing(self.store.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
             pin=db.execute("SELECT remote_id FROM natural_repos WHERE repo=?",(repo,)).fetchone()
             require(pin==(m["repository_id"],),"dynamic_repository_not_observed")
-            for (raw,) in db.execute("""SELECT body FROM dynamic_objectives o JOIN dynamic_negotiation n
-                ON n.objective_id=o.id WHERE o.closed=0 AND o.generation=? AND o.deadline>?""",
-                (generation,int(self.clock()))):
-                other=decode(raw)
-                require(other["id"]==m["id"],"dynamic_pilot_busy")
-        self.neg.ledger.register(m,owner=owner,generation=generation,deadline=m["deadline"])
-        self.neg.enable(m["id"],owner=owner,generation=generation,routes=routes,turn_limit=turn_limit)
+            check_registration(db,m,routes,generation=generation,now=int(self.clock()),multiple=self.multiple_objectives)
+            self.neg.ledger._register(db,m,owner,generation,m["deadline"])
+            self.neg._enable(db,m["id"],owner,generation,routes,turn_limit)
         return m["id"]
 
     def close(self,oid,owner):
@@ -83,6 +85,9 @@ class GitHubNegotiation:
                 counts=dict(db.execute("SELECT state,count(*) FROM dynamic_outbox WHERE objective_id=? GROUP BY state",(oid,)))
                 lines.append(f"{oid} · {m['repository']} · routes {decode(routes)} · live={v['authority_live']}"
                     f" · turns {used}/{limit} · queued {counts.get('queued',0)} · uncertain {counts.get('claimed',0)}")
+                attention=db.execute("SELECT last_slot,selected_at,visits FROM dynamic_attention WHERE objective_id=?",(oid,)).fetchone()
+                if attention:
+                    lines.append(f"Attention · slot {attention[0]} · selected {attention[2]} times · at {attention[1]}")
                 for c in v["commitments"]:
                     lines.append(f"{c['id']} · {c['offer']['performer']} · {c['offer']['mode']} · {c['state']}")
                 from collaboration_dynamic_review import projection
@@ -219,7 +224,7 @@ class GitHubNegotiation:
             control.admit(generation,lambda:self.record_context(m,number,value))
         return usable
 
-    def scan(self,control,*,generation,owners,permitted):
+    def scan(self,control,*,generation,owners,permitted,objective_id=None):
         verified=set()
         def invalidate():
             with closing(self.store.connect()) as db,db:
@@ -229,7 +234,13 @@ class GitHubNegotiation:
         control.admit(generation,invalidate)
         for s in self.scopes(generation,owners):
             m=s["manifest"]
-            repo=self.identity(m,permitted)
+            if objective_id is not None and m["id"]!=objective_id:
+                continue
+            try:
+                repo=self.identity(m,permitted)
+            except (OSError,ValueError,TypeError,KeyError,UnicodeError):
+                # One unreachable repository must not block another slot.
+                continue
             for number in s["routes"]:
                 if f"{repo}#{number}" in self.legacy_routes:
                     continue
@@ -257,7 +268,11 @@ class GitHubNegotiation:
         if now<self.next_poll:
             return False
         self.next_poll=now+30
-        verified=self.scan(control,generation=generation,owners=owners,permitted=permitted)
+        from collaboration_attention import select
+        selected=control.admit(generation,lambda:select(self,generation,owners))
+        if not selected:
+            return False
+        verified=self.scan(control,generation=generation,owners=owners,permitted=permitted,objective_id=selected)
         if not verified or not permitted():
             return False
         completion_progress=False
@@ -266,7 +281,7 @@ class GitHubNegotiation:
                 generation=generation,owners=owners,verified=verified,permitted=permitted)
         from collaboration_dynamic_completion import frozen
         with closing(self.store.connect()) as db:
-            waiting=any(frozen(db,s["manifest"]["id"]) for s in self.scopes(generation,owners))
+            waiting=frozen(db,selected)
         if not waiting and native is not None:
             require(native.github is self,"dynamic_report_bridge")
             control.admit(generation,lambda:native.queue_report(generation,owners,verified))

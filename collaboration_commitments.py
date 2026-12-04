@@ -162,13 +162,22 @@ class CommitmentLedger:
                 and positive(deadline) and m["created_at"]<=now<deadline<=m["deadline"],"dynamic_local_grant")
         with closing(self.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
-            old=db.execute("SELECT body,owner,generation,deadline FROM dynamic_objectives WHERE id=?",(m["id"],)).fetchone()
-            expected=(encode(m),owner,generation,deadline)
-            if old:
-                require(old==expected,"dynamic_grant_conflict")
-                return False
-            db.execute("INSERT INTO dynamic_objectives VALUES (?,?,?,?,?,0)",(m["id"],*expected))
-            return True
+            return self._register(db,m,owner,generation,deadline)
+
+    def _register(self,db,m,owner,generation,deadline):
+        # Transaction-owned helper; validates independently of caller.
+        objective(m)
+        now=int(self.clock())
+        require(self.agent in m["participants"] and set(m["participants"])<=set(self.accounts)
+                and positive(owner) and type(generation) is int and generation>=0
+                and positive(deadline) and m["created_at"]<=now<deadline<=m["deadline"],"dynamic_local_grant")
+        old=db.execute("SELECT body,owner,generation,deadline FROM dynamic_objectives WHERE id=?",(m["id"],)).fetchone()
+        expected=(encode(m),owner,generation,deadline)
+        if old:
+            require(old==expected,"dynamic_grant_conflict")
+            return False
+        db.execute("INSERT INTO dynamic_objectives VALUES (?,?,?,?,?,0)",(m["id"],*expected))
+        return True
 
     def close(self,oid,owner):
         with closing(self.connect()) as db,db:

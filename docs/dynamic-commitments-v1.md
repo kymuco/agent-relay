@@ -397,3 +397,43 @@ Git/CI/model observations, matching votes and local closure, lost response
 and restart, different CI identities, edited vote, failed CI and stop.
 No actual worker or CI job is executed by these fixtures.
 Run `python -m unittest discover -s tests -p "test_collaboration_dynamic_completion.py" -v`.
+
+## NA-08.15.1 — durable multi-objective attention
+
+`COLLABORATION_DYNAMIC_MULTIPLE_OBJECTIVES=on` allows local explicit
+registration of up to four concurrently live dynamic objectives. Same
+numeric repository requires disjoint existing discussion numbers and
+case-insensitively disjoint exact path scopes (including path prefixes).
+A chain CI workflow path cannot overlap another objective's write scope.
+Repository identity and both registration rows are now checked/inserted
+in one SQLite writer transaction. No new issue is created. The flag
+controls new concurrent registration; already registered objectives
+remain bounded by their original owner/generation/deadline and can be
+closed individually. Disable negotiation or stop to revoke effects
+through the existing authority path.
+
+At most one dynamic objective per 30-second poll gets a serial
+collaboration attention slot. Least recently selected comes first;
+selection order and count are durable, including idle/frozen/failed
+visits. No model call or event budget debit merely for selecting a slot.
+Only that objective's routes are scanned; old context is invalidated
+before fresh reads. Publication, reviews, objective evaluation and
+native claim still require their existing local evidence and fresh
+route guards. The single completion freeze now applies to the selected
+objective, not all goals. Repository/route read failures do not prevent
+the next objective receiving its slot. No concurrent CWA calls in this
+lane; one local native mission/uncertain launch remains a global barrier
+to a second launch, not to negotiation elsewhere. Status displays slot
+and visit counts. This is fair round-robin attention, not inferred
+semantic priority, cross-replica resource locking, automatic recovery
+of abandoned launches, or multiple parallel workers. Poll duration
+and external I/O can delay slots; no real-time latency guarantee.
+Existing v1 and natural/project lanes remain separate; cross-lane
+fairness is a later slice.
+
+A01–A07 cover explicit opt-in, atomic registration, overlap/limit denial,
+independent context/receipt transport, restart fairness, lost receipt,
+isolated completion freeze, unreachable route, expiry, stop and the
+single native launch barrier. Controlled GitHub/model I/O, no live
+worker or remote repository effects.
+Run `python -m unittest discover -s tests -p "test_collaboration_attention.py" -v`.
