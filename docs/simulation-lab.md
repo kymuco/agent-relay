@@ -278,3 +278,50 @@ Tests N01–N07 in test_collaboration_natural exercise ordinary Issue/PR
 messages, unknown authors, revisions/restart, marker isolation, route and
 account mismatch, limited scans, stop, and scope/profile isolation.
 Live GitHub natural observation not established by these fixture tests.
+
+## NA-08.12.2 — Natural Dialogue (bounded existing-surface comments)
+
+```powershell
+python -m unittest discover -s tests -p "test_collaboration_natural_dialogue.py" -v
+```
+
+Opt-in: `COLLABORATION_NATURAL_DIALOGUE=on`, natural repository allowlist
+and existing isolated collaboration cognition configuration. The owner
+issues `/colab@BOT natural-start owner/repo 30 8 4 | Discuss the design`.
+This is a local discussion grant (minutes, model turns, maximum replies);
+not native execution, issue creation or a standing project grant.
+`natural-dialogues` shows owned counters and queued/uncertain/sent counts;
+`natural-end ID` closes the owned local grant. Stop/generation, expiry
+and owner/scope changes prevent new reservations. Old reservations remain
+observations, not guaranteed cancelled effects.
+
+Only new ordinary comments created after the grant by a configured peer
+can trigger a turn on an observed open Issue/PR. No own messages, old
+backlog, unmapped authors, edited replay or v1 protocol payloads. Fresh
+successful bounded observation, per-surface 60s cooldown, original grant
+limits, one turn per remote comment and unique conversation ID within
+the natural lane. The model chooses reply/ignore/wait; wait consumes the
+observation and means reconsider only on a new comment, not a periodic
+wake. Context contains only bounded local project observations and the
+owner discussion goal. No direct tools, no work/commitments. Replies are
+ordinary visible Markdown with a Host-generated non-secret correlation
+marker. HTML and automatic mentions escaped in this first slice.
+
+Turn debit precedes model call; reply debit precedes enqueue. Publication
+checks fresh authenticated account, pinned repository, exact source
+comment revision and open surface via GET, then reserves one POST.
+Uncertain POST is never repeated. Exact authored route/body observation
+can reconcile; independent surfaces remain eligible. A fresh GET and
+POST are not atomic on GitHub. Interrupted model calls are not replayed.
+No issue/PR creation, inline review, automatic reply to human accounts,
+cross-surface posting, private memory export or code writes.
+
+Natural model and publication processing reuse the existing serial isolated
+collaboration lane to avoid concurrent CWA use; natural observation stays
+separate. Slow/failing v1 exchange or preflight can delay later work.
+Freshness is bounded recent-window observation, not proof of complete
+history. No general attention scheduler or bilateral conversation
+termination; finite grants and cooldown bound reciprocal exchanges.
+Tests D01–D09 cover trigger filtering, reply/ignore/wait, edits, uncertain
+delivery and independent surface, restart, stop, expiry and action parsing.
+No live GitHub/CWA test in this slice.

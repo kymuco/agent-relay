@@ -222,6 +222,7 @@ class Config:
     collaboration_threads: tuple[str,...] = ()
     collaboration_github_accounts: str = ''
     collaboration_natural_repositories: tuple[str,...] = ()
+    collaboration_natural_dialogue: bool = False
     collaboration_cognition_enabled: bool = False
     collaboration_cognition_ack: bool = False
     collaboration_auto_join: bool = False
@@ -423,6 +424,7 @@ class Config:
             collaboration_threads=tuple(x.strip() for x in os.getenv('COLLABORATION_GITHUB_THREADS','').split(',') if x.strip()),
             collaboration_github_accounts=os.getenv('COLLABORATION_GITHUB_ACCOUNTS','').strip(),
             collaboration_natural_repositories=tuple(x.strip() for x in os.getenv('COLLABORATION_NATURAL_REPOSITORIES','').split(',') if x.strip()),
+            collaboration_natural_dialogue=os.getenv('COLLABORATION_NATURAL_DIALOGUE','off').strip().lower()=='on',
             collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
@@ -737,9 +739,13 @@ class AgentRelay:
         self._collaboration_next_poll = 0.0
         self.natural_collaboration = None
         self._natural_reader = None
+        self.natural_dialogue = None
+        self._natural_post_request = None
         self._natural_thread = None
         self._natural_next_poll = 0.0
         natural_repos=getattr(config,"collaboration_natural_repositories",())
+        if getattr(config,"collaboration_natural_dialogue",False) and (not natural_repos or not config.collaboration_cognition_enabled):
+            raise ValueError("Natural dialogue requires explicit observation scope and independent collaboration cognition")
         if natural_repos and (not config.collaboration_enabled or config.collaboration_transport!="github"
                 or not set(natural_repos)<=set(config.collaboration_repositories)):
             raise ValueError("Natural observation requires explicit GitHub collaboration repository scope")
@@ -788,6 +794,11 @@ class AgentRelay:
                     reader=GitHubDiscussion(config.collaboration_token,config.collaboration_id,
                         accounts,config.collaboration_threads)
                     self._natural_reader=NaturalReader(self.natural_collaboration,reader.request)
+                    if getattr(config,"collaboration_natural_dialogue",False):
+                        from collaboration_natural_dialogue import NaturalDialogue
+                        self.natural_dialogue=NaturalDialogue(self.natural_collaboration)
+                        self._natural_post_request=GitHubDiscussion(config.collaboration_token,
+                            config.collaboration_id,accounts,config.collaboration_threads).request
             elif config.collaboration_transport=='http':
                 self.collaboration_client = MailboxClient(config.collaboration_url,config.collaboration_token)
                 self.collaboration = CollaborationStore(profile_directory(config.agent_profile)/'collaboration.sqlite3',
@@ -1823,6 +1834,26 @@ class AgentRelay:
         try:
             if store is None:
                 reply="Collaboration отключён."
+            elif verb in ("natural-start","natural-end","natural-dialogues"):
+                natural=getattr(self,"natural_dialogue",None)
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                if natural is None:
+                    reply="Natural dialogue отключён."
+                elif verb=="natural-dialogues" and not arg.strip():
+                    reply=natural.status(sender["id"],self.control.generation())
+                elif verb=="natural-end":
+                    reply="Natural dialogue закрыт." if natural.end(arg.strip(),sender["id"]) else "Natural dialogue не найден."
+                elif verb=="natural-start":
+                    prefix,sep,goal=arg.partition("|")
+                    parts=prefix.split()
+                    if not sep or len(parts)!=4:
+                        raise ProtocolError("natural_start_syntax")
+                    repo,minutes,turns,replies=parts
+                    gid=self.control.admit(generation,lambda:natural.start(repo,int(minutes),int(turns),int(replies),
+                        goal.strip(),owner=sender["id"],message_id=message["message_id"],generation=generation))
+                    reply=f"Natural dialogue · {gid} · ordinary comments only" if gid else "Collaboration приостановлен."
+                else:
+                    raise ProtocolError("natural_dialogue_syntax")
             elif verb=="natural-status":
                 natural=getattr(self,"natural_collaboration",None)
                 reply=natural.status() if natural is not None and not arg.strip() else "Natural observation отключено или неверный аргумент."
@@ -2106,6 +2137,20 @@ class AgentRelay:
                              permitted=permitted,send=self._cwa_send,cwa_client=self._collaboration_cwa_client,
                              forbidden_ids=forbidden,revision_enabled=self.config.collaboration_shared_revision)
                         self._tick_shared_completion(dialogues,generation,permitted,forbidden)
+                natural=getattr(self,"natural_dialogue",None)
+                if natural is not None and permitted():
+                    # Reuse the isolated collaboration CWA lane serially, not
+                    # concurrently. Observation has its own managed thread.
+                    from collaboration_natural_dialogue import publish_once,run_turn
+                    forbidden={self.config.conversation_id}
+                    registry=self._collaboration_registry
+                    if registry is not None:
+                        forbidden.update(registry.get(lane) for lane in ("mission","coordinator","developer"))
+                    if not publish_once(natural,self._natural_post_request,self.control,
+                            generation=generation,owners=self.config.mission_allowed_user_ids,permitted=permitted):
+                        run_turn(natural,self.control,self._collaboration_cwa_client,self._cwa_send,
+                            generation=generation,owners=self.config.mission_allowed_user_ids,
+                            permitted=permitted,forbidden_ids=forbidden)
                 if events and self._run_permitted(generation):
                     lines=["Collaboration · received (no execution)"]+[
                         f'{e["sender"]} · {e["type"]} · {e["commitment_id"] or e["event_id"]}' for e in events]
