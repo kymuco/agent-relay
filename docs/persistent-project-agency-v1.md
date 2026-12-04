@@ -939,6 +939,38 @@ path-constrained local execution, prevent duplicate Dynamic Native
 dispatch, reconcile cross-database revocation and results, and define
 direction-change handling; do not remove the mission block until then.
 
+## NA-09.7c2 — Mapped Commitment Native Execution
+
+Reuse DynamicNative as the sole executable lane for mapped development
+commitments; Agency mission block remains. The graph is advisory, not
+a second executable decomposition. direction-execute OBJECTIVE_ID
+ACCEPT_EVENT_ID records explicit owner consent under the current direction,
+fresh scan, exact offer/accept/dependency snapshot, scope and deadline.
+Prior launch blocks consent. Independent Dynamic Native work grant,
+eligibility, exact paths and native evidence gates are still required.
+
+The existing claim transaction filters mapped origins and Host policy
+filters them again at native admission/return checkpoints. Scope,
+generation, exact mapping identity, project pause, deadline and current
+agreed direction with successful scan <=180s old are required. Unmapped
+work retains existing behavior. Disabling Shared Direction does not
+erase the fence. Freshness loss or direction revision may invalidate
+active work. No restoration of invalidated missions or cancellation
+of already submitted external effects. Cross-journal snapshots are not
+distributed transactions.
+
+Existing unique dynamic reservation prevents duplicate launches. After
+launch/observation, reconcile exact shared origin to a local historical
+mission link, including after missing cross-journal acknowledgement.
+Manual links and task bindings of mapped objectives are blocked.
+direction-execution OBJECTIVE_ID shows consent and links. No automatic
+graph task acceptance or new reporting protocol. Existing native reports
+retain their gates. ME01–ME05 cover local consent, scope, claim filter,
+duplicate prevention, exact reconciliation and replay with synthetic
+observations. No live provider run. Previously mapped commitments with
+a prior launch require recovery. Next: bounded automated mapping and
+consent plus result-driven distributed activity.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

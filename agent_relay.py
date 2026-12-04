@@ -2023,20 +2023,25 @@ class AgentRelay:
                     if alias in self.work_projects and alias in self.config.action_auto_projects}
         gen=self.control.generation() if generation is None else generation
         bridge=getattr(self,"dynamic_native",None)
-        dynamic_origins=bridge.live_origins(gen,self.config.mission_allowed_user_ids) if bridge is not None else frozenset()
-        return MissionPolicy(self.config.mission_allowed_user_ids, projects,
+        policy=MissionPolicy(self.config.mission_allowed_user_ids, projects,
                              self.config.chat_id, gen,
                              execution_enabled=self.config.mission_execution_enabled is True,
                              shared_work_enabled=self.config.collaboration_shared_work is True and self.config.collaboration_cognition_enabled is True,
                              shared_integration_enabled=self.config.collaboration_shared_integration is True,
                              shared_revision_enabled=self.config.collaboration_shared_revision is True,
                              semantic_repair_enabled=getattr(self.config,'mission_self_correction',False) is True,
-                             dynamic_origins=dynamic_origins,
                              project_agency_enabled=getattr(self.config,"project_agency_enabled",False) is True,
                              agency_evidence_projects=self._test_evidence_projects() if (
                                  getattr(self.config,"project_agency_settlement_enabled",False)
                                  and getattr(self,"artifact_projects",None)) else frozenset(),
                              agency_runtime_enabled=getattr(self.config,"project_agency_runtime_enabled",False) is True)
+        if bridge is not None:
+            from collaboration_protocol import decode
+            from project_commitment_execution import allowed
+            origins=bridge.live_origins(gen,policy.owners)
+            policy=replace(policy,dynamic_origins=frozenset(raw for raw in origins
+                if allowed(self,decode(raw),policy)))
+        return policy
 
     def _consume_project_intent(self,update,*,acknowledge=True):
         """Explicit project intent receipt before cursor; never dispatches a model.
@@ -2125,7 +2130,7 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
-                    if verb in ("direction-prepare","direction-revise","direction-show","direction-vote","direction-publish","direction-propose","direction-proposals","direction-proposal","direction-adopt","direction-negotiate","direction-negotiate-counter","direction-negotiate-stop","direction-negotiation","direction-conflict","direction-resolve","direction-map","direction-mappings","direction-mapping"):
+                    if verb in ("direction-prepare","direction-revise","direction-show","direction-vote","direction-publish","direction-propose","direction-proposals","direction-proposal","direction-adopt","direction-negotiate","direction-negotiate-counter","direction-negotiate-stop","direction-negotiation","direction-conflict","direction-resolve","direction-map","direction-mappings","direction-mapping","direction-execute","direction-execution"):
                         direction=getattr(self,"project_shared_direction",None)
                         if direction is None:
                             return "Shared Project Direction отключён."
@@ -2209,9 +2214,9 @@ class AgentRelay:
                     if verb=="help" and getattr(self,"project_agency_runtime",None) is not None:
                         reply+="\nagency-run OBJECTIVE_ID MINUTES PLANS MISSIONS"
                     if verb=="help" and getattr(self,"project_shared_direction",None) is not None:
-                        reply+="\ndirection-prepare PROJECT_ID | JSON\ndirection-revise PROJECT_ID | JSON\ndirection-show PROJECT_ID\ndirection-vote PROJECT_ID\ndirection-publish PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-propose PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-proposals PROJECT_ID\ndirection-proposal PROJECT_ID EVENT_ID [criteria]\ndirection-adopt PROJECT_ID EVENT_ID MANIFEST_SHA256 MINUTES\ndirection-negotiate PROJECT_ID MINUTES COUNT | boundaries\ndirection-negotiate-stop GRANT_ID\ndirection-negotiation PROJECT_ID\ndirection-negotiate-counter PROJECT_ID MINUTES COUNT | boundaries\ndirection-conflict PROJECT_ID\ndirection-resolve PROJECT_ID LOCAL_SHA PEER_EVENT_ID PEER_SHA MINUTES\ndirection-map PROJECT_ID DIRECTION_SHA DYNAMIC_OBJECTIVE_ID DYNAMIC_SHA COMMITMENT_ID ACCEPT_EVENT_ID\ndirection-mappings PROJECT_ID\ndirection-mapping OBJECTIVE_ID"
+                        reply+="\ndirection-prepare PROJECT_ID | JSON\ndirection-revise PROJECT_ID | JSON\ndirection-show PROJECT_ID\ndirection-vote PROJECT_ID\ndirection-publish PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-propose PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-proposals PROJECT_ID\ndirection-proposal PROJECT_ID EVENT_ID [criteria]\ndirection-adopt PROJECT_ID EVENT_ID MANIFEST_SHA256 MINUTES\ndirection-negotiate PROJECT_ID MINUTES COUNT | boundaries\ndirection-negotiate-stop GRANT_ID\ndirection-negotiation PROJECT_ID\ndirection-negotiate-counter PROJECT_ID MINUTES COUNT | boundaries\ndirection-conflict PROJECT_ID\ndirection-resolve PROJECT_ID LOCAL_SHA PEER_EVENT_ID PEER_SHA MINUTES\ndirection-map PROJECT_ID DIRECTION_SHA DYNAMIC_OBJECTIVE_ID DYNAMIC_SHA COMMITMENT_ID ACCEPT_EVENT_ID\ndirection-mappings PROJECT_ID\ndirection-mapping OBJECTIVE_ID\ndirection-execute OBJECTIVE_ID ACCEPT_EVENT_ID\ndirection-execution OBJECTIVE_ID"
                     return reply
-                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show","opportunities","direction-show","direction-vote","direction-proposals","direction-proposal","direction-negotiation","direction-conflict","direction-mappings","direction-mapping"):
+                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show","opportunities","direction-show","direction-vote","direction-proposals","direction-proposal","direction-negotiation","direction-conflict","direction-mappings","direction-mapping","direction-execution"):
                     reply=run()
                 else:
                     reply=self.control.admit(generation,run)

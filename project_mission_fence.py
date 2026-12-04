@@ -89,6 +89,8 @@ class MissionFence:
         require(type(revision) is int and 0<=revision<1<<62,"binding_revision")
         def apply(db,now):
             o=self.graph._objective(db,oid,owner,policy,writable=True)
+            from project_commitment_mapping import mapped
+            require(not mapped(db,oid),"mapped_commitment_task_execution_not_admitted")
             p=self.kernel.project(db,o["project_id"],owner,policy,writable=True)
             rev,tasks=self.graph._load(db,oid)
             require(rev==revision and k in tasks,"binding_stale")

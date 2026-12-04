@@ -121,7 +121,7 @@ class DynamicNative:
                     result.add(raw.decode("utf-8") if isinstance(raw,bytes) else raw)
         return frozenset(result)
 
-    def claim(self,generation,owners):
+    def claim(self,generation,owners,*,allowed=None):
         now=int(self.github.clock())
         with closing(self.store.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
@@ -141,7 +141,7 @@ class DynamicNative:
                             "SELECT 1 FROM dynamic_launches WHERE objective_id=? AND commitment_id=?",(oid,cid)).fetchone():
                         continue
                     origin=resolved_origin(db,self.neg,s,c,graph)
-                    if origin is None:
+                    if origin is None or (allowed is not None and not allowed(origin)):
                         continue
                     if "dependency" in origin["dynamic"]:
                         # No new launch from a stale/edited predecessor route.
@@ -246,9 +246,11 @@ def tick(host,bridge,generation):
         policy=host._mission_policy(generation)
         active=host.missions.latest(policy)
         bridge.observe(host.missions.by_shared_origin)
+        from project_commitment_execution import reconcile,allowed
+        reconcile(host,bridge)
         if not policy.execution_enabled or (active and active["status"]=="active"):
             return
-        claim=bridge.claim(generation,policy.owners)
+        claim=bridge.claim(generation,policy.owners,allowed=lambda origin:allowed(host,origin,policy))
         if not claim:
             return
         aliases=[k for k,v in policy.projects.items() if v==claim["repository"]]
@@ -272,4 +274,5 @@ def tick(host,bridge,generation):
             return
         # SQLite/I/O failures propagate, leaving claimed for reconciliation.
         bridge.launched(claim,mission["mission_id"])
+        reconcile(host,bridge)
     host.control.admit(generation,step)

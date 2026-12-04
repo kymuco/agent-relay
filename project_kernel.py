@@ -133,6 +133,8 @@ class ProjectKernel:
         def apply(db,now):
             row=db.execute("SELECT project_id FROM project_objectives WHERE id=?",(oid,)).fetchone()
             require(row is not None,"objective_not_found")
+            from project_commitment_mapping import mapped
+            require(not mapped(db,oid),"mapped_commitment_link_requires_native_origin")
             p=self.project(db,row[0],owner,policy,writable=True)
             mission=db.execute("SELECT grant_body FROM missions WHERE mission_id=?",(mid,)).fetchone()
             require(mission is not None,"mission_not_found")
