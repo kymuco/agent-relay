@@ -900,6 +900,45 @@ No shared execution authority. CF01–CF07 test new mode, counter parent
 fence, synthetic two-replica convergence, exact archive, blocked votes
 and rollback. Live heterogeneous interoperability remains unverified.
 
+## NA-09.7c1 — Exact Local Commitment Mapping
+
+Use the existing Dynamic Commitment ledger, not a second obligation
+protocol. `direction-map PROJECT_ID DIRECTION_SHA DYNAMIC_OBJECTIVE_ID
+DYNAMIC_SHA COMMITMENT_ID ACCEPT_EVENT_ID` creates a new local objective
+and immutable provenance record in one project-journal transaction.
+Owner explicitly asserts the relation between the agreed direction and
+the existing dynamic objective; the dynamic wire manifest itself does
+not attest that relationship. Requires an independently observed active
+direction and complete scan within 180s, current local owner/generation,
+same pinned repo and participant set, a separate dynamic discussion
+route, exact dynamic manifest digest and accepted local performer
+commitment offered by the peer. Check deadline, acknowledged dependencies,
+development path conflicts, exact offer and accept events plus matching
+existing authenticated dynamic receipts. No inferred peer acceptance.
+
+Read one consistent snapshot of the separate dynamic SQLite ledger.
+This is historical provenance, NOT a cross-database transaction, live
+lease, or proof of current remote state. The mapping may become stale
+immediately after capture. New local objective copies exact offered
+goal and criteria, preserves offered mode/paths, dependencies, original
+direction/receipts and acceptance provenance. Unique dynamic
+objective/commitment mapping; exact owner source replay, atomic rollback.
+`direction-mappings PROJECT_ID` and `direction-mapping OBJECTIVE_ID`
+inspect historical records. Existing planner gets exact mapping context
+and signal; only metadata planning allowed through this bridge.
+AgencyStore rejects mission-bearing allowances for mapped objectives,
+including manual agency admission; existing unrelated native or dynamic
+work mechanisms remain unchanged. No worker, report, peer action,
+dynamic state mutation or authority to alter files is created here.
+
+CM01–CM07 cover mapping/replay, scope and digest, missing receipts,
+release/close, restart, planning context, execution gate and rollback
+using synthetic authenticated receipt fixtures. No live transport test.
+Next NA-09.7c2/09.7d must bind a current commitment reservation to
+path-constrained local execution, prevent duplicate Dynamic Native
+dispatch, reconcile cross-database revocation and results, and define
+direction-change handling; do not remove the mission block until then.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

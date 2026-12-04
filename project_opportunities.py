@@ -65,6 +65,8 @@ class OpportunityDiscovery:
             terminal_missions=cls._terminal_missions(db,oid))
         if "task_results" in context:
             signal["task_results"]=context["task_results"]
+        if "commitment_mapping" in context:
+            signal["commitment_mapping"]=context["commitment_mapping"]
         return signal
 
     def evaluate(self,db,gid,policy,*,now=None,automatic=False):

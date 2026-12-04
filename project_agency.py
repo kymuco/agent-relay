@@ -88,6 +88,9 @@ class AgencyStore:
                     state="paused"
         eligible={k:state=="live" and remaining[k]>0
             and (k!="mission" or (policy.execution_enabled and g["expires_at"]-now>=60)) for k in KINDS}
+        from project_commitment_mapping import mapped
+        if mapped(db,oid):
+            eligible["mission"]=False
         return dict(grant=g,state=state,used=used,remaining=remaining,eligible=eligible,
             revoked_at=revoked,revoked_message_id=msg,
             dispatch_implemented=g.get("runtime_policy")==RUNTIME_POLICY and policy.agency_runtime_enabled)
@@ -110,6 +113,8 @@ class AgencyStore:
         def apply(db,now):
             p,o=self._objective(db,oid,owner,policy,writable=True)
             require(not missions or policy.execution_enabled,"agency_execution_disabled")
+            from project_commitment_mapping import mapped
+            require(not missions or not mapped(db,oid),"mapped_commitment_execution_not_admitted")
             if automatic:
                 require(policy.agency_runtime_enabled,"agency_runtime_disabled")
                 require(not missions or p["alias"] in policy.agency_evidence_projects,

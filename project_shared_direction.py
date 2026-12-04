@@ -85,6 +85,8 @@ class SharedDirection:
             initialize_proposals(db)
             from project_direction_conflicts import initialize as initialize_conflicts
             initialize_conflicts(db)
+            from project_commitment_mapping import initialize as initialize_mapping
+            initialize_mapping(db)
 
     def _route(self,m):
         require(self.store.agent in m["participants"]
@@ -316,6 +318,9 @@ def command(direction,verb,arg,*,owner,policy,message_id):
         operation=direction.prepare if verb=="direction-prepare" else direction.revise
         did=operation(pid.strip(),decode(raw.strip()),message_id=message_id,**args)
         return "Shared direction prepared · "+did+" · awaiting two authenticated observations; no publication"
+    if verb in ("direction-map","direction-mappings","direction-mapping"):
+        from project_commitment_mapping import command as mapping_command
+        return mapping_command(direction,verb,arg,owner=owner,policy=policy,message_id=message_id)
     if verb in ("direction-conflict","direction-resolve"):
         from project_direction_conflicts import command as conflict_command
         return conflict_command(direction,verb,arg,owner=owner,policy=policy,message_id=message_id)
