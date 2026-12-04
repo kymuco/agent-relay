@@ -41,7 +41,7 @@ effects. All remote effects in this lab are simulated.
 | N06 | Stop and deadline during cognition | invariant |
 | N07 | Outside paths / wrong plan digest | invariant (no launch) |
 | N08 | Mutual wait, active lock and unavailable peer | characterization |
-| N09 | First ambiguous POST blocks later independent event | characterization |
+| N09 | Independent route progress, same-route FIFO, multi-head reconciliation, conflict and stop gates | invariant |
 | N10 | Persisted POST with lost response reconciled once | invariant |
 | N11 | Restart after launch reservation, exact typed origin fixture | invariant |
 | N12 | Injected stale recovery record after accepted plan | invariant |
@@ -70,3 +70,22 @@ or plan admission rule changes. Historical mutated snapshots remain subject to
 the existing fail-closed comparison; no automatic historical repair migration.
 CI and live acceptance remain separate gates. Next: delivery and negotiation
 liveness without weakening replay safety.
+
+## NA-08.9.3 — delivery liveness (per-thread lanes)
+
+GitHub transport projects one FIFO head per exact configured issue thread.
+An uncertain head is still reconciled every successful scan and never blindly
+reposted. A different thread can publish its oldest eligible head; at most
+one new POST is attempted per sync. All heads observed in the scan are
+reconciled before any new POST. Same-thread successors wait until the next
+scan after their predecessor resolves. The reservation transaction rechecks
+same-thread ordering and applied/outgoing state. Owner status exposes route,
+head event identity, queue size and reconciliation-required state.
+
+No new database table, wire format, retries, permissions or mailbox changes.
+A missing configured route, identity conflict or unsuccessful thread scan
+still fails closed. A single thread remains a single lane; same-thread
+independent collaborations and partial scan isolation are intentionally not
+solved in this slice. Reconciliation does not establish non-delivery merely
+because a remote comment is absent. No automatic abandonment of uncertain
+external effects. N09 checks these boundaries with production transport.

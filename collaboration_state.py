@@ -151,6 +151,25 @@ class CollaborationStore:
             return [decode(r[0]) for r in db.execute(
                 "SELECT body FROM events WHERE direction='out' AND outcome='applied' AND sent=0 ORDER BY seq LIMIT 1")]
 
+    def github_heads(self):
+        """One oldest pending event per exact route, ordered by local sequence.
+
+        Missing routes are retained as a fail-closed lane; do not silently
+        drop historical records. HTTP mailbox pending() is unchanged.
+        """
+        with closing(self.connect()) as db:
+            rows=db.execute("""WITH heads AS (
+                SELECT min(e.seq) AS seq,r.thread,count(*) AS queued
+                FROM events e LEFT JOIN event_routes r ON r.event_id=e.event_id
+                WHERE e.direction='out' AND e.outcome='applied' AND e.sent=0
+                GROUP BY r.thread)
+                SELECT e.body,h.thread,h.queued,a.event_id IS NOT NULL
+                FROM heads h JOIN events e ON e.seq=h.seq
+                LEFT JOIN github_attempts a ON a.event_id=e.event_id
+                ORDER BY e.seq""").fetchall()
+        return [dict(event=decode(body),thread=thread,queued=queued,attempted=bool(attempted))
+                for body,thread,queued,attempted in rows]
+
     def mark_sent(self,event_id):
         with closing(self.connect()) as db,db:
             db.execute("UPDATE events SET sent=1 WHERE event_id=? AND direction='out'",(event_id,))
@@ -165,7 +184,15 @@ class CollaborationStore:
         """Durable pre-POST reservation: never replay an ambiguous request."""
         with closing(self.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT 1 FROM events WHERE event_id=? AND direction='out' AND sent=0",(eid,)).fetchone():
+            # Recheck the head under the reservation transaction. A stale
+            # candidate cannot skip an earlier unresolved same-route event.
+            row=db.execute("""SELECT e.seq,r.thread FROM events e JOIN event_routes r ON r.event_id=e.event_id
+                WHERE e.event_id=? AND e.direction='out' AND e.outcome='applied' AND e.sent=0""",(eid,)).fetchone()
+            if not row or row[1] not in self.threads:
+                return False
+            if db.execute("""SELECT 1 FROM events e JOIN event_routes r ON r.event_id=e.event_id
+                WHERE r.thread=? AND e.direction='out' AND e.outcome='applied'
+                AND e.sent=0 AND e.seq<? LIMIT 1""",(row[1],row[0])).fetchone():
                 return False
             return db.execute("INSERT OR IGNORE INTO github_attempts VALUES (?)",(eid,)).rowcount==1
 

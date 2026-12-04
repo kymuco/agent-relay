@@ -176,11 +176,12 @@ def comment_created_at(comment):
 
 
 def sync_github(store,client,*,permitted=lambda:True,before_post=None):
-    """Poll exact threads; reconcile an existing event before any new POST.
+    """Reconcile exact per-thread FIFO heads, then attempt at most one new POST.
 
-    Durable local receipt is the ACK; GitHub has no remote ACK/delete step.
-    A claimed but unconfirmed POST is never blindly retried. Later scans can
-    reconcile it, otherwise owner intervention is required.
+    Ambiguous attempts remain durable and are never blindly replayed. Only
+    another configured thread can bypass an unresolved head. All configured
+    threads must scan successfully before a new publication; global identity
+    and conflicting outgoing event observations still fail closed.
     """
     if not permitted():
         return []
@@ -189,10 +190,11 @@ def sync_github(store,client,*,permitted=lambda:True,before_post=None):
             or set(client.accounts)!={store.agent,*store.peers}):
         raise ProtocolError("github_policy_mismatch")
     applied=[]
-    pending=store.pending()
-    outgoing=pending[0] if pending else None
-    route=store.event_thread(outgoing["event_id"]) if outgoing else None
-    found=False
+    heads=store.github_heads()
+    if any(h["thread"] not in store.threads for h in heads):
+        raise ProtocolError("github_route_unavailable")
+    by_id={h["event"]["event_id"]:h for h in heads}
+    found=set()
     for thread in client.threads:
         if not permitted():
             return applied
@@ -202,10 +204,12 @@ def sync_github(store,client,*,permitted=lambda:True,before_post=None):
             event=client.event(comment)
             if not event:
                 continue
-            if outgoing and event["event_id"]==outgoing["event_id"]:
-                if event!=outgoing or thread!=route:
+            eid=event["event_id"]
+            if eid in by_id:
+                head=by_id[eid]
+                if event!=head["event"] or thread!=head["thread"]:
                     raise ProtocolError("github_outgoing_identity_conflict")
-                found=True
+                found.add(eid)
             if event["recipient"]!=store.agent or event["sender"] not in store.peers:
                 continue
             try:
@@ -216,15 +220,27 @@ def sync_github(store,client,*,permitted=lambda:True,before_post=None):
                 continue
             if outcome=="applied":
                 applied.append(event)
-    if outgoing and permitted():
-        eid=outgoing["event_id"]
-        if route not in store.threads:
-            raise ProtocolError("github_route_unavailable")
-        if found:
+    for head in heads:
+        if not permitted():
+            return applied
+        eid=head["event"]["event_id"]
+        if eid in found:
             store.mark_sent(eid)
-        elif (before_post is None or before_post(eid)) and store.claim_github_post(eid):
+    # Use the pre-scan heads only: never advance a same-thread successor
+    # within this scan. Oldest eligible independent head wins.
+    for head in heads:
+        if not permitted():
+            break
+        event=head["event"]
+        eid=event["event_id"]
+        if eid in found or head["attempted"]:
+            continue
+        if before_post is not None and not before_post(eid):
+            continue
+        if store.claim_github_post(eid):
             if not permitted():
-                return applied
-            client.post(route,outgoing)
+                break
+            client.post(head["thread"],event)
             store.mark_sent(eid)
+            break
     return applied

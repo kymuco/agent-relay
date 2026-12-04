@@ -217,21 +217,98 @@ class SimulationTests(unittest.TestCase):
         self.assertFalse(lab.a.cognize())
         self.assertEqual(lab.a.session()["state"],"expired")
 
-    def test_n09_characterization_ambiguous_first_post_blocks_independent_event(self):
+    def test_n09_independent_route_progress_and_same_route_fifo(self):
         lab = self.lab()
-        a = lab.a
+        a,b = lab.a,lab.b
         first = a.store.say(a.peer,REPO,"first",thread=THREAD)
+        dependent = a.store.say(a.peer,REPO,"same route",thread=THREAD)
         later = a.store.say(a.peer,REPO,"independent",thread=OTHER)
+        last = a.store.say(a.peer,REPO,"independent next",thread=OTHER)
         lab.github.fault[a.actor] = "before"
         a.sync()
         a.restart()
+        self.assertFalse(a.store.claim_github_post(dependent["event_id"]))
+        from collaboration_runtime import command
+        diagnostic=command(a.store,"status","")
+        self.assertIn(f"Lane {THREAD} · reconciliation_required · queued=2 · head={first['event_id']}",diagnostic)
+        self.assertIn(f"Lane {OTHER} · queued · queued=2 · head={later['event_id']}",diagnostic)
+        a.sync()
+        self.assertEqual(lab.github.posts[later["event_id"]],1)
+        self.assertEqual(lab.github.posts[last["event_id"]],0)
+        self.assertEqual(b.sync(),[later])
+        a.sync()
+        self.assertEqual(b.sync(),[last])
         for _ in range(3):
             lab.advance(10)
             a.sync()
         self.assertEqual(lab.github.posts[first["event_id"]],1)
-        self.assertEqual(lab.github.posts[later["event_id"]],0)
+        self.assertEqual(lab.github.posts[dependent["event_id"]],0)
         self.assertEqual(a.store.delivery_status(),dict(pending=2,reconciliation_required=1))
         self.assertEqual(a.store.pending()[0],first)
+        # A delayed remote observation resolves the ambiguous head.
+        # This is injected transport evidence, not an authorized retry.
+        lab.github.inject(THREAD,first)
+        a.sync()
+        self.assertEqual(lab.github.posts[dependent["event_id"]],0)
+        self.assertEqual(b.sync(),[first])
+        a.sync()
+        self.assertEqual(b.sync(),[dependent])
+        self.assertEqual(lab.github.posts[first["event_id"]],1)
+        self.assertEqual(lab.github.posts[dependent["event_id"]],1)
+        self.assertEqual(a.store.delivery_status(),dict(pending=0,reconciliation_required=0))
+
+    def test_n09_two_uncertain_heads_reconcile_in_one_scan(self):
+        lab = self.lab()
+        a,b = lab.a,lab.b
+        first = a.store.say(a.peer,REPO,"first",thread=THREAD)
+        second = a.store.say(a.peer,REPO,"second",thread=OTHER)
+        lab.github.fault[a.actor] = "before"
+        a.sync()
+        lab.github.fault[a.actor] = "before"
+        a.sync()
+        a.restart()
+        self.assertEqual(a.store.delivery_status(),dict(pending=2,reconciliation_required=2))
+        lab.github.inject(THREAD,first)
+        lab.github.inject(OTHER,second)
+        a.sync()
+        self.assertEqual(a.store.delivery_status(),dict(pending=0,reconciliation_required=0))
+        self.assertEqual(lab.github.posts[first["event_id"]],1)
+        self.assertEqual(lab.github.posts[second["event_id"]],1)
+        self.assertEqual({e["event_id"] for e in b.sync()},{first["event_id"],second["event_id"]})
+        self.assertEqual(b.sync(),[])
+
+    def test_n09_wrong_route_observation_cannot_unlock_head(self):
+        lab = self.lab()
+        a = lab.a
+        first = a.store.say(a.peer,REPO,"first",thread=THREAD)
+        second = a.store.say(a.peer,REPO,"second",thread=OTHER)
+        lab.github.fault[a.actor] = "before"
+        a.sync()
+        lab.github.inject(OTHER,first)
+        with self.assertRaisesRegex(ProtocolError,"github_outgoing_identity_conflict"):
+            a.sync()
+        self.assertEqual(a.store.delivery_status(),dict(pending=2,reconciliation_required=1))
+        self.assertEqual(lab.github.posts[first["event_id"]],1)
+        self.assertEqual(lab.github.posts[second["event_id"]],0)
+
+    def test_n09_denied_head_cannot_skip_same_thread_or_bypass_stop(self):
+        lab = self.lab()
+        a = lab.a
+        first = a.store.say(a.peer,REPO,"first",thread=THREAD)
+        dependent = a.store.say(a.peer,REPO,"same route",thread=THREAD)
+        other = a.store.say(a.peer,REPO,"other",thread=OTHER)
+        from collaboration_github import sync_github
+        gen=a.generation
+        sync_github(a.store,a.client,permitted=lambda:a.control.permits(gen),
+                    before_post=lambda eid:eid!=first["event_id"])
+        self.assertEqual(lab.github.posts[other["event_id"]],1)
+        self.assertEqual(lab.github.posts[first["event_id"]],0)
+        self.assertEqual(lab.github.posts[dependent["event_id"]],0)
+        a.control.stop()
+        a.sync()
+        self.assertEqual(lab.github.posts[first["event_id"]],0)
+        self.assertEqual(lab.github.posts[dependent["event_id"]],0)
+        self.assertEqual(a.store.delivery_status(),dict(pending=2,reconciliation_required=0))
 
     def test_n10_response_loss_reconciles_without_repost(self):
         lab = self.lab()

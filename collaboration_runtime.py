@@ -17,6 +17,13 @@ def command(store,verb,arg):
     if verb=="status":
         status=store.delivery_status()
         lines=[f"Outbox: {status['pending']} · reconciliation required: {status['reconciliation_required']}"]
+        if store.threads:
+            heads=store.github_heads()
+            for h in heads[:10]:
+                state="reconciliation_required" if h["attempted"] else "queued"
+                lines.append(f'Lane {h["thread"] or "missing_route"} · {state} · queued={h["queued"]} · head={h["event"]["event_id"]}')
+            if len(heads)>10:
+                lines.append(f"Additional lanes: {len(heads)-10}")
         lines.extend(f'{c["commitment_id"]} · {c["proposer"]} → {c["performer"]} · {c["state"]}' for c in store.recent())
         return "\n".join(lines)
     if verb=="show":
