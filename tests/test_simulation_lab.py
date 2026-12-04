@@ -8,7 +8,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from collaboration_protocol import encode, message, ProtocolError, manifest_digest
+from collaboration_protocol import encode, decode, message, ProtocolError, manifest_digest
+from collaboration_cognition import prompt_for
 import collaboration_tasks as tasks
 from simulation_lab import SimulationLab, THREAD, OTHER, REPO, ACCOUNTS, WORK, propose, accept, ignore
 
@@ -118,12 +119,19 @@ class SimulationTests(unittest.TestCase):
         b.admit()
         self.assertIsNone(b.session())
         lab.transfer(a,b)
+        joined, = b.store.pending()
+        self.assertEqual(joined["type"],"shared.mission.joined")
         lab.github.inject(THREAD,e)  # same event ID, separate comment ID
-        self.assertEqual(b.sync(),[])
+        self.assertEqual(b.sync(),[])  # also publishes the pending join
         b.admit()
         self.assertEqual(b.session()["id"],m["mission_id"])
-        self.assertEqual(b.store.delivery_status()["pending"],1)  # exactly one join
+        self.assertEqual(b.store.delivery_status()["pending"],0)
+        self.assertEqual(lab.github.posts[joined["event_id"]],1)
+        with closing(b.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM shared_sessions").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE direction='out'").fetchone()[0],1)
         lab.transfer(b,a)
+        self.assertEqual(lab.github.posts[joined["event_id"]],1)
         lab.propose()
         plan_event = a.plan()["plan"]
         lab.accept()
@@ -289,16 +297,89 @@ class SimulationTests(unittest.TestCase):
         self.assertIn("recovery_context_changed",a.session()["diagnostics"])
         self.assertIsNone(a.claim_launch())
 
-    def test_n13_characterization_participant_plan_snapshot_mutated_by_prompt(self):
+    def test_n13_prompt_projection_is_pure(self):
         lab = self.lab()
         lab.join()
-        lab.propose()
         b = lab.b
-        b.queue("bad")
+        b.queue(ignore)
+        self.assertTrue(b.cognize())  # consume initial trigger without plan
+        lab.propose()
+        claim = b.dialogues.claim(b.generation,owners=b.owners,
+            shared_work_enabled=True,shared_integration_enabled=True)
+        self.assertEqual(claim["trigger"],"shared.plan.proposed")
+        self.assertIn("accept_task",claim["capabilities"])
+        before = encode(claim)
+        first = prompt_for(claim,b.actor)
+        second = prompt_for(claim,b.actor)
+        self.assertEqual(encode(claim),before)
+        self.assertEqual(first,second)
+        import json
+        data = json.loads(first.rsplit("Data JSON:\n",1)[1])
+        self.assertEqual(data["plan"]["plan_sha256"],manifest_digest(claim["plan"]["plan"]))
+        self.assertNotIn("plan_sha256",claim["plan"])
+
+    def test_n13_participant_recovery_exact_plan_after_restart(self):
+        for initial in (True,False):
+            for bad_digest in (True,False):
+                with self.subTest(initial=initial,bad_digest=bad_digest):
+                    lab = self.lab()
+                    lab.join()
+                    a,b = lab.a,lab.b
+                    if not initial:
+                        b.queue(ignore)
+                        self.assertTrue(b.cognize())
+                    lab.propose()
+                    def wrong(data):
+                        d = accept(data)
+                        d["plan_sha256"] = "0"*64
+                        return d
+                    before_used = b.session()["used"]
+                    expected = deepcopy(b.plan())
+                    b.queue(wrong if bad_digest else "bad JSON")
+                    self.assertTrue(b.cognize())
+                    failed = b.last_turn()
+                    self.assertEqual(failed["state"],"plan_rejected_by_host" if bad_digest else "format_failed")
+                    self.assertEqual(b.plan(),expected)
+                    self.assertIsNone(b.claim_launch())
+                    self.assertIsNone(a.claim_launch())
+                    with closing(b.store.connect()) as db:
+                        snapshot,state = db.execute("SELECT snapshot,state FROM negotiation_recovery").fetchone()
+                    self.assertEqual(state,"pending")
+                    self.assertEqual(decode(snapshot)["plan"],expected)
+                    self.assertEqual(decode(snapshot)["trigger_id"],failed["event_id"])
+                    b.restart()
+                    b.queue(accept)
+                    self.assertTrue(b.cognize())
+                    call = b.calls[-1]
+                    self.assertEqual(call["recovery"]["root_id"],failed["event_id"])
+                    self.assertEqual(call["recovery"]["attempt"],1)
+                    self.assertEqual(call["plan_sha256"],manifest_digest(expected["plan"]))
+                    self.assertEqual(b.session()["used"],before_used+2)
+                    self.assertEqual(b.last_turn()["state"],"accept_task")
+                    self.assertIn("Recovery: done",b.session()["diagnostics"])
+                    self.assertIsNone(b.claim_launch())  # acceptance not yet published
+                    lab.transfer(b,a)
+                    self.assertEqual(a.plan()["plan"],expected["plan"])
+                    self.assertEqual(b.plan()["plan"],expected["plan"])
+                    for node in (a,b):
+                        self.assertEqual(node.plan()["state"],"accepted")
+                        self.assertIsNotNone(node.claim_launch())
+                        self.assertIsNone(node.claim_launch())
+                        self.assertFalse(node.cognize())
+
+    def test_n13_recovery_denied_when_current_plan_context_changes(self):
+        lab = self.lab()
+        lab.join()
+        b = lab.b
+        b.queue(ignore)
         self.assertTrue(b.cognize())
-        # Source-derived additional gap: prompt_for adds plan_sha256 to
-        # claim.plan in place. Saved snapshot no longer equals tasks.context.
-        self.assertFalse(b.cognize())
+        lab.propose()
+        b.queue("bad JSON")
+        self.assertTrue(b.cognize())
+        # Simulate current work policy being disabled. No other event remains
+        # unconsumed; this must not run the pending correction.
+        self.assertFalse(b.cognize(work=False))
         self.assertIn("recovery_context_changed",b.session()["diagnostics"])
         self.assertEqual(b.plan()["state"],"proposed")
         self.assertIsNone(b.claim_launch())
+        self.assertFalse(b.cognize())

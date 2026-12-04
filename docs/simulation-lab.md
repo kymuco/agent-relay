@@ -45,15 +45,28 @@ effects. All remote effects in this lab are simulated.
 | N10 | Persisted POST with lost response reconciled once | invariant |
 | N11 | Restart after launch reservation, exact typed origin fixture | invariant |
 | N12 | Injected stale recovery record after accepted plan | invariant |
-| N13 | Participant plan snapshot mismatch caused by in-place prompt decoration | characterization |
+| N13 | Pure prompt projection, exact participant repair after restart, stale capability denial | invariant |
 
 Characterization tests deliberately assert current deficient behavior. Passing
 them reproduces a gap, not a successful implementation of target liveness.
 When the gap is fixed, replace the assertion with the desired behavior and
-update this matrix. N13 is an additional source-derived case: the existing
-prompt builder mutates a plan dictionary by adding plan_sha256, which can make
-a stored participant recovery snapshot fail equality with fresh plan context.
+update this matrix.
 
-No production behavior changed in this slice. CI and live acceptance are
-separate gates. Next: fix reproduced negotiation recovery context mismatch
-and lifecycle/transport liveness without weakening admission or replay safety.
+## NA-08.9.2 — recovery context integrity
+
+The original lab CI failed at initialization due to a missing import; after
+that was fixed, N05 incorrectly expected an already delivered join to remain
+pending, and N13 confused a new inbound trigger with a repair. N05 now checks
+exact join identity and single publication. N13 now checks prompt purity,
+the exact saved plan before and after an invalid decision, the recovery root,
+restart, budget, and two-party acceptance before native reservation. It covers
+both initial and incoming-plan triggers, invalid JSON and wrong plan digest,
+and denial when the live work capability changes. Existing stale-plan scenario
+N12 remains unchanged.
+
+Prompt construction now adds plan_sha256 to a separate projection instead of
+mutating the durable claim. No wire format, grant, retry count, database schema
+or plan admission rule changes. Historical mutated snapshots remain subject to
+the existing fail-closed comparison; no automatic historical repair migration.
+CI and live acceptance remain separate gates. Next: delivery and negotiation
+liveness without weakening replay safety.

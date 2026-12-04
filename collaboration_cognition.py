@@ -291,7 +291,9 @@ def prompt_for(claim,agent):
         if "work_paths" in claim["shared"]["manifest"]:
             if data["plan"]:
                 from collaboration_protocol import manifest_digest
-                data["plan"]["plan_sha256"]=manifest_digest(data["plan"]["plan"])
+                # Prompt metadata is a projection, not part of the durable claim.
+                # Never mutate the plan snapshot used by recovery admission.
+                data["plan"]={**data["plan"],"plan_sha256":manifest_digest(data["plan"]["plan"])}
             return ("[AgentRelay / NA-08.5 shared task negotiation]\n"
                 "Advance the immutable manifest by choosing one advertised action. Propose a plan only as initiator; "
                 "both tasks must be useful, independent, assigned to different participants and have disjoint exact paths within work_paths. "
