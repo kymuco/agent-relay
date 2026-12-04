@@ -230,6 +230,7 @@ class Config:
     collaboration_dynamic_objective_assessment: bool = False
     collaboration_dynamic_objective_completion: bool = False
     collaboration_dynamic_multiple_objectives: bool = False
+    collaboration_dynamic_priority_attention: bool = False
     collaboration_cognition_enabled: bool = False
     collaboration_cognition_ack: bool = False
     collaboration_auto_join: bool = False
@@ -439,6 +440,7 @@ class Config:
             collaboration_dynamic_objective_assessment=os.getenv('COLLABORATION_DYNAMIC_OBJECTIVE_ASSESSMENT','off').strip().lower()=='on',
             collaboration_dynamic_objective_completion=os.getenv('COLLABORATION_DYNAMIC_OBJECTIVE_COMPLETION','off').strip().lower()=='on',
             collaboration_dynamic_multiple_objectives=os.getenv('COLLABORATION_DYNAMIC_MULTIPLE_OBJECTIVES','off').strip().lower()=='on',
+            collaboration_dynamic_priority_attention=os.getenv('COLLABORATION_DYNAMIC_PRIORITY_ATTENTION','off').strip().lower()=='on',
             collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
@@ -836,7 +838,8 @@ class AgentRelay:
                                 source_review=getattr(config,"collaboration_dynamic_source_review",False),
                                 objective_assessment=getattr(config,"collaboration_dynamic_objective_assessment",False),
                                 objective_completion=getattr(config,"collaboration_dynamic_objective_completion",False),
-                                multiple_objectives=getattr(config,"collaboration_dynamic_multiple_objectives",False))
+                                multiple_objectives=getattr(config,"collaboration_dynamic_multiple_objectives",False),
+                                priority_attention=getattr(config,"collaboration_dynamic_priority_attention",False))
                             if getattr(config,"collaboration_dynamic_native",False):
                                 from collaboration_dynamic_native import DynamicNative
                                 self.dynamic_native=DynamicNative(self.dynamic_negotiation)

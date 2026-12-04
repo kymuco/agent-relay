@@ -18,13 +18,14 @@ MAX_ROUTES=8
 
 
 class GitHubNegotiation:
-    def __init__(self,store,request,*,clock=time.time,legacy_routes=(),source_review=False,objective_assessment=False,objective_completion=False,multiple_objectives=False):
+    def __init__(self,store,request,*,clock=time.time,legacy_routes=(),source_review=False,objective_assessment=False,objective_completion=False,multiple_objectives=False,priority_attention=False):
         self.store,self.request,self.clock=store,request,clock
         self.legacy_routes=set(x.casefold() for x in legacy_routes)
         self.neg=Negotiation(CommitmentLedger(store.path,store.agent,store.accounts,clock=clock),
                              context_required=True)
         self.next_poll=0
         self.multiple_objectives=multiple_objectives
+        self.priority_attention=priority_attention
         from collaboration_attention import initialize as initialize_attention
         with closing(store.connect()) as db,db:
             initialize_attention(db)
@@ -88,6 +89,9 @@ class GitHubNegotiation:
                 attention=db.execute("SELECT last_slot,selected_at,visits FROM dynamic_attention WHERE objective_id=?",(oid,)).fetchone()
                 if attention:
                     lines.append(f"Attention · slot {attention[0]} · selected {attention[2]} times · at {attention[1]}")
+                    priority=db.execute("SELECT reason,score FROM dynamic_attention_priority WHERE objective_id=?",(oid,)).fetchone()
+                    if priority:
+                        lines.append(f"Priority · {priority[0]} · score {priority[1]}")
                 for c in v["commitments"]:
                     lines.append(f"{c['id']} · {c['offer']['performer']} · {c['offer']['mode']} · {c['state']}")
                 from collaboration_dynamic_review import projection
@@ -269,7 +273,7 @@ class GitHubNegotiation:
             return False
         self.next_poll=now+30
         from collaboration_attention import select
-        selected=control.admit(generation,lambda:select(self,generation,owners))
+        selected=control.admit(generation,lambda:select(self,generation,owners,native=native))
         if not selected:
             return False
         verified=self.scan(control,generation=generation,owners=owners,permitted=permitted,objective_id=selected)

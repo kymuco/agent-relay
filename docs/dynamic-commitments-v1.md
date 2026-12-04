@@ -437,3 +437,40 @@ isolated completion freeze, unreachable route, expiry, stop and the
 single native launch barrier. Controlled GitHub/model I/O, no live
 worker or remote repository effects.
 Run `python -m unittest discover -s tests -p "test_collaboration_attention.py" -v`.
+
+## NA-08.15.2 — readiness and priority arbitration
+
+Opt in with `COLLABORATION_DYNAMIC_PRIORITY_ATTENTION=on` on the dynamic
+GitHub adapter. Default remains durable round robin. No new model call
+for choosing a goal. Local scheduling hints, in descending base score:
+native terminal result awaiting report (95), queued publication (90),
+uncertain publication reconciliation (80), assessed root report awaiting
+selected CI (75), locally eligible native candidate with a free dynamic
+launch slot (70), unconsumed relevant peer event (65), new cached peer-comment revision (60), initial context (40),
+idle/awaiting completion/budget exhausted (0). Add 15 for a live objective
+or relevant live commitment deadline within 180 seconds, only for positive
+hints. New goals get a first observation; after six skipped selection
+slots an overdue goal takes precedence over readiness (oldest first).
+With several simultaneous overdue goals the oldest is served first;
+this is a slot-age threshold, not a real-time deadline guarantee.
+Tie-break by oldest last slot then immutable objective ID. Selected
+reason/score and per-goal peer revision watermark are stored atomically
+with the attention slot. Cached revision hints count only comments by
+configured other participants on the registered routes, not own posts.
+They can be partial/stale and are consumed for scheduling at selection,
+not as formal event admission. Regular fresh scans still reconcile
+actual events. No time-based new cognitive trigger, no authority,
+no new Issue, no retry of claimed effects. Native hints require the enabled bridge; CI hints require enabled
+source review. A native candidate still needs fresh route context,
+an available MissionStore/executor and exact admission. A high score
+is a candidate for attention, not a guarantee of executable work; existing exact
+publication, review, native and budget gates remain unchanged.
+Waiting goals still receive observations. No semantic priority model,
+cost prediction, automatic worker preemption, or cross-lane fairness yet.
+
+P01–P07 cover actual priority transport, persisted age override under
+continuous ready hints, peer versus own comment hints without model wake,
+deadline scoring, round-robin compatibility, lost publication without
+replay, real native expiry as a report-priority hint and native candidate scheduling without launch. No live GitHub
+or model calls in these fixtures.
+Run `python -m unittest discover -s tests -p "test_collaboration_priority.py" -v`.
