@@ -241,6 +241,7 @@ class Config:
     collaboration_join_owner: int = 0
     collaboration_join_max_minutes: int = 120
     collaboration_join_max_turns: int = 12
+    project_kernel_enabled: bool = False
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -443,6 +444,7 @@ class Config:
             collaboration_dynamic_multiple_objectives=os.getenv('COLLABORATION_DYNAMIC_MULTIPLE_OBJECTIVES','off').strip().lower()=='on',
             collaboration_dynamic_priority_attention=os.getenv('COLLABORATION_DYNAMIC_PRIORITY_ATTENTION','off').strip().lower()=='on',
             collaboration_cross_lane_attention=os.getenv('COLLABORATION_CROSS_LANE_ATTENTION','off').strip().lower()=='on',
+            project_kernel_enabled=os.getenv('PROJECT_KERNEL','off').strip().lower()=='on',
             collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
@@ -682,6 +684,8 @@ class AgentRelay:
             raise ValueError('Semantic self-correction requires native mission execution')
         if config.mission_goal_attachment and not config.mission_cognition_enabled:
             raise ValueError('Mission goal attachment requires enabled mission cognition')
+        if getattr(config,'project_kernel_enabled',False) and not config.mission_allowed_user_ids:
+            raise ValueError('Project Kernel requires a named profile and explicit mission owners')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -747,6 +751,10 @@ class AgentRelay:
         self.decision_scheduler = (DecisionScheduler(self.events)
                                    if self.events is not None else None)
         self.missions = MissionStore(self.events) if self.events is not None else None
+        self.project_kernel = None
+        if getattr(config,'project_kernel_enabled',False):
+            from project_kernel import ProjectKernel
+            self.project_kernel = ProjectKernel(self.events)
         self.mission_cognition = (MissionCognition(mission_client, registry, self._cwa_send,
                                                    agent_name=self.agent_name,
                                                     goal_attachment=config.mission_goal_attachment)
@@ -1244,6 +1252,8 @@ class AgentRelay:
         if self._handle_collaboration_command(message, expected_generation=expected_generation):
             return
         if self._handle_mission_command(message, expected_generation=expected_generation):
+            return
+        if self._handle_project_command(message, expected_generation=expected_generation):
             return
         run_generation = (self.control.generation() if expected_generation is None
                           else expected_generation)
@@ -1866,6 +1876,44 @@ class AgentRelay:
                              shared_revision_enabled=self.config.collaboration_shared_revision is True,
                              semantic_repair_enabled=getattr(self.config,'mission_self_correction',False) is True,
                              dynamic_origins=dynamic_origins)
+
+    def _handle_project_command(self,message,*,expected_generation=None):
+        """Owner-scoped metadata only; no model, mission or worker dispatch."""
+        raw=message.get("text")
+        words=raw.strip().split(maxsplit=2) if isinstance(raw,str) else []
+        if not words or words[0].lower()!=f"/project@{self.bot_username}".lower():
+            return False
+        sender,chat=message.get("from") or {},message.get("chat") or {}
+        owner=sender.get("id")
+        if (chat.get("id")!=self.config.chat_id or chat.get("type") not in ("group","supergroup")
+                or sender.get("is_bot") is not False or type(owner) is not int
+                or owner not in self.config.allowed_user_ids or owner not in self.config.mission_allowed_user_ids
+                or any(k in message for k in ("forward_origin","forward_date","external_reply","quote","via_bot","sender_chat"))
+                or type(message.get("message_id")) is not int or message["message_id"]<=0):
+            return True
+        kernel=getattr(self,"project_kernel",None)
+        verb=words[1].lower() if len(words)>1 else "help"
+        arg=words[2] if len(words)>2 else ""
+        try:
+            if kernel is None:
+                reply="Project Kernel отключён."
+            else:
+                from project_kernel import command
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                policy=self._mission_policy(generation)
+                def run():
+                    return command(kernel,verb,arg,owner=owner,policy=policy,message_id=message["message_id"])
+                if verb in ("help","list","show"):
+                    reply=run()
+                else:
+                    reply=self.control.admit(generation,run)
+                    if reply is None:
+                        reply="Project Kernel: изменение не принято, ассистент остановлен или поколение изменилось."
+        except (ValueError,sqlite3.Error,OSError):
+            reply="Project Kernel: операция отклонена. Проверьте синтаксис, владельца и область проекта."
+        self.api.call("sendMessage",{"chat_id":self.config.chat_id,"text":reply[:3900],
+            "reply_parameters":{"message_id":message["message_id"],"allow_sending_without_reply":True}})
+        return True
 
     def _handle_collaboration_command(self,message,*,expected_generation=None):
         raw=message.get("text")
@@ -5407,6 +5455,8 @@ class AgentRelay:
                     continue
                 if self._handle_mission_command(update.get('message') or {}):
                     continue
+                if self._handle_project_command(update.get('message') or {}):
+                    continue
                 if not self.control.paused:
                     if self._handle_task_reply(
                             update.get('message') or {}, work_queue, update=update):
@@ -5460,6 +5510,8 @@ class AgentRelay:
                         pass  # Owner-only coordination, never native execution.
                     elif self._handle_mission_command(message):
                         pass  # Owner-only grant control, even while paused.
+                    elif self._handle_project_command(message):
+                        pass  # Owner-scoped project metadata, never execution.
                     elif self._handle_work_command(message, work_queue):
                         pass  # Explicit work control bypasses CWA worker.
                     elif self._handle_task_reply(message, work_queue, update=item):
