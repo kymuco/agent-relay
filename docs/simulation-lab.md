@@ -114,3 +114,37 @@ outstanding peer obligation or unknown remote effect; local owner closure or
 original expiry remains the boundary. Bilateral cancellation/renewal and
 same-thread independent delivery are future work. No protocol/schema changes
 on the wire, no new external actions and no new permission.
+
+## NA-08.9.5.1 — shared integration and completion simulation
+
+```powershell
+python -m unittest discover -s tests -p "test_simulation_mission.py" -v
+python simulation_mission.py
+```
+
+The new lab extends the existing two-node negotiation fixture. It exercises
+real shared-task reservations, result exchange, integration and revision ticks,
+exact source blob hashing, authenticated PR/review binding, isolated result
+ref creation, checkpoint reconstruction, structured test evidence validation,
+semantic assessment admission and two-party completion. The fake GitHub HTTP
+service has synthetic tree/commit IDs and real Git blob hashes. Native worker
+results, unittest observations and semantic opinions are explicitly labeled
+fixtures; the actual MissionStore/NA-07 worker lifecycle and semantic repair
+are not executed in this slice. The scheduler is explicit, not a thread-level
+simulation. No live effects or claims about code quality follow from a passing
+fixture.
+
+| ID | Scenario |
+| --- | --- |
+| M01 | Both nodes complete at the same checkpoint; restart does not replay effects |
+| M02 | Exact peer-requested revision, fresh review, integrated completion |
+| M03 | Failed or skipped integrated test blocks both approvals |
+| M04 | Unknown semantic criterion blocks both completions |
+| M05 | Lost result ref response and reconciliation after restart |
+| M06 | Stop during verification prevents local vote and completion |
+| M07 | Changed task branch head blocks integration |
+| M08 | Unavailable peer-review model is not blindly replayed |
+
+This is the first full shared-phase slice, not the entire individual mission
+engine. Next: real NA-07 lifecycle fixture and semantic repair/evidence epochs,
+more fault combinations and scheduler-level acceptance before NA-08.10.

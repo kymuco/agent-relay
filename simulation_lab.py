@@ -194,7 +194,7 @@ class Node:
         if self.control.paused:
             return
         configure(self.dialogues,self.policy,self.generation,self.owners)
-        admitted = admit(self.dialogues,self.policy,self.generation,self.owners)
+        admitted = admit(self.dialogues,self.policy,self.generation,self.owners,revision_enabled=self.lab.revision_enabled)
         tasks.admit(self.dialogues,self.generation,self.owners)
         self.lab.record(self.actor,"admit",shared_ids=admitted,plan=self.plan_summary())
 
@@ -242,13 +242,14 @@ class Node:
     def claim_launch(self):
         gen = self.generation
         claim = self.control.admit(gen,lambda:tasks.claim_launch(
-            self.dialogues,gen,self.owners,integration_enabled=True))
+            self.dialogues,gen,self.owners,integration_enabled=True,revision_enabled=self.lab.revision_enabled))
         self.lab.record(self.actor,"native_reservation",origin=claim["origin"] if claim else None)
         return claim
 
 
 class SimulationLab:
-    def __init__(self, root):
+    def __init__(self, root, *, revision_enabled=False):
+        self.revision_enabled = revision_enabled
         self.root = Path(root)
         self.now = 1_800_000_000
         self.trace = []
@@ -271,7 +272,8 @@ class SimulationLab:
         self.manifest = start(self.a.dialogues,self.b.actor,THREAD,30,turns,
             "Build two independent utilities",["Test both"],
             owner=self.a.owner,generation=self.a.generation,message_id=123,
-            work_paths=["a.py","b.py"],base=deepcopy(BASE))
+            work_paths=["a.py","b.py"],base=deepcopy(BASE),
+            revision_limit=1 if self.revision_enabled else None)
         self.record("ragna","offer",shared_id=self.manifest["mission_id"],
                     manifest_sha256=manifest_digest(self.manifest),deadline=self.manifest["deadline"])
         return self.manifest
