@@ -2111,7 +2111,7 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
-                    if verb in ("direction-prepare","direction-revise","direction-show","direction-vote","direction-publish"):
+                    if verb in ("direction-prepare","direction-revise","direction-show","direction-vote","direction-publish","direction-propose","direction-proposals","direction-proposal","direction-adopt"):
                         direction=getattr(self,"project_shared_direction",None)
                         if direction is None:
                             return "Shared Project Direction отключён."
@@ -2195,9 +2195,9 @@ class AgentRelay:
                     if verb=="help" and getattr(self,"project_agency_runtime",None) is not None:
                         reply+="\nagency-run OBJECTIVE_ID MINUTES PLANS MISSIONS"
                     if verb=="help" and getattr(self,"project_shared_direction",None) is not None:
-                        reply+="\ndirection-prepare PROJECT_ID | JSON\ndirection-revise PROJECT_ID | JSON\ndirection-show PROJECT_ID\ndirection-vote PROJECT_ID\ndirection-publish PROJECT_ID MANIFEST_SHA256 MINUTES"
+                        reply+="\ndirection-prepare PROJECT_ID | JSON\ndirection-revise PROJECT_ID | JSON\ndirection-show PROJECT_ID\ndirection-vote PROJECT_ID\ndirection-publish PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-propose PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-proposals PROJECT_ID\ndirection-proposal PROJECT_ID EVENT_ID [criteria]\ndirection-adopt PROJECT_ID EVENT_ID MANIFEST_SHA256 MINUTES"
                     return reply
-                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show","opportunities","direction-show","direction-vote"):
+                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show","opportunities","direction-show","direction-vote","direction-proposals","direction-proposal"):
                     reply=run()
                 else:
                     reply=self.control.admit(generation,run)

@@ -80,6 +80,8 @@ class SharedDirection:
                 attempted_at INTEGER NOT NULL,state TEXT NOT NULL)""")
             from project_direction_outbox import initialize
             initialize(db)
+            from project_direction_proposals import initialize as initialize_proposals
+            initialize_proposals(db)
 
     def _route(self,m):
         require(self.store.agent in m["participants"]
@@ -259,6 +261,7 @@ class SharedDirection:
                 for remote,author,body in db.execute("SELECT remote_id,author_id,body FROM "+tab+
                     " WHERE direction_id=?",(base["id"],)):
                     require(actual.get(remote)==(author,body),"direction_receipt_changed")
+            from project_direction_proposals import observe_proposals
             for r in sorted(rows,key=lambda r:r["remote_id"]):
                 if r["author_id"] not in base["participants"].values():
                     continue
@@ -272,12 +275,14 @@ class SharedDirection:
                     continue
                 self._observe(db,e,r["body"],author_id=r["author_id"],repository=base["repository"],
                     repository_id=base["repository_id"],number=base["number"],remote_id=r["remote_id"],policy=policy)
+            observe_proposals(db,self,base,rows,actual)
             db.execute("INSERT OR REPLACE INTO project_direction_scans VALUES (?,?,'observed')",
                 (base["id"],int(self.kernel.clock())))
             from project_direction_outbox import reconcile,claim
             reconcile(db,self,base,actual)
+            reconcile(db,self,base,actual,"proposal")
             if reserve and self.publish_enabled:
-                return claim(db,self,base,latest,owner,policy)
+                return claim(db,self,base,latest,owner,policy,"proposal") or claim(db,self,base,latest,owner,policy)
             return None
 
     def show(self,pid,*,owner,policy):
@@ -294,7 +299,8 @@ class SharedDirection:
                 local_scope_current=current,receipts=receipts,
                 execution_authorized=False,semantic_certification=False,
                 transport_connected=self.transport_connected,
-                publication=__import__("project_direction_outbox").status(db,m,self.store.agent))
+                publication=__import__("project_direction_outbox").status(db,m,self.store.agent),
+                proposal_publication=__import__("project_direction_outbox").status(db,m,self.store.agent,"proposal"))
 
 
 def command(direction,verb,arg,*,owner,policy,message_id):
@@ -305,13 +311,17 @@ def command(direction,verb,arg,*,owner,policy,message_id):
         operation=direction.prepare if verb=="direction-prepare" else direction.revise
         did=operation(pid.strip(),decode(raw.strip()),message_id=message_id,**args)
         return "Shared direction prepared · "+did+" · awaiting two authenticated observations; no publication"
-    if verb=="direction-publish":
+    if verb in ("direction-proposals","direction-proposal","direction-adopt"):
+        from project_direction_proposals import command as proposal_command
+        return proposal_command(direction,verb,arg,owner=owner,policy=policy,message_id=message_id)
+    if verb in ("direction-publish","direction-propose"):
         from project_direction_outbox import queue
         words=arg.split()
         require(len(words)==3 and words[2].isascii() and words[2].isdigit() and len(words[2])<=2,
             "direction_publish_syntax")
-        eid=queue(direction,words[0],words[1],int(words[2]),message_id=message_id,**args)
-        return "Direction vote queued · "+eid+" · publication and agreement not yet observed"
+        kind="proposal" if verb=="direction-propose" else "vote"
+        eid=queue(direction,words[0],words[1],int(words[2]),message_id=message_id,kind=kind,**args)
+        return "Direction "+kind+" queued · "+eid+" · publication and agreement not yet observed"
     if verb=="direction-vote":
         return direction.local_vote(arg.strip(),**args)
     require(verb=="direction-show","direction_syntax")
@@ -324,4 +334,5 @@ def command(direction,verb,arg,*,owner,policy,message_id):
         "Active revision: "+str(v["active_manifest"]["revision"] if v["active_manifest"] else "-"),
         "Scan: "+v["scan_state"],
         "Publication: "+(v["publication"]["state"] if v["publication"] else "not queued"),
+        "Proposal publication: "+(v["proposal_publication"]["state"] if v["proposal_publication"] else "not queued"),
         "No execution authority · "+("read-only transport enabled" if v["transport_connected"] else "transport not connected")])

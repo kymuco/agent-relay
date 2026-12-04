@@ -782,6 +782,44 @@ P01–P08 cover exact authorization, no implicit send, response ambiguity,
 restart, incomplete/conflicting scans, expiry/stop, receipt and revision.
 Next NA-09.7b2b will add proposal exchange and bounded negotiation.
 
+## NA-09.7b2b1 — Full Direction Proposal Exchange
+
+Existing direction publication opt-in covers explicit
+`direction-propose PROJECT_ID MANIFEST_SHA256 MINUTES` (1–60 min) for a
+prepared revision >=2. Full canonical manifest travels in a separate
+proposal event, not a vote. Same deterministic ID scheme, numeric author,
+repository/route/participant identity and predecessor checks. The
+proposal inbox is append-only, one proposal per actor/revision, observed
+through complete existing scans. Historical exact proposal receipts are
+reconciled with every scan. Future proposals await a locally agreed
+predecessor; no auto-join or initial manifest discovery. A divergent
+proposal can be inspected but cannot overwrite a locally prepared fork.
+Proposal and vote outboxes share one unresolved-claim barrier per
+direction. Proposal sends precede queued votes; if an explicit proposal
+publication was queued, the vote waits for its exact observed receipt.
+Existing vote-only commands remain compatible. No blind retransmission.
+
+`direction-proposals PROJECT_ID` lists eight recent observed proposals;
+`direction-proposal PROJECT_ID EVENT_ID [criteria]` inspects an exact
+record. `direction-adopt PROJECT_ID EVENT_ID MANIFEST_SHA256 MINUTES`
+requires a peer observation, matching SHA, a complete observed scan no
+older than 180s, current owner/generation and the next exact revision
+of the active head with no pending local candidate. Atomically prepares
+the observed manifest and queues the explicitly authorized local vote.
+No model approval, execution authority or agreement follows from adoption.
+The other actor's actual vote and independent observations remain
+required. Proposal metadata and full manifest are public on that route;
+local project state is not shared.
+
+X01–X08 exercise independent replicas, exact adoption, mutual agreement
+using synthetic observed comments, shared outbox barrier, ambiguity,
+stale/changed receipts, incompatible candidates and rollback. Real
+heterogeneous transport round-trip remains unverified. No autonomous
+cognition, negative vote, counterproposal resolution, initial discovery,
+generation reauthorization or guaranteed recovery from incompatible
+pending candidates. Next: bounded negotiation authority and cognition
+over authenticated proposal records, then explicit fork recovery.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before
