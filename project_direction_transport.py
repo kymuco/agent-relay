@@ -1,4 +1,4 @@
-"""NA-09.7b1: read-only bounded GitHub reconciliation, no publication."""
+"""NA-09.7b2a: bounded GitHub reconciliation and one-shot vote publication."""
 from collaboration_natural import surface,comment
 from project_kernel import require
 
@@ -29,8 +29,20 @@ def scan_one(direction,adapter,policy,*,permitted,admit):
             state="incomplete"
         else:
             state="conflict"
-            if permitted():
-                admit(lambda:direction.observe_scan(pid,owner,rows,policy))
+            if not permitted():
+                return None
+            reservation=admit(lambda:direction.observe_scan(pid,owner,rows,policy,
+                reserve=direction.publish_enabled))
+            if reservation and permitted():
+                from project_direction_outbox import live
+                # No remote request under the control lock. A claimed send
+                # is uncertain until a subsequent complete GET scan.
+                if admit(lambda:live(direction,reservation,policy)) and permitted():
+                    try:
+                        adapter.request(path+"/comments",{"body":reservation["body"]})
+                    except Exception:
+                        return "publication_uncertain"
+                    return "publication_unconfirmed"
             return "observed" if permitted() else None
     except (ValueError,TypeError,KeyError,RuntimeError,OSError) as exc:
         # No retry or write to GitHub. The journal transaction rolls back.

@@ -49,9 +49,10 @@ def vote(m,actor):
 
 
 class SharedDirection:
-    def __init__(self,kernel,store,*,transport_connected=False):
+    def __init__(self,kernel,store,*,transport_connected=False,publish_enabled=False):
         self.kernel,self.store=kernel,store
         self.transport_connected=transport_connected
+        self.publish_enabled=publish_enabled
         with kernel.transaction(write=True) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS project_shared_directions(
                 project_id TEXT PRIMARY KEY REFERENCES persistent_projects(id),
@@ -77,6 +78,8 @@ class SharedDirection:
             db.execute("""CREATE TABLE IF NOT EXISTS project_direction_scans(
                 direction_id TEXT PRIMARY KEY REFERENCES project_shared_directions(direction_id),
                 attempted_at INTEGER NOT NULL,state TEXT NOT NULL)""")
+            from project_direction_outbox import initialize
+            initialize(db)
 
     def _route(self,m):
         require(self.store.agent in m["participants"]
@@ -244,7 +247,7 @@ class SharedDirection:
             db.execute("INSERT OR REPLACE INTO project_direction_scans VALUES (?,?,?)",
                 (m["id"],int(self.kernel.clock()),state))
 
-    def observe_scan(self,pid,owner,rows,policy):
+    def observe_scan(self,pid,owner,rows,policy,*,reserve=False):
         """All receipts reconciled before admitting any new vote. No partial scan."""
         with self.kernel.transaction(write=True) as db:
             base,_,_=self._read(db,pid,owner,policy,writable=True)
@@ -271,6 +274,11 @@ class SharedDirection:
                     repository_id=base["repository_id"],number=base["number"],remote_id=r["remote_id"],policy=policy)
             db.execute("INSERT OR REPLACE INTO project_direction_scans VALUES (?,?,'observed')",
                 (base["id"],int(self.kernel.clock())))
+            from project_direction_outbox import reconcile,claim
+            reconcile(db,self,base,actual)
+            if reserve and self.publish_enabled:
+                return claim(db,self,base,latest,owner,policy)
+            return None
 
     def show(self,pid,*,owner,policy):
         with self.kernel.transaction() as db:
@@ -285,7 +293,8 @@ class SharedDirection:
                 scan_state=scan[1] if scan else "not_observed",
                 local_scope_current=current,receipts=receipts,
                 execution_authorized=False,semantic_certification=False,
-                transport_connected=self.transport_connected)
+                transport_connected=self.transport_connected,
+                publication=__import__("project_direction_outbox").status(db,m,self.store.agent))
 
 
 def command(direction,verb,arg,*,owner,policy,message_id):
@@ -296,6 +305,13 @@ def command(direction,verb,arg,*,owner,policy,message_id):
         operation=direction.prepare if verb=="direction-prepare" else direction.revise
         did=operation(pid.strip(),decode(raw.strip()),message_id=message_id,**args)
         return "Shared direction prepared · "+did+" · awaiting two authenticated observations; no publication"
+    if verb=="direction-publish":
+        from project_direction_outbox import queue
+        words=arg.split()
+        require(len(words)==3 and words[2].isascii() and words[2].isdigit() and len(words[2])<=2,
+            "direction_publish_syntax")
+        eid=queue(direction,words[0],words[1],int(words[2]),message_id=message_id,**args)
+        return "Direction vote queued · "+eid+" · publication and agreement not yet observed"
     if verb=="direction-vote":
         return direction.local_vote(arg.strip(),**args)
     require(verb=="direction-show","direction_syntax")
@@ -307,4 +323,5 @@ def command(direction,verb,arg,*,owner,policy,message_id):
         "Receipts: "+str(len(v["receipts"]))+"/2",
         "Active revision: "+str(v["active_manifest"]["revision"] if v["active_manifest"] else "-"),
         "Scan: "+v["scan_state"],
+        "Publication: "+(v["publication"]["state"] if v["publication"] else "not queued"),
         "No execution authority · "+("read-only transport enabled" if v["transport_connected"] else "transport not connected")])

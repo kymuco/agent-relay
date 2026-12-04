@@ -745,6 +745,43 @@ restart and stale generation. Real GitHub/Yuki round-trip not yet tested.
 NA-09.7b2 will add explicit publication authority, durable outbox and
 reconciliation of uncertain sends before autonomous negotiation.
 
+## NA-09.7b2a — Durable Vote Publication
+
+Separate opt-in `PROJECT_SHARED_DIRECTION_PUBLISH=on` requires observation.
+`/project@BOT direction-publish PROJECT_ID MANIFEST_SHA256 MINUTES`
+(1–60 minutes) records explicit owner authority for one exact positive
+vote on the locally prepared latest revision. Old preparation/vote drafts
+are not automatically published; every revision needs a fresh explicit
+authorization. Source receipt and outbox row are atomic, immutable wire
+body and actor/generation bound, deterministic event ID. Duplicate
+authorization cannot create another row. No new execution authority.
+
+After a complete authenticated scan has reconciled all historical
+receipts, its immediate transaction may claim one eligible queued
+publication. The same generation/control permission and original
+manifest/route/deadline are checked again before POST. Remote call outside
+control lock; a stop racing an already submitted request cannot undo it.
+Any claimed state, including a failed response or crash before POST,
+is never automatically retransmitted. POST response alone is not proof;
+only later complete GET observation of exact body, author, route and
+event advances it to observed. An identical manually posted vote can
+satisfy the outbox without sending. A different body is a conflict.
+Incomplete/conflicting scans do not claim. Expired queued records cannot
+be posted; claimed uncertain records remain blocked. No remote delete,
+edit, automatic retry or unilateral replacement.
+
+Uses existing natural observation thread and GitHub identity adapter.
+This is one-shot vote publication only; it does not distribute full
+proposal manifests or automate cognitive negotiation. Owners still
+prepare the same candidate separately. No shared reservation with
+legacy/dynamic/natural outboxes; use separate discussion routes for
+direction voting. No guarantee of recovery for lost claims without
+observable receipt, no rejection/counterproposal, no reauthorization
+across generation, no live heterogeneous interoperability test.
+P01–P08 cover exact authorization, no implicit send, response ambiguity,
+restart, incomplete/conflicting scans, expiry/stop, receipt and revision.
+Next NA-09.7b2b will add proposal exchange and bounded negotiation.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before
