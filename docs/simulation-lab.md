@@ -357,3 +357,37 @@ cover initiation without inbound message, selection of PR, issue creation
 and receipt reconciliation, wait, missing permission, duplicate title,
 stale target, expiry, stop, interruption, owner scope and the shared barrier.
 Run `python -m unittest discover -s tests -p "test_collaboration_project.py" -v`.
+
+## NA-08.13.2 — context-aware discussion routing
+
+Ordinary natural dialogue now considers a new peer-authored open Issue/PR
+description (created after the grant) as a one-time trigger, distinct from
+a comment even when numeric IDs coincide. Historic trigger rows retain
+their existing positive keys; new surface triggers use negative local keys,
+decoded before HTTP requests. This is a local storage encoding, not a wire
+ID. Edits still cannot re-trigger an already consumed source.
+
+Default reply remains in the current thread. A bounded related-context
+projection finds explicit local #number or same-repository GitHub URL
+references in observed text and advertises at most four known open
+destinations. Only an explicit refer decision with reason can move a single
+reply there. Host persists the target revision and reason, checks source and
+destination on admission and GET preflight, and appends a source link.
+No issue creation from natural dialogue, no automatic cross-post or reply
+to an unrelated topic. Links are not proof of semantic relevance or shared
+objective identity. Existing grants, reply budget and uncertain-effect
+barriers remain unchanged. Project creation requires an independently
+actionable outcome and explicit review of all advertised candidates;
+reasons and decisions are persisted. Exact title checks also examine cached
+historical titles including closed Issues. Old queued unaudited creations
+are blocked, already claimed effects remain reconcilable. Neither model
+rationale nor title checks prove semantic uniqueness.
+
+D10–D13 and P10 cover peer Issue openers, typed source identities, linked
+PR routing, stale/unadvertised routes and required reuse review. Live
+behavior and relevance quality remain unmeasured. This slice is contextual
+continuity, not a shared distributed objective ledger or multi-step
+project grant.
+
+D14/D15 additionally check foreign references and reconciliation of a routed
+reply after lost acknowledgement. Related excerpts are individually bounded.

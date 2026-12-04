@@ -99,7 +99,7 @@ class ProjectTests(unittest.TestCase):
         self.setup_project()
         self.start_project(True)
         self.scan()
-        choice=dict(action="create_issue",title="New experiment",text="Investigate independently",reason="Distinct question")
+        choice=dict(action="create_issue",title="New experiment",text="Investigate independently",reason="Neither topic covers this experiment",outcome="Compare two controlled runs",reuse_checked=[1,2])
         self.assertTrue(self.decide(choice))
         self.git.lose=True
         with self.assertRaises(OSError):
@@ -134,7 +134,7 @@ class ProjectTests(unittest.TestCase):
         self.setup_project()
         self.start_project(True)
         self.scan()
-        self.assertTrue(self.decide(dict(action="create_issue",title="New experiment",text="Data",reason="Different")))
+        self.assertTrue(self.decide(dict(action="create_issue",title="New experiment",text="Data",reason="Different",outcome="Compare controlled runs",reuse_checked=[1,2])))
         self.git.issues.append(dict(issue(3),title=" NEW   EXPERIMENT "))
         self.assertFalse(self.publish())
         self.assertEqual(self.git.posts,[])
@@ -177,7 +177,7 @@ class ProjectTests(unittest.TestCase):
         self.setup_project()
         self.start_project(True,minutes=1)
         self.scan()
-        self.decide(dict(action="create_issue",title="Experiment",text="Data",reason="Distinct"))
+        self.decide(dict(action="create_issue",title="Experiment",text="Data",reason="Distinct",outcome="Measure a new hypothesis",reuse_checked=[1,2]))
         self.git.lose=True
         with self.assertRaises(OSError):
             self.publish()
@@ -234,3 +234,17 @@ class ProjectTests(unittest.TestCase):
         self.assertTrue(natural_publish(self.d,self.git.request,self.control,generation=self.generation,
                                       owners=self.owners,permitted=self.permitted))
         self.assertEqual(len(self.git.posts),2)
+
+    def test_p10_creation_requires_reuse_review_and_distinct_outcome(self):
+        self.setup_project()
+        self.start_project(True)
+        self.scan()
+        self.assertTrue(self.decide(dict(action="create_issue",title="Extra thread",text="Continue talking",reason="New")))
+        self.assertFalse(self.publish())
+        self.assertEqual(self.git.posts,[])
+        self.start_project(True,message_id=3)
+        self.scan()
+        self.assertTrue(self.decide(dict(action="create_issue",title="Another topic",text="Question",reason="New",
+                                         outcome="Investigate",reuse_checked=[1])))
+        self.assertFalse(self.publish())
+        self.assertEqual(self.git.posts,[])

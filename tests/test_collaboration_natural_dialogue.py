@@ -236,3 +236,86 @@ class NaturalDialogueTests(unittest.TestCase):
         self.assertTrue(self.turn("develop","run"))
         self.assertEqual(self.counts(),(1,0))
         self.assertFalse(self.publish())
+
+    def test_d10_new_issue_description_is_one_bounded_trigger(self):
+        self.start()
+        self.advance()
+        row=self.git.issues[0]
+        row.update(created_at=stamp(self.git.now),updated_at=stamp(self.git.now),
+                   body="Independent defect: verify behavior")
+        self.scan()
+        self.assertTrue(self.turn())
+        self.assertTrue(self.publish())
+        self.assertIn("/issues/1/comments",self.git.posts[0][0])
+        self.advance(61)
+        self.scan()
+        self.assertFalse(self.turn())
+        self.assertEqual(self.counts(),(1,1))
+
+    def test_d11_explicit_related_pr_route_and_single_reply(self):
+        self.start()
+        self.new(text="The implementation concern belongs in #2.")
+        claim=self.d.claim(self.generation,self.owners)
+        self.assertEqual([x["number"] for x in claim["related"]],[2])
+        decision=dict(action="refer",number=2,text="Check the boundary behavior",reason="Concrete PR implementation")
+        self.assertTrue(self.d.finish(claim,decision,"route-fixture",self.generation,self.owners))
+        self.assertTrue(self.publish())
+        self.assertEqual(len(self.git.posts),1)
+        self.assertIn("/issues/2/comments",self.git.posts[0][0])
+        self.assertIn("Context: #1.",self.git.posts[0][1])
+        self.assertFalse(self.publish())
+
+    def test_d12_unrelated_target_and_changed_related_target(self):
+        self.start()
+        self.new(text="The architecture needs discussion.")
+        claim=self.d.claim(self.generation,self.owners)
+        self.assertEqual(claim["related"],[])
+        with self.assertRaises(ProtocolError):
+            self.d.finish(claim,dict(action="refer",number=2,text="Question",reason="Other"),
+                          "unrelated",self.generation,self.owners)
+        self.d.fail(claim,"format_failed")
+        self.advance(61)
+        self.new(rid=12,text="See #2 for implementation.")
+        claim=self.d.claim(self.generation,self.owners)
+        self.assertTrue(self.d.finish(claim,dict(action="refer",number=2,text="Question",reason="Implementation"),
+                                      "related",self.generation,self.owners))
+        self.git.issues[1]["state"]="closed"
+        self.assertFalse(self.publish())
+        self.assertEqual(self.git.posts,[])
+
+    def test_d13_namespace_collision_is_not_duplicate_trigger(self):
+        self.start()
+        self.advance()
+        row=self.git.issues[0]
+        row.update(created_at=stamp(self.git.now),updated_at=stamp(self.git.now),body="New issue")
+        self.scan()
+        self.assertTrue(self.turn("ignore",""))
+        self.advance(61)
+        self.new(rid=row["id"],text="Distinct ordinary comment")
+        self.assertTrue(self.turn("ignore",""))
+        self.assertEqual(self.counts(),(2,0))
+
+    def test_d14_external_reference_is_not_a_local_route(self):
+        self.start()
+        self.new(text="See other/repo#2 or https://github.com/other/repo/pull/2")
+        claim=self.d.claim(self.generation,self.owners)
+        self.assertEqual(claim["related"],[])
+        self.assertTrue(self.d.finish(claim,dict(action="reply",text="Stay here"),"local-route",
+                                      self.generation,self.owners))
+        self.assertTrue(self.publish())
+        self.assertIn("/issues/1/comments",self.git.posts[0][0])
+
+    def test_d15_related_route_is_durable_and_not_replayed_after_lost_ack(self):
+        self.start()
+        self.new(text="Implementation in #2")
+        claim=self.d.claim(self.generation,self.owners)
+        self.assertTrue(self.d.finish(claim,dict(action="refer",number=2,text="Check implementation",reason="PR"),
+                                      "related-restart",self.generation,self.owners))
+        self.git.lose=True
+        with self.assertRaises(OSError):
+            self.publish()
+        self.restart()
+        self.scan()
+        self.assertFalse(self.publish())
+        self.assertEqual(len(self.git.posts),1)
+        self.assertIn("uncertain 0 · sent 1",self.d.status(self.owner,self.generation))
