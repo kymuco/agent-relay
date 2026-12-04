@@ -15,6 +15,7 @@ from typing import Mapping
 
 from agent_events import EventJournal
 from mission_admission import AdmissionFacts, evaluate_admission
+from mission_authority import contract as worker_contract, valid as worker_authority_valid, permits_worker
 from project_mission_fence import reason as project_mission_reason, paused as project_mission_paused
 from mission_results import bind_result
 from mission_cognition import FORMAT_CODES, FAILURE_CODES
@@ -238,7 +239,9 @@ class MissionStore:
             grant["expires_at"] = renewal[1]
         reason = None
         status = "invalidated"
-        if grant["generation"] != policy.generation:
+        if not worker_authority_valid(grant):
+            reason = "mission_worker_authority_invalid"
+        elif grant["generation"] != policy.generation:
             reason = "control_generation_changed"
         elif grant["owner_user_id"] not in policy.owners or grant["chat_id"] != policy.chat_id:
             reason = "owner_or_chat_changed"
@@ -430,6 +433,7 @@ class MissionStore:
                 if policy.semantic_repair_enabled and request.max_tasks>1 and request.max_worker_turns>1:
                     from mission_semantic_repair import POLICY
                     grant["semantic_repair_policy"]=dict(POLICY)
+            grant["worker_authority"] = worker_contract(grant)
             body = json.dumps(grant, ensure_ascii=False, sort_keys=True)
             db.execute("""INSERT INTO missions(mission_id, chat_id, message_id, grant_body, status)
                           VALUES (?, ?, ?, ?, 'active')""",
@@ -1762,7 +1766,8 @@ class MissionStore:
                     or any(r["state"] in ("ready","claimed") for r in mission.get("recoveries",[]))):
                 return None
             candidate=evaluate_autonomous(mission,policy,facts,now=now)
-            if candidate["outcome"]!="eligible_preview" or not 3<=candidate["task_no"]<=30:
+            if (candidate["outcome"]!="eligible_preview" or not 3<=candidate["task_no"]<=30
+                    or not permits_worker(mission,candidate["task_no"])):
                 return None
             latest_review=mission["task_ledger"][-1].get("review") or {}
             cp=accumulated_checkpoint(mission)
@@ -2019,7 +2024,8 @@ class MissionStore:
                     or any(r["state"] in ("ready","claimed") for r in mission.get("recoveries",[]))):
                 return None
             candidate = evaluate_autonomous(mission,policy,facts,now=now)
-            if candidate["outcome"]!="eligible_preview" or candidate["task_no"]!=2:
+            if (candidate["outcome"]!="eligible_preview" or candidate["task_no"]!=2
+                    or not permits_worker(mission,2)):
                 return None
             mid = mission["mission_id"]
             if candidate.get("semantic_repair"):
@@ -2048,7 +2054,7 @@ class MissionStore:
             mission = self._with_cognition(db,self._row(db.execute(
                 "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
             task = (mission or {}).get("second_task") or {}
-            if not policy.execution_enabled or task.get("state") != "ready":
+            if not policy.execution_enabled or task.get("state") != "ready" or not permits_worker(mission,2):
                 return None
             if facts.worker_busy or not facts.work or facts.work.get("status") in ("queued","running"):
                 return None
@@ -2631,7 +2637,7 @@ class MissionStore:
             if not policy.execution_enabled:
                 return False
             if not live:
-                second = db.execute("""SELECT 1 FROM missions m JOIN mission_second_task t ON t.mission_id=m.mission_id
+                second = db.execute("""SELECT m.grant_body FROM missions m JOIN mission_second_task t ON t.mission_id=m.mission_id
                     JOIN mission_integration i ON i.mission_id=m.mission_id
                     WHERE m.mission_id=? AND m.status='active' AND t.work_id=? AND t.state='bound'
                     AND i.head_sha=t.base_sha AND i.branch=t.branch""",(mission_id,work_id)).fetchone()
@@ -2642,14 +2648,20 @@ class MissionStore:
                         JOIN mission_integration i ON i.mission_id=m.mission_id
                         WHERE m.mission_id=? AND m.status='active' AND t.work_id=? AND t.state='bound'
                         AND i.head_sha=t.base_sha AND i.branch=t.branch""",(mission_id,work_id)).fetchone()
-                    if not native or json.loads(native[0]).get("autonomous_grant")!=AUTONOMOUS_GRANT:
+                    if (not native or not permits_worker(json.loads(native[0]),native[1])
+                            or json.loads(native[0]).get("autonomous_grant")!=AUTONOMOUS_GRANT):
                         return False
                     return db.execute("""UPDATE mission_native_task_attempts SET state='invocation_started'
                         WHERE mission_id=? AND task_no=? AND turn_no=? AND state='reserved'""",
                         (mission_id,native[1],native[1])).rowcount==1
+                if not permits_worker(json.loads(second[0]),2):
+                    return False
                 return db.execute("""UPDATE mission_worker_turns SET state='invocation_started'
                     WHERE mission_id=? AND turn_no=2 AND state='reserved'""",(mission_id,)).rowcount == 1
-            if json.loads(live[0]).get("base_required") is True and not db.execute(
+            grant=json.loads(live[0])
+            if not permits_worker(grant,1):
+                return False
+            if grant.get("base_required") is True and not db.execute(
                     "SELECT 1 FROM mission_base WHERE mission_id=? AND work_id=?",
                     (mission_id,work_id)).fetchone():
                 return False
@@ -2680,7 +2692,7 @@ class MissionStore:
                 LEFT JOIN mission_dispatch d ON d.mission_id=m.mission_id
                 WHERE m.status='active' AND c.state='observed' AND d.mission_id IS NULL""").fetchone()
             mission = self._with_cognition(db, self._row(row))
-            if mission is None or mission.get("execution_grant") is not True:
+            if mission is None or not permits_worker(mission,1):
                 return None
             admission = evaluate_admission(mission, mission["cognition"]["decision"], facts)
             if admission is None or admission["outcome"] != "eligible_preview":

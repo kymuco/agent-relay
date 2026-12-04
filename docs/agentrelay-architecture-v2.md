@@ -328,3 +328,22 @@ step. Non-Native legacy WORK modes are unchanged, not hardened by this slice.
 This intentionally changes the interactive execute-mode UX. Prompt-only
 external connector restrictions and semantic task confinement remain SEC-02.
 No claim of sandbox isolation or live acceptance.
+
+
+## SEC-01b2 — Typed native worker authority
+
+New immutable native mission grants record `mission.worker_authority.v1`:
+exact project/repository, executor, delegation, worker effect types, original
+budget ceilings and continuation mode. A read-only preview does not authorize
+a worker. Integrated missions distinguish explicit owner amendment (second
+only) from existing bounded sequential authority. No additional permission is
+inferred from a model decision or from the contract alone. All original
+reservation, review, lineage, generation, deadline and source checks remain.
+The typed ceiling is checked at live refresh, admission preview, reservation
+and final worker invocation for the first, second and subsequent tasks.
+Legacy records retain their original flags and budgets without rewriting
+history, but every worker invocation now requires the execution flag and
+appropriate ceiling. Existing explicit renewal changes lifetime, not effects
+or original limits. The contract is not a cryptographic journal-integrity
+mechanism, external connector ACL, or a new authorization for post-expiry
+verification reads. Those remain separate concerns.

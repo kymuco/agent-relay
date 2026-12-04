@@ -32,6 +32,60 @@ class DispatchTests(unittest.TestCase):
             "action": "propose_task", "reason": "First", "task": "Implement CLI"})
         return m
 
+    def test_sec01b2_read_only_preview_has_no_worker_effect(self):
+        from mission_authority import permits_worker
+        m=self.prepare(False)
+        self.assertEqual(m["worker_authority"]["effects"],[])
+        self.assertFalse(permits_worker(m,1))
+        self.assertEqual(self.store.preview_admission(self.policy,self.facts)["outcome"],"eligible_preview")
+        self.assertIsNone(self.store.reserve_dispatch(self.policy,self.facts))
+
+    def test_sec01b2_typed_contract_blocks_changed_grant_before_reservation(self):
+        import json
+        m=self.prepare()
+        self.assertEqual(m["worker_authority"]["effects"],["github.develop_isolated"])
+        with self.journal._connect() as db:
+            raw=json.loads(db.execute("SELECT grant_body FROM missions WHERE mission_id=?",
+                (m["mission_id"],)).fetchone()[0])
+            raw["max_tasks"]+=1
+            db.execute("UPDATE missions SET grant_body=? WHERE mission_id=?",
+                (json.dumps(raw),m["mission_id"]))
+        self.assertIsNone(self.store.reserve_dispatch(self.policy,self.facts))
+        self.assertEqual(self.store.latest(self.policy)["end_reason"],"mission_worker_authority_invalid")
+
+    def test_sec01b2_legacy_worker_gate_requires_execution_grant_after_binding(self):
+        import json
+        m=self.prepare()
+        r=self.store.reserve_dispatch(self.policy,self.facts)
+        self.assertTrue(self.store.bind_dispatch(m["mission_id"],r["dispatch"]["branch"],42))
+        with self.journal._connect() as db:
+            raw=json.loads(db.execute("SELECT grant_body FROM missions WHERE mission_id=?",
+                (m["mission_id"],)).fetchone()[0])
+            del raw["worker_authority"]
+            raw["execution_grant"]=False
+            db.execute("UPDATE missions SET grant_body=? WHERE mission_id=?",
+                (json.dumps(raw),m["mission_id"]))
+        self.assertFalse(self.store.begin_worker_turn(m["mission_id"],42,self.policy))
+        self.assertEqual(self.store.latest(self.policy)["worker_turns"][0]["state"],"reserved")
+
+    def test_sec01b2_continuation_modes_and_exact_limits(self):
+        from mission_authority import contract,permits_worker,valid
+        from mission_autonomous import AUTONOMOUS_GRANT
+        m=self.prepare()
+        self.assertTrue(permits_worker(m,1))
+        self.assertFalse(permits_worker(m,2))
+        integrated={**m,"base_required":True}
+        integrated["worker_authority"]=contract(integrated)
+        self.assertEqual(integrated["worker_authority"]["continuation"],"owner_amendment")
+        self.assertTrue(permits_worker(integrated,2))
+        self.assertFalse(permits_worker(integrated,3))
+        integrated["autonomous_grant"]=dict(AUTONOMOUS_GRANT)
+        integrated["worker_authority"]=contract(integrated)
+        self.assertTrue(permits_worker(integrated,3))
+        self.assertFalse(permits_worker(integrated,4))
+        self.assertFalse(permits_worker(integrated,True))
+        self.assertFalse(valid({**integrated,"worker_authority":None}))
+
     def test_reserve_bind_budget_and_no_replay(self):
         m = self.prepare()
         r = self.store.reserve_dispatch(self.policy, self.facts)

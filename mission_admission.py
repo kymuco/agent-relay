@@ -8,6 +8,7 @@ from typing import Any, Mapping
 
 from capability_registry import BY_ACTION
 from mission_cognition import parse_decision
+from mission_authority import valid as worker_authority_valid
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,8 @@ def evaluate_admission(mission: dict, decision: Any, facts: AdmissionFacts) -> d
             or mission.get("merge_allowed") is not False
             or mission.get("peer_delegation_allowed") is not False):
         return result("deny", "unsupported_scope")
+    if not worker_authority_valid(mission):
+        return result("deny", "mission_worker_authority_invalid")
     try:
         normalized = parse_decision(json.dumps(decision, ensure_ascii=False))
     except (TypeError, ValueError):
