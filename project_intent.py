@@ -11,6 +11,12 @@ KINDS=frozenset(("observation","preference","idea","requirement","direction",
                  "prohibition","assignment","unclear"))
 MAX_RAW=4096
 LIMIT=10
+# Only explicit validation failures can consume an invalid message.
+# Identity or database corruption must not be mistaken for a rejection.
+REJECTIONS=frozenset(("project_owner","project_identity","project_not_found",
+    "project_scope_changed","project_text","intent_source","intent_raw",
+    "intent_source_conflict","intent_alias","intent_body","intent_kind",
+    "intent_not_found","intent_already_classified","intent_cursor","intent_syntax"))
 
 
 class IntentInbox:
@@ -120,12 +126,14 @@ def command(inbox,raw,*,owner,policy,message_id,update_id):
     source=dict(**args,message_id=message_id,update_id=update_id,raw=raw)
     head,sep,tail=arg.partition("|")
     words=head.split()
-    if len(words)==1 and words[0]=="help" and not sep or not arg:
+    if (len(words)==1 and words[0]=="help" and not sep) or not arg:
         return ("Intent Inbox (metadata only)\n"
             "PROJECT_ALIAS | text\nlist PROJECT_ALIAS [before]\nshow INTENT_ID\n"
             "classify INTENT_ID KIND | summary")
     if words and words[0]=="list" and not sep:
         require(len(words) in (2,3),"intent_syntax")
+        if len(words)==3:
+            require(words[2].isascii() and words[2].isdigit() and len(words[2])<=18,"intent_cursor")
         v=inbox.list(words[1],before=int(words[2]) if len(words)==3 else None,**args)
         lines=[f'Intents · {len(v["items"])}/{v["total"]}']
         lines.extend(f'{i["id"]} · {i["state"]} · {i["body"][:180]}' for i in v["items"])

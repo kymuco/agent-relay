@@ -91,13 +91,16 @@ and, when enabled, on first launch instead of the negative-offset discard
 of history; ordinary backlog is not executed. Existing Telegram retention
 and 100-page startup bound still apply. Messages already discarded before
 opt-in cannot be recovered. Invalid/unauthorized commands do not become
-model input. A persistent database failure can block subsequent polling
-updates, including stop commands; this requires operator recovery and is
-not a substitute for separate emergency control. Existing in-flight
-workers are unchanged. No broad guarantee for ordinary mentions, task
+model input. A storage/cursor failure now fails closed: the existing durable
+global stop is activated, new work admission is fenced, and explicit
+resume is required after recovery. If the stop cannot persist, the host
+requests shutdown. Already submitted external calls cannot be revoked.
+Persistent failure can still block polling and acknowledgements; this
+does not replace separate emergency control. Unknown journal identity
+errors are not treated as definitive message rejections. No broad guarantee for ordinary mentions, task
 replies or other commands yet.
 
-I01–I09 cover exact replay, scope, interpretation separation, paused
+I01–I11 cover exact replay, scope, interpretation separation, paused
 capture, failure before commit, failure after commit, historical drain,
 sender filtering and pagination.
 

@@ -112,6 +112,8 @@ class IntentTests(TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 h.process_update(self.event())
         self.assertEqual(h.cursor.offset,0)
+        self.assertTrue(h.control.paused)
+        h.work.stop.assert_called_once()
         h.api.call.assert_not_called()
         self.assertTrue(h._consume_project_intent(self.event()))
         self.assertEqual(h.cursor.offset,101)
@@ -127,6 +129,22 @@ class IntentTests(TestCase):
         h.process_update(self.event())
         self.assertEqual(h.cursor.offset,101)
         self.assertEqual(self.i.list("demo",owner=10,policy=self.policy)["total"],1)
+
+    def test_i10_identity_failure_is_not_a_consumed_rejection(self):
+        h=self.host()
+        with patch.object(self.i,"receive",side_effect=ValueError("Event journal identity mismatch")):
+            with self.assertRaises(ValueError):
+                h.process_update(self.event())
+        self.assertEqual(h.cursor.offset,0)
+        self.assertTrue(h.control.paused)
+        h.api.call.assert_not_called()
+
+    def test_i11_validation_rejection_does_not_pause(self):
+        h=self.host()
+        h.process_update(self.event(text="/intent@RagnaBot absent | hello"))
+        self.assertEqual(h.cursor.offset,101)
+        self.assertFalse(h.control.paused)
+        self.assertIn("отклонено",h.api.call.call_args.args[1]["text"])
 
     def test_i07_startup_historical_intent_not_replayed_as_dialogue(self):
         h=self.host()

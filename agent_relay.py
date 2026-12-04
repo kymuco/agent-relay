@@ -1911,15 +1911,25 @@ class AgentRelay:
                 and owner in self.config.allowed_user_ids and owner in self.config.mission_allowed_user_ids
                 and not any(k in message for k in ("forward_origin","forward_date","external_reply","quote","via_bot","sender_chat"))
                 and type(message.get("message_id")) is int and message["message_id"]>0):
-            from project_intent import command
+            from project_intent import command,REJECTIONS
             try:
-                reply=command(self.project_intents,raw,owner=owner,
-                    policy=self._mission_policy(),message_id=message["message_id"],update_id=update_id)
-            except ValueError:
-                reply="Intent отклонено: проверь проект, синтаксис и идентичность источника."
+                try:
+                    reply=command(self.project_intents,raw,owner=owner,
+                        policy=self._mission_policy(),message_id=message["message_id"],update_id=update_id)
+                except ValueError as exc:
+                    if str(exc) not in REJECTIONS:
+                        raise
+                    reply="Intent отклонено: проверь проект, синтаксис и идентичность источника."
+            except (sqlite3.Error,OSError,ValueError):
+                self._fence_intent_storage_failure()
+                raise
         # Only a successful database commit (or a definitive rejection) can
         # advance the cursor. A crash before advance is safe to replay.
-        self.cursor.advance(update_id+1)
+        try:
+            self.cursor.advance(update_id+1)
+        except (OSError,ValueError):
+            self._fence_intent_storage_failure()
+            raise
         if acknowledge and reply:
             try:
                 self.api.call("sendMessage",{"chat_id":self.config.chat_id,"text":reply[:3900],
@@ -1927,6 +1937,19 @@ class AgentRelay:
             except Exception as exc:
                 LOG.warning("Intent acknowledgement unavailable (%s)",type(exc).__name__)
         return True
+
+    def _fence_intent_storage_failure(self):
+        """Fail closed without waiting for the blocked Telegram control lane."""
+        LOG.error("Intent storage unavailable; pausing agent admission; explicit resume required")
+        try:
+            self.control.stop()
+        except Exception:
+            # If the durable stop itself cannot be recorded, exit this host
+            # instead of continuing with possibly stale project information.
+            self._shutdown.set()
+            raise
+        if self.work is not None:
+            self.work.stop()
 
     def _handle_project_command(self,message,*,expected_generation=None):
         """Owner-scoped metadata only; no model, mission or worker dispatch."""
