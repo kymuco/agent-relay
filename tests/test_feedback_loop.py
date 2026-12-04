@@ -137,7 +137,7 @@ class FeedbackIntegrationTests(unittest.TestCase):
             for call in dev.send.call_args_list[1:]:
                 self.assertIn("AUTONOMOUS FEEDBACK", call.args[0])
                 self.assertIn("Add tests and preserve expected behavior", call.args[0])
-                self.assertIn("Юки, создай модуль в demo", call.args[0])
+                self.assertIn("/execute@YukiBot start demo direct Add tests and preserve expected behavior", call.args[0])
             self.assertFalse(app._native_worker_lock.locked())
 
     def test_intentional_failure_retained_and_local_evidence_forwarded(self):
