@@ -1,0 +1,231 @@
+"""SEC-02b1: read-only GitHub preflight for the Host-owned capability gateway.
+
+Fixed GraphQL queries; no mutation methods, shell, redirects or model-owned
+credentials. Observations are not dispatch tickets. The later durable gate
+must revalidate live authority and use an atomic remote write precondition.
+"""
+from base64 import b64decode
+from dataclasses import dataclass, replace
+import hashlib
+from urllib.request import Request as HttpRequest, build_opener
+
+from collaboration_protocol import decode, encode, matches, SHA_RE
+from collaboration_transport import NoRedirect
+from capability_gateway import Grant, Facts, evaluate, parse_request, MAX_FILE_BYTES
+
+API = "https://api.github.com/graphql"
+MAX_RESPONSE = 4 * 1024 * 1024
+MAX_TREE_ENTRIES = 8192
+MAX_TREE_READS = 64
+REGULAR = 0o100644
+DIRECTORY = 0o40000
+MODES = (REGULAR, 0o100755, DIRECTORY, 0o120000, 0o160000)
+SCOPE = """query GatewayScope($owner:String!,$name:String!,$branch:String!,$base:GitObjectID!) {
+ repository(owner:$owner,name:$name) {
+  id databaseId nameWithOwner defaultBranchRef { name }
+  ref(qualifiedName:$branch) { id name prefix target { __typename oid ... on Commit { tree { oid } } } }
+  base:object(oid:$base) { __typename oid ... on Commit { tree { oid } } }
+ }
+}"""
+TREE = """query GatewayTree($repo:ID!,$oid:GitObjectID!) {
+ node(id:$repo) { ... on Repository { id databaseId nameWithOwner
+  object(oid:$oid) { __typename oid ... on Tree { entries { nameRaw mode oid } } }
+ } }
+}"""
+BLOB = """query GatewayBlob($repo:ID!,$oid:GitObjectID!) {
+ node(id:$repo) { ... on Repository { id databaseId nameWithOwner
+  object(oid:$oid) { __typename oid ... on Blob { byteSize isBinary isTruncated text } }
+ } }
+}"""
+
+
+class ObservationRejected(ValueError):
+    pass
+
+
+def require(condition, code):
+    if not condition:
+        raise ObservationRejected(code)
+
+
+def oid(kind, data):
+    header = kind.encode("ascii") + b" " + str(len(data)).encode("ascii") + b"\0"
+    return hashlib.sha1(header + data, usedforsecurity=False).hexdigest()
+
+
+def node_id(value):
+    return isinstance(value,str) and 1<=len(value)<=256 and value.isascii() and all(
+        32<ord(c)<127 for c in value)
+
+
+@dataclass(frozen=True)
+class FileFact:
+    path: str
+    blob_sha: str | None
+    text: str | None = None
+
+
+@dataclass(frozen=True)
+class Preflight:
+    request_sha256: str
+    repository_node_id: str
+    ref_node_id: str | None
+    head_sha: str | None
+    files: tuple[FileFact,...]
+    execution_authorized: bool = False
+
+
+def checked_entries(obj, expected):
+    """Reconstruct Git tree identity so partial entries cannot prove absence."""
+    require(isinstance(obj,dict) and obj.get("__typename")=="Tree"
+        and obj.get("oid")==expected, "tree_identity")
+    entries=obj.get("entries")
+    require(isinstance(entries,list) and len(entries)<=MAX_TREE_ENTRIES,"tree_size")
+    rows=[]
+    names=set()
+    for entry in entries:
+        require(isinstance(entry,dict) and type(entry.get("mode")) is int
+            and entry["mode"] in MODES and matches(entry.get("oid"),SHA_RE)
+            and isinstance(entry.get("nameRaw"),str),"tree_entry")
+        try:
+            raw=b64decode(entry["nameRaw"],validate=True)
+            name=raw.decode("utf-8")
+        except (ValueError,UnicodeError) as exc:
+            raise ObservationRejected("tree_name") from exc
+        require(bool(raw) and b"/" not in raw and b"\0" not in raw and raw not in (b".",b"..")
+            and raw not in names,"tree_name")
+        names.add(raw)
+        rows.append((raw,name,entry["mode"],entry["oid"]))
+    rows.sort(key=lambda r:r[0]+(b"/" if r[2]==DIRECTORY else b""))
+    body=b"".join(format(mode,"o").encode("ascii")+b" "+raw+b"\0"+bytes.fromhex(sha)
+        for raw,_,mode,sha in rows)
+    require(oid("tree",body)==expected,"tree_incomplete_or_changed")
+    return tuple((name,mode,sha) for _,name,mode,sha in rows)
+
+
+class GitHubReadAdapter:
+    def __init__(self, token, *, opener=None):
+        require(isinstance(token,str) and 20<=len(token)<=512 and token.isascii()
+            and all(32<ord(c)<127 for c in token),"credential_invalid")
+        self._token=token
+        self._opener=opener if opener is not None else build_opener(NoRedirect())
+
+    def _query(self, query, variables):
+        require(query in (SCOPE,TREE,BLOB),"query_denied")
+        request=HttpRequest(API,data=encode(dict(query=query,variables=variables)),headers={
+            "Authorization":"Bearer "+self._token,"Content-Type":"application/json",
+            "Accept":"application/json","User-Agent":"AgentRelay-Gateway"})
+        try:
+            with self._opener.open(request,timeout=15) as response:
+                raw=response.read(MAX_RESPONSE+1)
+            require(len(raw)<=MAX_RESPONSE,"response_size")
+            payload=decode(raw)
+        except ObservationRejected:
+            raise
+        except (OSError,ValueError,TypeError,UnicodeError) as exc:
+            raise ObservationRejected("github_read_failed") from None
+        require(isinstance(payload,dict) and not payload.get("errors")
+            and isinstance(payload.get("data"),dict),"github_read_unconfirmed")
+        return payload["data"]
+
+    @staticmethod
+    def _repository(repo, grant, expected_node=None):
+        require(isinstance(repo,dict) and type(repo.get("databaseId")) is int
+            and repo["databaseId"]==grant.repository_id
+            and isinstance(repo.get("nameWithOwner"),str)
+            and repo["nameWithOwner"].lower()==grant.repository and node_id(repo.get("id"))
+            and (expected_node is None or repo["id"]==expected_node),"repository_identity")
+        return repo
+
+    @staticmethod
+    def _commit(value, expected=None):
+        require(isinstance(value,dict) and value.get("__typename")=="Commit"
+            and matches(value.get("oid"),SHA_RE)
+            and (expected is None or value["oid"]==expected)
+            and isinstance(value.get("tree"),dict) and matches(value["tree"].get("oid"),SHA_RE),
+            "commit_identity")
+        return value["oid"],value["tree"]["oid"]
+
+    def preflight(self,grant,raw,local_facts,*,permitted):
+        """Host supplies live local facts/callback; overwrite remote observations."""
+        require(type(grant) is Grant and grant.valid() and type(local_facts) is Facts,
+            "local_authority_invalid")
+        req=parse_request(raw)
+        # A hypothetical remote state is used ONLY as a local rejection filter.
+        # It cannot authorize I/O or be returned as an observation.
+        probe=replace(local_facts,repository_id=grant.repository_id,branch_observed=True,
+            head_sha=None if req.operation=="create_branch" else req.expected_sha)
+        require(evaluate(grant,raw,probe).outcome=="allow_preview","local_scope_denied")
+
+        def query(q,variables):
+            require(permitted() is True,"authority_changed")
+            value=self._query(q,variables)
+            require(permitted() is True,"authority_changed")
+            return value
+
+        owner,name=grant.repository.split("/")
+        data=query(SCOPE,dict(owner=owner,name=name,branch="refs/heads/"+grant.branch,base=grant.base_sha))
+        repo=self._repository(data.get("repository"),grant)
+        rid=repo["id"]
+        default=repo.get("defaultBranchRef")
+        require(isinstance(default,dict) and isinstance(default.get("name"),str)
+            and default["name"] and default["name"]!=grant.branch,"default_branch_denied")
+        require("ref" in repo,"branch_unobserved")
+        base,base_tree=self._commit(repo.get("base"),grant.base_sha)
+        ref=repo["ref"]
+        head,head_tree,refid=None,None,None
+        if ref is not None:
+            require(isinstance(ref,dict) and ref.get("name")==grant.branch
+                and ref.get("prefix")=="refs/heads/" and node_id(ref.get("id")),"branch_identity")
+            head,head_tree=self._commit(ref.get("target"))
+            refid=ref["id"]
+        actual=replace(local_facts,repository_id=repo["databaseId"],branch_observed=True,head_sha=head)
+        decision=evaluate(grant,raw,actual)
+        require(decision.outcome=="allow_preview",decision.reason)
+        cache={}
+
+        def tree(sha):
+            if sha not in cache:
+                require(len(cache)<MAX_TREE_READS,"tree_read_budget")
+                data=query(TREE,dict(repo=rid,oid=sha))
+                obj=self._repository(data.get("node"),grant,rid).get("object")
+                cache[sha]=checked_entries(obj,sha)
+            return cache[sha]
+
+        def lookup(root,path):
+            parts=path.split("/")
+            for i,part in enumerate(parts):
+                rows=tree(root)
+                same=[r for r in rows if r[0].casefold().rstrip(". ")==part.casefold()]
+                if not same:
+                    return None
+                require(len(same)==1 and same[0][0]==part,"path_alias")
+                _,mode,sha=same[0]
+                if i==len(parts)-1:
+                    require(mode==REGULAR,"nonregular_file")
+                    return sha
+                require(mode==DIRECTORY,"non_directory_ancestor")
+                root=sha
+            raise ObservationRejected("path_invalid")
+
+        files=[]
+        if req.operation=="commit_files":
+            for edit in req.edits:
+                sha=lookup(head_tree,edit.path)
+                require(sha==edit.expected_blob,"blob_precondition")
+                files.append(FileFact(edit.path,sha))
+        elif req.operation=="read_file":
+            root=base_tree if req.expected_sha==base else head_tree
+            sha=lookup(root,req.path)
+            require(sha is not None,"file_absent")
+            data=query(BLOB,dict(repo=rid,oid=sha))
+            obj=self._repository(data.get("node"),grant,rid).get("object")
+            require(isinstance(obj,dict) and obj.get("__typename")=="Blob" and obj.get("oid")==sha
+                and obj.get("isBinary") is False and obj.get("isTruncated") is False
+                and isinstance(obj.get("text"),str),"blob_not_text")
+            raw_text=obj["text"].encode("utf-8")
+            require(len(raw_text)<=MAX_FILE_BYTES and type(obj.get("byteSize")) is int
+                and obj["byteSize"]==len(raw_text) and oid("blob",raw_text)==sha,"blob_identity")
+            files.append(FileFact(req.path,sha,obj["text"]))
+        require(permitted() is True,"authority_changed")
+        return Preflight(decision.request_sha256,rid,refid,head,tuple(files))

@@ -369,3 +369,20 @@ this module; freshness, actual tree modes, branch CAS, durable reservation,
 replay handling, credential isolation and bypass prevention belong to the
 subsequent adapter/runtime slices. The model must not be allowed to mint a
 Grant or Facts. Legacy connector execution remains outside this boundary.
+
+
+### SEC-02b1 — read-only GitHub preflight
+
+The isolated adapter uses fixed GraphQL queries at the GitHub API endpoint,
+repository numeric and node identities, the exact isolated ref and pinned
+commit. It rejects GraphQL errors, missing fields, mismatched identities and
+a currently default branch. It reconstructs each traversed Git tree hash
+from the raw names, modes and object IDs to reject incomplete listings before
+proving absence. Only mode 100644 is supported in this slice; aliases,
+symlink/submodule ancestors and other nonregular objects fail closed. Exact
+UTF-8 blob contents are checked against their object SHA before return.
+Preflight contains observations, not an executable ticket. A trusted Host
+callback is checked before and after each query. There are no mutation
+methods, live runtime integration, credential provisioning or durable debit
+in this slice. Actual mutations must use atomic ref preconditions and fresh
+Host reservations; preflight does not make a mutable branch immutable.
