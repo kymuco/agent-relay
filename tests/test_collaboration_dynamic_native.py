@@ -123,7 +123,13 @@ class NativeBridgeTests(unittest.TestCase):
         self.host.dynamic_native=self.bridge
         self.step()
         self.assertIsNone(self.latest())
-        self.assertEqual(self.rows(),[("claimed",None,None)])
+        state,mid,raw=self.rows()[0]
+        self.assertEqual((state,mid),("observed",None))
+        self.assertEqual(decode(raw)["status"],"not_started")
+        self.assertIsNone(self.bridge.claim(self.gen,self.owners))
+        self.step()
+        self.assertEqual(self.rows(),[(state,mid,raw)])
+        self.assertIsNone(self.latest())
 
     def test_b04_close_invalidates_native_authority_and_preserves_observation(self):
         self.setup_bridge()
@@ -210,3 +216,63 @@ class NativeBridgeTests(unittest.TestCase):
         self.step()
         self.assertEqual(self.rows(),[])
         self.assertIsNone(self.latest())
+ 
+    def test_b09_seal_replay_and_stale_policy_cannot_create_mission(self):
+        self.setup_bridge()
+        self.accepted()
+        self.enable()
+        claim=self.bridge.claim(self.gen,self.owners)
+        origin=claim["origin"]
+        policy=self.host._mission_policy(self.gen)
+        self.assertTrue(self.host.missions.seal_uncreated_dynamic_origin(origin))
+        # Crash after native seal, before dynamic result acknowledgement.
+        self.bridge=DynamicNative(self.a)
+        self.host.dynamic_native=self.bridge
+        self.step()
+        self.assertEqual(decode(self.rows()[0][2])["status"],"not_started")
+        self.assertIsNone(self.latest())
+        self.assertTrue(self.host.missions.seal_uncreated_dynamic_origin(origin))
+        self.assertNotIn(encode(origin).decode("utf-8"),self.host._mission_policy(self.gen).dynamic_origins)
+        req=MissionRequest("demo",2,12,1,1,"Implement boundary check",("Handle boundary input",))
+        with self.assertRaisesRegex(MissionRejected,"shared_origin_used"):
+            self.host.missions.create(req,owner_user_id=42,message_id=None,policy=policy,
+                arm_cognition=True,admission_preview=True,execution_grant=True,arm_review=True,
+                integration=True,format_recovery=True,autonomous=True,auto_completion=True,
+                auto_evidence=True,shared_origin=origin)
+        self.assertIsNone(self.latest())
+
+    def test_b10_unexplained_index_is_not_absence(self):
+        self.setup_bridge()
+        self.accepted()
+        self.enable()
+        claim=self.bridge.claim(self.gen,self.owners)
+        origin=claim["origin"]
+        with closing(self.host.journal._connect()) as db,db:
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_shared_origins (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, origin TEXT UNIQUE NOT NULL, mission_id TEXT UNIQUE)""")
+            db.execute("INSERT INTO mission_shared_origins(origin) VALUES (?)",(encode(origin).decode("utf-8"),))
+        self.step()
+        self.assertEqual(self.rows(),[("claimed",None,None)])
+        self.assertIsNone(self.latest())
+        self.assertIsNone(self.bridge.claim(self.gen,self.owners))
+
+    def test_b11_existing_mission_is_never_sealed(self):
+        self.setup_bridge()
+        self.accepted()
+        self.enable()
+        self.step()
+        m=self.latest()
+        self.assertFalse(self.host.missions.seal_uncreated_dynamic_origin(m["shared_origin"]))
+        self.assertEqual(self.host.missions.by_shared_origin(m["shared_origin"])["mission_id"],m["mission_id"])
+        self.assertEqual(self.rows(),[("launched",m["mission_id"],None)])
+
+    def test_b12_seal_failure_preserves_reservation(self):
+        self.setup_bridge()
+        self.accepted()
+        self.enable()
+        self.assertIsNotNone(self.bridge.claim(self.gen,self.owners))
+        with patch.object(self.host.missions,"seal_uncreated_dynamic_origin",side_effect=OSError("journal unavailable")):
+            with self.assertRaises(OSError):
+                self.step()
+        self.assertEqual(self.rows(),[("claimed",None,None)])
+        self.assertIsNone(self.bridge.claim(self.gen,self.owners))

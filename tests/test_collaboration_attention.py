@@ -170,3 +170,32 @@ class AttentionTests(unittest.TestCase):
         self.assertFalse(self.tick(self.a))
         self.assertEqual(self.visits(self.a),{})
         self.assertEqual(self.remote.posts,[])
+
+    def test_a08_host_recovery_unblocks_independent_objective_without_replay(self):
+        from test_collaboration_dynamic_native import Host
+        from collaboration_dynamic_native import tick
+        self.setup_two()
+        self.tick(self.b,self.offer(self.one,1,"ragna"))
+        self.tick(self.b,self.offer(self.two,2,"ragna"))
+        self.tick(self.b)
+        self.tick(self.b)
+        self.tick(self.a,self.accept(self.one,1))
+        self.tick(self.a,self.accept(self.two,2))
+        self.tick(self.a)
+        bridge=DynamicNative(self.a)
+        for m in (self.one,self.two):
+            bridge.enable(m["id"],1,owner=42,generation=self.gen)
+        first=bridge.claim(self.gen,self.owners)
+        self.assertEqual(first["objective_id"],self.one["id"])
+        self.tick(self.a)
+        self.assertIsNone(bridge.claim(self.gen,self.owners))
+        host=Host(self,bridge)
+        tick(host,bridge,self.gen)
+        mission=host.missions.latest(host._mission_policy(self.gen))
+        self.assertEqual(mission["shared_origin"]["shared_id"],self.two["id"])
+        self.assertIsNone(host.missions.by_shared_origin(first["origin"]))
+        with closing(self.a.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT objective_id,state FROM dynamic_launches ORDER BY objective_id").fetchall(),
+                [(self.one["id"],"observed"),(self.two["id"],"launched")])
+        tick(host,bridge,self.gen)
+        self.assertEqual(host.missions.latest(host._mission_policy(self.gen))["mission_id"],mission["mission_id"])

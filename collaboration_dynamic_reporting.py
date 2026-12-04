@@ -10,7 +10,7 @@ import re
 from collaboration_protocol import encode,decode,manifest_digest,new_id,matches,ID_RE,SHA_RE,DIGEST_RE,ProtocolError
 from collaboration_commitments import event
 from collaboration_commitment_negotiation import render_message,read_message
-from collaboration_dynamic_native import same_origin_identity
+from collaboration_dynamic_native import same_origin_identity,uncreated_result
 
 
 def initialize(db):
@@ -32,6 +32,8 @@ def report_payload(result):
         return payload
     if status=="expired":
         state,summary="incomplete","The local mission expired before a confirmed completion."
+    elif status=="not_started":
+        state,summary="blocked","The local launch was sealed before mission creation; no local mission was created for this reservation."
     elif status in ("revoked","invalidated"):
         state,summary="blocked","The local mission lost authority before a confirmed completion."
     else:
@@ -67,11 +69,16 @@ def source(db,neg,scope,cid):
         return None
     row=db.execute("""SELECT origin,mission_id,result FROM dynamic_launches
         WHERE objective_id=? AND commitment_id=? AND state='observed'""",(m["id"],cid)).fetchone()
-    if not row or not row[2] or not matches(row[1],ID_RE):
+    if not row or not row[2]:
         return None
     origin,mid,result=decode(row[0]),row[1],decode(row[2])
     if (not same_origin_identity(origin,m,c,neg.ledger.agent,scope["owner"]) or result.get("mission_id")!=mid
             or result.get("semantic_certification") is not False):
+        return None
+    if mid is None:
+        if result!=uncreated_result(origin):
+            return None
+    elif not matches(mid,ID_RE) or result.get("status")=="not_started":
         return None
     receipt=db.execute("SELECT number,author_id FROM dynamic_receipts WHERE event_id=?",
                        (c["last_event_id"],)).fetchone()

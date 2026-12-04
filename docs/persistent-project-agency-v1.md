@@ -1040,6 +1040,36 @@ registration, new direction proposal generation and grant renewal remain
 pending. Local assessment can still record historical observations after
 activity expiry; it cannot authorize new work.
 
+## NA-09.7e1 — Local Native Reservation Recovery
+
+After exact Native observation, the serialized Host tick checks a remaining
+claimed reservation with no mission ID. MissionStore checks the original
+grant bodies and origin index for the same logical commitment. If no
+mission exists, it atomically seals that exact origin in the existing
+unique origin index and a recovery marker in the same local SQLite
+transaction. No grant, mission ID or completion is fabricated. A dangling
+index without a matching seal or a conflicting origin remains uncertain.
+Read/write errors propagate; no release on a failed check. A lost seal
+acknowledgement is idempotently reconciled on the next tick. The original
+dynamic reservation and admission debit remain consumed, including after
+restart. A stale previously valid creation policy cannot reuse the seal.
+
+The result is recorded as observed/not_started with a null mission ID,
+no HEAD or completion digest, and exact origin digest. The existing native
+report lane may publish a blocked report under the original scope and
+receipt gates; no new model turn or wire type. It is not completion or
+release of the shared commitment. Independent work may use the freed
+local Native slot under all existing grants and path checks. Launched
+missions and mismatched/unknown local journals are not presumed absent.
+This assumes the configured, intact MissionStore and the existing single
+Host control lock; arbitrary loss/rollback of a database or concurrent
+independent Host processes is not a proven recovery scenario.
+
+B03/B09–B12, R09, A08 cover crash before creation, exact seal replay,
+stale policy, dangling index, existing mission, failed journal access,
+blocked reporting and independent work. Publication uncertainty and
+expired commitments are separate recovery concerns.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

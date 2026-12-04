@@ -447,6 +447,45 @@ class MissionStore:
                            (grant["mission_id"],policy.chat_id,owner_user_id,message_id))
             return self._with_cognition(db, self._row((body, "active", None, None)))
 
+    def seal_uncreated_dynamic_origin(self,origin) -> bool:
+        """Host recovery only: prove local absence and permanently consume origin.
+
+        Creation and the seal use the same SQLite write transaction and
+        unique origin index. No grant, mission ID, worker or completion is
+        manufactured. A dangling index without our seal is uncertainty.
+        """
+        from collaboration_tasks import valid_origin
+        from collaboration_protocol import encode
+        if not valid_origin(origin) or "dynamic" not in origin:
+            raise MissionRejected("dynamic_recovery_origin")
+        key=encode(origin).decode("utf-8")
+        logical=(origin["shared_id"],origin["plan_id"],origin["actor"])
+        def same(value):
+            return isinstance(value,dict) and "dynamic" in value and (
+                value.get("shared_id"),value.get("plan_id"),value.get("actor"))==logical
+        with self._creation_transaction(None) as db:
+            # Check grants themselves as well as the index. Never infer
+            # absence from an inner join that may hide a damaged index.
+            for (raw,) in db.execute("SELECT grant_body FROM missions"):
+                if same(json.loads(raw).get("shared_origin")):
+                    return False
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_shared_origins (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, origin TEXT UNIQUE NOT NULL, mission_id TEXT UNIQUE)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_dynamic_launch_seals (
+                origin TEXT PRIMARY KEY, sealed_at INTEGER NOT NULL)""")
+            prior=None
+            for raw,mid in db.execute("SELECT origin,mission_id FROM mission_shared_origins"):
+                if same(json.loads(raw)):
+                    if raw!=key or mid is not None:
+                        return False
+                    prior=raw
+            seal=db.execute("SELECT sealed_at FROM mission_dynamic_launch_seals WHERE origin=?",(key,)).fetchone()
+            if prior is not None or seal is not None:
+                return prior==key and seal is not None
+            db.execute("INSERT INTO mission_shared_origins(origin) VALUES (?)",(key,))
+            db.execute("INSERT INTO mission_dynamic_launch_seals VALUES (?,?)",(key,int(self.clock())))
+            return True
+
     def by_shared_origin(self,origin) -> dict | None:
         from collaboration_protocol import encode
         with closing(self.journal._connect()) as db:

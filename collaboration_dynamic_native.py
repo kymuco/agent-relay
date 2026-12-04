@@ -2,7 +2,8 @@
 
 The dynamic SQLite journal reserves a single logical launch before crossing
 to MissionStore. A missing acknowledgement is never a reason to retry.
-Only exact typed origin can reconcile. Owner opts into development separately.
+Only exact typed origin can reconcile. A Host recovery seal can consume
+a provably uncreated origin without replay. Owner opts into development separately.
 """
 from contextlib import closing
 
@@ -44,6 +45,12 @@ def same_origin_identity(origin,m,c,actor,owner):
     core={k:v for k,v in origin.items() if k!="base"}
     core["dynamic"]={k:v for k,v in core["dynamic"].items() if k not in ("base_tree","dependency")}
     return core==origin_for(m,c,actor,owner)
+
+
+def uncreated_result(origin):
+    return dict(mission_id=None,status="not_started",head_sha=None,
+        completion_sha256=None,branch=None,semantic_certification=False,
+        recovery="sealed_before_mission_creation",origin_sha256=manifest_digest(origin))
 
 
 class DynamicNative:
@@ -219,6 +226,29 @@ class DynamicNative:
                     ("observed" if result else "launched",m["mission_id"],encode(result) if result else None,
                      oid,cid,raw))
 
+    def recover_uncreated(self,missions):
+        """Only called by the serialized Host tick, after exact observation.
+
+        A seal committed in MissionStore survives a lost acknowledgement.
+        Never touch a launched row or a claim that names a mission ID.
+        No refunds; retain the original commitment reservation forever.
+        """
+        with closing(self.store.connect()) as db:
+            rows=db.execute("""SELECT objective_id,commitment_id,origin
+                FROM dynamic_launches WHERE state='claimed' AND mission_id IS NULL AND result IS NULL
+                ORDER BY rowid""").fetchall()
+        for oid,cid,raw in rows:
+            origin=decode(raw)
+            require(origin["shared_id"]==oid and origin["plan_id"]==cid
+                and origin["actor"]==self.store.agent,"dynamic_recovery_identity")
+            if not missions.seal_uncreated_dynamic_origin(origin):
+                continue
+            with closing(self.store.connect()) as db,db:
+                db.execute("""UPDATE dynamic_launches SET state='observed',result=?
+                    WHERE objective_id=? AND commitment_id=? AND origin=? AND state='claimed'
+                    AND mission_id IS NULL AND result IS NULL""",
+                    (encode(uncreated_result(origin)),oid,cid,raw))
+
     def status(self,owner):
         lines=[]
         with closing(self.store.connect()) as db:
@@ -246,6 +276,7 @@ def tick(host,bridge,generation):
         policy=host._mission_policy(generation)
         active=host.missions.latest(policy)
         bridge.observe(host.missions.by_shared_origin)
+        bridge.recover_uncreated(host.missions)
         from project_commitment_execution import reconcile,allowed
         reconcile(host,bridge)
         if not policy.execution_enabled or (active and active["status"]=="active"):
