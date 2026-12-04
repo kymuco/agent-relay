@@ -18,12 +18,16 @@ MAX_ROUTES=8
 
 
 class GitHubNegotiation:
-    def __init__(self,store,request,*,clock=time.time,legacy_routes=()):
+    def __init__(self,store,request,*,clock=time.time,legacy_routes=(),source_review=False):
         self.store,self.request,self.clock=store,request,clock
         self.legacy_routes=set(x.casefold() for x in legacy_routes)
         self.neg=Negotiation(CommitmentLedger(store.path,store.agent,store.accounts,clock=clock),
                              context_required=True)
         self.next_poll=0
+        self.source_review=None
+        if source_review:
+            from collaboration_dynamic_review import SourceReview
+            self.source_review=SourceReview(self)
 
     def register(self,m,routes,turn_limit,*,owner,generation):
         objective(m)
@@ -65,6 +69,11 @@ class GitHubNegotiation:
                     f" · turns {used}/{limit} · queued {counts.get('queued',0)} · uncertain {counts.get('claimed',0)}")
                 for c in v["commitments"]:
                     lines.append(f"{c['id']} · {c['offer']['performer']} · {c['offer']['mode']} · {c['state']}")
+                from collaboration_dynamic_review import projection
+                for review in projection(db,oid):
+                    assessment=review["assessment"] or {}
+                    lines.append(f'{review["commitment_id"]} · source review {review["state"]}'
+                                 + (f' · {assessment["verdict"]}' if assessment else ""))
                 for number in decode(routes):
                     r=db.execute("SELECT body FROM dynamic_route_context WHERE repository_id=? AND number=?",
                                  (m["repository_id"],number)).fetchone()
@@ -232,6 +241,10 @@ class GitHubNegotiation:
                 control.admit(generation,lambda:self.neg.observe(p["body"],author_id=row["author_id"],
                     repository=p["repository"],repository_id=p["repository_id"],number=p["number"],
                     remote_id=row["remote_id"],generation=generation,owners=owners))
+            return True
+        if self.source_review is not None and self.source_review.tick(control,client,send,
+                generation=generation,owners=owners,permitted=permitted,verified=verified,
+                forbidden_ids=forbidden_ids):
             return True
         return run_turn(self.neg,control,client,send,generation=generation,owners=owners,
                         permitted=permitted,forbidden_ids=forbidden_ids)

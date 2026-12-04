@@ -202,3 +202,36 @@ terminal observation, not execution), inconsistent completion, lost POST
 receipt/restart, changed result, disabled bridge and objective close,
 incomplete history and expired commitment. No report creates a new Issue.
 Run `python -m unittest discover -s tests -p "test_collaboration_dynamic_reporting.py" -v`.
+
+## NA-08.14.3c1 — independent exact-source inspection
+
+Opt in `COLLABORATION_DYNAMIC_SOURCE_REVIEW=on` with existing dynamic
+negotiation. No native execution required on reviewer. A completed development
+report by another performer for a locally proposed commitment, on its
+verified existing route, can trigger one local review. Reserve one existing
+negotiation turn before acquiring source; no retry of interrupted acquisition
+or cognition. No new issue, comment or automatic acknowledgement. The
+reviewer's authenticated read-only GitHub adapter fetches reported exact HEAD,
+tree and regular UTF-8 blobs for the allowed task paths (24 KB total);
+validates returned commit/tree identity and Git blob SHA-1 and size. Absent
+paths are represented explicitly; nonregular, oversized, inaccessible or
+empty sources fail closed. No branch/current HEAD, trusted base, whole-task
+delta, test execution or remote completion record verified. This is an
+exact-source inspection, not a full independent execution verification.
+
+Cognition sees exact source and original criteria and must return one
+assessment per criterion, bound to the source digest. Verdict is revise,
+unknown or source_consistent, never an approval. Raw source stays in local
+review storage and the explicitly enabled isolated model call; later
+negotiation sees only bounded assessment, not source. Existing conversation
+identity and generation fences apply. Stale local report/route or stop
+discards pending decisions. Owner status shows local review state/verdict.
+No dependency release, public review receipt, automatic correction or
+objective completion; next provide a verifiable shared result/base/evidence
+contract and exact dependency binding before enabling those effects.
+
+S01–S08 test actual negotiation/review storage, controlled native report and
+Git object observations, valid source, corrupt blob, nonregular file,
+inconsistent assessment, restart, stop, incomplete report and incomplete
+discussion history. They do not execute reviewed code or verify a live model.
+Run `python -m unittest discover -s tests -p "test_collaboration_dynamic_review.py" -v`.

@@ -226,6 +226,7 @@ class Config:
     collaboration_project_initiative: bool = False
     collaboration_dynamic_negotiation: bool = False
     collaboration_dynamic_native: bool = False
+    collaboration_dynamic_source_review: bool = False
     collaboration_cognition_enabled: bool = False
     collaboration_cognition_ack: bool = False
     collaboration_auto_join: bool = False
@@ -431,6 +432,7 @@ class Config:
             collaboration_project_initiative=os.getenv('COLLABORATION_PROJECT_INITIATIVE','off').strip().lower()=='on',
             collaboration_dynamic_negotiation=os.getenv('COLLABORATION_DYNAMIC_NEGOTIATION','off').strip().lower()=='on',
             collaboration_dynamic_native=os.getenv('COLLABORATION_DYNAMIC_NATIVE','off').strip().lower()=='on',
+            collaboration_dynamic_source_review=os.getenv('COLLABORATION_DYNAMIC_SOURCE_REVIEW','off').strip().lower()=='on',
             collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
@@ -749,6 +751,8 @@ class AgentRelay:
         self.project_context = None
         self.dynamic_negotiation = None
         self.dynamic_native = None
+        if getattr(config,"collaboration_dynamic_source_review",False) and not getattr(config,"collaboration_dynamic_negotiation",False):
+            raise ValueError("Dynamic source review requires dynamic negotiation")
         if getattr(config,"collaboration_dynamic_native",False) and (not getattr(config,"collaboration_dynamic_negotiation",False)
                 or not config.mission_execution_enabled):
             raise ValueError("Dynamic native bridge requires explicit negotiation and mission execution")
@@ -818,7 +822,8 @@ class AgentRelay:
                         if getattr(config,"collaboration_dynamic_negotiation",False):
                             from collaboration_commitment_github import GitHubNegotiation
                             self.dynamic_negotiation=GitHubNegotiation(self.natural_collaboration,
-                                self._natural_post_request,legacy_routes=config.collaboration_threads)
+                                self._natural_post_request,legacy_routes=config.collaboration_threads,
+                                source_review=getattr(config,"collaboration_dynamic_source_review",False))
                             if getattr(config,"collaboration_dynamic_native",False):
                                 from collaboration_dynamic_native import DynamicNative
                                 self.dynamic_native=DynamicNative(self.dynamic_negotiation)
