@@ -136,6 +136,8 @@ class IntentCognition:
                     require(cid not in known and not db.execute(
                         "SELECT 1 FROM project_intent_cognition WHERE conversation_id=?",(cid,)).fetchone(),
                         "intent_conversation_identity")
+                    from project_consolidation import used_conversation
+                    require(not used_conversation(db,cid),"intent_conversation_identity")
                     body=canonical(checked)
                     state="observed"
                 except (ValueError,TypeError):

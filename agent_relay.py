@@ -246,6 +246,7 @@ class Config:
     project_steering_enabled: bool = False
     project_mission_fence_enabled: bool = False
     project_knowledge_enabled: bool = False
+    project_consolidation_enabled: bool = False
     project_planning_enabled: bool = False
     project_intent_enabled: bool = False
     project_intent_cognition: bool = False
@@ -457,6 +458,7 @@ class Config:
             project_steering_enabled=os.getenv('PROJECT_STEERING','off').strip().lower()=='on',
             project_mission_fence_enabled=os.getenv('PROJECT_MISSION_FENCE','off').strip().lower()=='on',
             project_knowledge_enabled=os.getenv('PROJECT_KNOWLEDGE','off').strip().lower()=='on',
+            project_consolidation_enabled=os.getenv('PROJECT_CONSOLIDATION','off').strip().lower()=='on',
             project_planning_enabled=os.getenv('PROJECT_PLANNING','off').strip().lower()=='on',
             project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
             project_intent_cognition=os.getenv('PROJECT_INTENT_COGNITION','off').strip().lower()=='on',
@@ -722,6 +724,8 @@ class AgentRelay:
             raise ValueError('Project Mission Fence requires Project Steering')
         if getattr(config,'project_knowledge_enabled',False) and not getattr(config,'project_kernel_enabled',False):
             raise ValueError('Project Knowledge requires Project Kernel')
+        if getattr(config,'project_consolidation_enabled',False) and not (getattr(config,'project_knowledge_enabled',False) and getattr(config,'project_intent_cognition',False)):
+            raise ValueError('Project Consolidation requires Knowledge and acknowledged Intent Cognition')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -824,6 +828,13 @@ class AgentRelay:
             from project_planning import PlanningLane
             self.project_planning = PlanningLane(self.project_task_graph,self.project_intents,intent_client,self._cwa_send,registry)
             self.project_planning.recover()
+        self.project_consolidation = None
+        self._consolidation_thread = None
+        self._consolidation_next_poll = 0.0
+        if getattr(config,'project_consolidation_enabled',False):
+            from project_consolidation import Consolidation
+            self.project_consolidation = Consolidation(self.project_knowledge,intent_client,self._cwa_send,registry)
+            self.project_consolidation.recover()
         self.mission_cognition = (MissionCognition(mission_client, registry, self._cwa_send,
                                                    agent_name=self.agent_name,
                                                     goal_attachment=config.mission_goal_attachment)
@@ -2037,6 +2048,12 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
+                    if verb in ("consolidate","consolidate-stop","consolidation","consolidation-show"):
+                        lane=getattr(self,"project_consolidation",None)
+                        if lane is None:
+                            return "Project Consolidation отключён."
+                        from project_consolidation import command as consolidation_command
+                        return consolidation_command(lane,verb,arg,owner=owner,policy=policy,message_id=message["message_id"])
                     if verb in ("remember","forget-note","knowledge","knowledge-show","knowledge-evidence"):
                         memory=getattr(self,"project_knowledge",None)
                         if memory is None:
@@ -2078,8 +2095,10 @@ class AgentRelay:
                         reply+="\nbind-task OBJECTIVE_ID KEY MISSION_ID GRAPH_REV\nmission-pause PROJECT_ID\nmission-resume PROJECT_ID\nmission-fence PROJECT_ID"
                     if verb=="help" and getattr(self,"project_knowledge",None) is not None:
                         reply+="\nremember PROJECT_ID | JSON\nforget-note PROJECT_ID REV NOTE_ID | reason\nknowledge PROJECT_ID [before]\nknowledge-show PROJECT_ID NOTE_ID\nknowledge-evidence PROJECT_ID [offset]"
+                    if verb=="help" and getattr(self,"project_consolidation",None) is not None:
+                        reply+="\nconsolidate PROJECT_ID MINUTES COUNT\nconsolidate-stop PROJECT_ID\nconsolidation PROJECT_ID\nconsolidation-show PROJECT_ID ATTEMPT_ID"
                     return reply
-                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence"):
+                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show"):
                     reply=run()
                 else:
                     reply=self.control.admit(generation,run)
@@ -4404,6 +4423,9 @@ class AgentRelay:
         planning=getattr(self,"_planning_thread",None)
         if planning is not None and planning.is_alive():
             return
+        consolidation=getattr(self,"_consolidation_thread",None)
+        if consolidation is not None and consolidation.is_alive():
+            return
         if time.monotonic()<self._intent_next_poll:
             return
         self._intent_next_poll=time.monotonic()+30
@@ -4446,7 +4468,7 @@ class AgentRelay:
         lane=getattr(self,"project_planning",None)
         if lane is None or self.control.paused or self._shutdown.is_set():
             return
-        if any(t is not None and t.is_alive() for t in (self._planning_thread,self._intent_thread)):
+        if any(t is not None and t.is_alive() for t in (self._planning_thread,self._intent_thread,getattr(self,"_consolidation_thread",None))):
             return
         generation=self.control.generation()
         claim=None
@@ -4464,6 +4486,50 @@ class AgentRelay:
                 except (OSError,sqlite3.Error,ValueError):
                     pass
             LOG.warning("Project planning interrupted (%s)",type(exc).__name__)
+
+    def _run_project_consolidation(self,claim,generation):
+        lane=self.project_consolidation
+        decision=cid=None
+        try:
+            if self._run_permitted(generation) and lane.live(claim,self._mission_policy(generation)):
+                decision,cid=lane.turn(claim)
+        except Exception as exc:
+            LOG.warning("Knowledge consolidation failed (%s)",type(exc).__name__)
+        try:
+            if not self._shutdown.is_set():
+                saved=self.control.admit(generation,lambda:lane.finish(claim,self._mission_policy(generation),
+                    decision=decision,cid=cid))
+                if saved is not None:
+                    return
+            lane.finish(claim,self._mission_policy(),permitted=False)
+        except (OSError,sqlite3.Error,ValueError) as exc:
+            LOG.warning("Consolidation return not recorded (%s); no replay",type(exc).__name__)
+
+    def _tick_project_consolidation(self):
+        lane=getattr(self,"project_consolidation",None)
+        if lane is None or self.control.paused or self._shutdown.is_set():
+            return
+        if any(t is not None and t.is_alive() for t in (self._intent_thread,self._planning_thread,self._consolidation_thread)):
+            return
+        if time.monotonic()<self._consolidation_next_poll:
+            return
+        self._consolidation_next_poll=time.monotonic()+30
+        generation=self.control.generation()
+        claim=None
+        try:
+            claim=self.control.admit(generation,lambda:lane.claim(self._mission_policy(generation)))
+            if claim is None:
+                return
+            self._consolidation_thread=threading.Thread(target=self._run_project_consolidation,
+                args=(claim,generation),name="AgentRelayKnowledge",daemon=True)
+            self._start_managed_thread(self._consolidation_thread)
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            if claim is not None:
+                try:
+                    lane.finish(claim,self._mission_policy(),permitted=False)
+                except (OSError,sqlite3.Error,ValueError):
+                    pass
+            LOG.warning("Knowledge consolidation interrupted (%s)",type(exc).__name__)
 
     def _tick_mission_cognition(self) -> None:
         if self.mission_cognition is None or self._shutdown.is_set() or self.control.paused:
@@ -5743,6 +5809,7 @@ class AgentRelay:
                         LOG.warning('NA-07.3 refresh deferred (%s)', type(exc).__name__)
                 self._tick_project_intent()
                 self._tick_project_planning()
+                self._tick_project_consolidation()
                 self._tick_mission_cognition()
                 self._tick_mission_admission()
                 self._tick_mission_dispatch()

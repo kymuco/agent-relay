@@ -344,6 +344,52 @@ K01–K08 cover recovery, replay, revision CAS, history, source scope,
 exact historical result references, planning stale-return fence and
 Host control. Synthetic ledger fixtures are not live results.
 
+## NA-09.5b — Bounded Knowledge Consolidation
+
+Opt in with `PROJECT_CONSOLIDATION=on`, project knowledge and acknowledged
+intent cognition. The owner authorizes a project-local allowance of 1–12
+cognitive attempts for 1–1440 minutes, bound to current control generation.
+At most four live allowances with budget. No automatic grant renewal.
+The scheduler selects an eligible previously unprocessed linked Host result
+(oldest mission/task within a project; lower used allowance first), including
+historical results. One durable debit and unique project/mission/event
+claim precede each call. Failure, stale return, interruption and no-change
+consume the attempt; no blind retry, including across replacement grants.
+Uses the existing dedicated Intent client serially after intent and planning,
+with a 30-second polling interval. No guaranteed fairness under a saturated
+higher-priority lane. Fresh conversation with known identity checks across
+the three local lanes. Read-only prompt is not a provider ACL.
+
+The exact context contains project identity, mission goal/criteria,
+historical evidence reference/hash, bounded explicitly untrusted worker
+report excerpts (only three named text fields), active owner notes and
+knowledge revision. Context is capped at 80 KB. Results are limited to
+two advisory notes, with no owner-decision category, no execution action,
+no requirement change and no owner-note mutation. Validate live grant,
+scope, generation and exact context in the same transaction as admission.
+A revoked/replaced/expired grant, changed source or owner knowledge fences
+late responses. A committed model proposal remains historical even after
+grant expiry. Empty notes record no_change. The latest six nonempty
+consolidation results plus total count enter planning as explicitly
+advisory context; a new included result fences older planning claims.
+No automatic semantic verification, promotion, deletion or supersession
+of model notes. Owners may record their own considered conclusions via
+remember. Current context is not full semantic retrieval.
+
+```
+/project@BOT consolidate PROJECT_ID MINUTES COUNT
+/project@BOT consolidation PROJECT_ID
+/project@BOT consolidation-show PROJECT_ID ATTEMPT_ID
+/project@BOT consolidate-stop PROJECT_ID
+```
+
+Existing /project cursor limitation and global stop semantics remain.
+Allowance applies to interpretation only, not missions or external work.
+N01–N08 use synthetic ledger fixtures to cover scope, bounded debit,
+replay, revocation, expiry, restart, owner revision, schema/identity,
+planning context and Host serialization/stop. Live provider behavior
+remains to be verified.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

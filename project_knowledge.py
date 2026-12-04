@@ -83,9 +83,17 @@ def planning_context(db,p,owner,chat,agent_id):
     # is switched off. No new tables or writes during a context read.
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_knowledge_events'").fetchone():
         return None
-    return dict(revision=revision(db,p["id"]),active_notes=[note(r) for r in active(db,p["id"])],
+    out=dict(revision=revision(db,p["id"]),active_notes=[note(r) for r in active(db,p["id"])],
         recent_results=evidence(db,p,owner,chat,agent_id,limit=CONTEXT_RESULTS),
         results_order="mission_creation_desc_task_no_desc",authority="none")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_consolidation_attempts'").fetchone():
+        rows=db.execute("""SELECT id,decision,claim_body FROM project_consolidation_attempts
+            WHERE project_id=? AND state='observed' ORDER BY seq DESC LIMIT 6""",(p["id"],)).fetchall()
+        out["advisory_results"]=[dict(attempt_id=i,source="model_proposal",authority="none",
+            evidence=json.loads(c)["context"]["evidence"],notes=json.loads(d)["notes"]) for i,d,c in rows]
+        out["advisory_count"]=db.execute("""SELECT count(*) FROM project_consolidation_attempts
+            WHERE project_id=? AND state='observed'""",(p["id"],)).fetchone()[0]
+    return out
 
 
 class ProjectKnowledge:
