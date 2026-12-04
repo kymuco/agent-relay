@@ -167,7 +167,7 @@ class LocalArtifactIntegrationTests(unittest.TestCase):
                                                                      "delegation":"direct"})
                 with patch("agent_relay.new_turn_token",return_value=fixtures.TOKEN), \
                      patch("agent_relay.threading.Thread") as thread:
-                    app.process_update(fixture.update())
+                    app.process_update(fixture.update("/execute@YukiBot start demo direct Create report.csv"))
                     worker=thread.call_args.kwargs["target"]
                 report=dict(status="ready",repository=REPO,branch=app.work.record["branch"],
                             commit_sha=SHA,summary="Generated report",

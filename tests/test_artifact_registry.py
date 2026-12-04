@@ -126,7 +126,7 @@ class ArtifactIntegrationTests(unittest.TestCase):
                                                                 "delegation":"direct"})
         with patch("agent_relay.new_turn_token", return_value=fixtures.TOKEN), \
              patch("agent_relay.threading.Thread") as thread:
-            app.process_update(fixture.update("Юки, создай отчёт в demo"))
+            app.process_update(fixture.update("/execute@YukiBot start demo direct Create report.md"))
             worker = thread.call_args.kwargs["target"]
         branch = app.work.record["branch"]
         def reply(sha, requests, route="none"):

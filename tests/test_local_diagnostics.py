@@ -131,7 +131,7 @@ class DiagnosticsIntegrationTests(unittest.TestCase):
                     "project": "demo", "task": "Add tests", "delegation": "direct"})
                 with patch("agent_relay.new_turn_token", return_value=fixtures.TOKEN), \
                      patch("agent_relay.threading.Thread") as thread:
-                    app.process_update(fixture.update())
+                    app.process_update(fixture.update("/execute@YukiBot start demo direct Add tests"))
                     worker = thread.call_args.kwargs["target"]
                 branch = app.work.record["branch"]
                 dev.send.return_value = dispatch.response(json.dumps({

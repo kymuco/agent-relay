@@ -92,7 +92,7 @@ class FeedbackIntegrationTests(unittest.TestCase):
             "project": "demo", "task": "Add tests and preserve expected behavior", "delegation": "direct"})
         with patch("agent_relay.new_turn_token", return_value=fixtures.TOKEN), \
              patch("agent_relay.threading.Thread") as thread:
-            app.process_update(fixture.update("Юки, создай модуль в demo"))
+            app.process_update(fixture.update("/execute@YukiBot start demo direct Add tests and preserve expected behavior"))
             worker = thread.call_args.kwargs["target"]
         branch = app.work.record["branch"]
         def reply(sha, status="ready", path="local" if local else "cloud"):
