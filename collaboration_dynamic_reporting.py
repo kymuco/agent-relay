@@ -23,9 +23,13 @@ def report_payload(result):
     """Only validated local completion identity, or qualified terminal failure."""
     status=result.get("status")
     if status=="completed" and matches(result.get("head_sha"),SHA_RE) and matches(result.get("completion_sha256"),DIGEST_RE):
-        return dict(status="completed",
+        payload=dict(status="completed",
             summary="Local NA-07 completion recorded; independent peer verification is pending.",
             head_sha=result["head_sha"],evidence_sha256=result["completion_sha256"])
+        from collaboration_dynamic_evidence import valid_descriptor
+        if valid_descriptor(result.get("evidence"),result["head_sha"]):
+            payload["evidence"]=result["evidence"]
+        return payload
     if status=="expired":
         state,summary="incomplete","The local mission expired before a confirmed completion."
     elif status in ("revoked","invalidated"):
@@ -47,6 +51,10 @@ def visible_text(m,result,payload):
         branch=result.get("branch")
         if isinstance(branch,str) and re.fullmatch(r"[A-Za-z0-9_./-]{1,200}",branch):
             text+=f" Branch: `{branch}`."
+        if "evidence" in payload:
+            d=payload["evidence"]
+            text+=f" Declared parent: `{d['parent_sha']}`; changed paths: {len(d['changed_paths'])}. "
+            text+="A bounded scope evidence descriptor is attached; test execution is not independently verified."
         return text
     return payload["summary"]+" I won't treat this commitment as completed. We may need to reconsider the approach."
 

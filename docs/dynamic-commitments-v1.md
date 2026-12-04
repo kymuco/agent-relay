@@ -235,3 +235,36 @@ Git object observations, valid source, corrupt blob, nonregular file,
 inconsistent assessment, restart, stop, incomplete report and incomplete
 discussion history. They do not execute reviewed code or verify a live model.
 Run `python -m unittest discover -s tests -p "test_collaboration_dynamic_review.py" -v`.
+
+## NA-08.14.3c2a — shared evidence descriptor and independent delta
+
+A new optional completed development report field, evidence, carries a
+bounded versioned descriptor: direct parent SHA/tree, result tree,
+exact sorted changed paths and normalized delta digest, source Host
+scope-observation digest, optional test-observation digest. It is derived
+only from the current validated native scope bundle and single-task
+lineage, not from model text. No raw completion record, private owner/chat
+identity, source, test names or logs are exported. Older reports without
+the field remain readable; old agents do not accept the extended schema,
+so upgrade both peers before using it. A missing or inconsistent local
+bundle yields the existing limited report, not fabricated evidence.
+
+An independent reviewer fetches the declared parent commit and complete
+tree as well as the reported result, checks direct lineage/tree identity,
+recomputes the full regular-file leaf delta against the immutable offer
+paths and compares the descriptor. Outside-scope modifications or
+mismatches are structural observations; a favorable model verdict cannot
+override them. Scope verification is relative to the reported direct
+parent, not proof that this parent was originally authorized. A peer's
+test or scope observation digest remains an attributed claim until the
+underlying evidence is verified. No peer code execution, automatic
+acknowledgement, remote dependency release or merge. Dependency execution
+requires an exact admitted base containing predecessor results, not merely
+a positive inspection. The existing local-only dependency guard remains
+unchanged in this slice.
+
+E01–E05 exercise controlled native bundle projection, backwards-readable
+report validation, independent delta/lineage/scope/digest checks, structural
+review verdict guard, and extended report transport into actual review
+storage with controlled GitHub/model I/O. Run
+`python -m unittest discover -s tests -p "test_collaboration_dynamic_evidence.py" -v`.

@@ -100,12 +100,17 @@ def validate(e,m):
     elif kind in ("decline","release_request","acknowledge"):
         require(fields(p,"reason") and bounded(p["reason"],600),"dynamic_reason")
     else:
-        require(fields(p,"status summary head_sha evidence_sha256")
+        require((fields(p,"status summary head_sha evidence_sha256") or
+                 fields(p,"status summary head_sha evidence_sha256 evidence"))
                 and p["status"] in ("completed","incomplete","blocked","unknown")
                 and bounded(p["summary"],1000)
                 and (p["head_sha"] is None or matches(p["head_sha"],SHA_RE))
                 and (p["evidence_sha256"] is None or matches(p["evidence_sha256"],DIGEST_RE)),
                 "dynamic_report")
+        if "evidence" in p:
+            from collaboration_dynamic_evidence import valid_descriptor
+            require(p["status"]=="completed" and matches(p["evidence_sha256"],DIGEST_RE)
+                    and valid_descriptor(p["evidence"],p["head_sha"]),"dynamic_report_evidence")
     size(e)
     return e
 
@@ -246,6 +251,10 @@ class CommitmentLedger:
                     require(p["evidence_sha256"] is not None and
                             (cur["offer"]["mode"]!="development" or p["head_sha"] is not None),
                             "dynamic_result_identity")
+                if "evidence" in p:
+                    require(cur["offer"]["mode"]=="development" and
+                            set(p["evidence"]["changed_paths"])<=set(cur["offer"]["paths"]),
+                            "dynamic_report_evidence_scope")
                 cur["report"]=p
             if kind=="acknowledge":
                 require(cur["report"]["status"]=="completed","dynamic_result_not_completed")

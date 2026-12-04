@@ -180,6 +180,11 @@ class DynamicNative:
                 result=dict(mission_id=m["mission_id"],status=status,head_sha=head,
                             completion_sha256=digest,branch=m.get("integration_branch"),
                             semantic_certification=False)
+                if status=="completed":
+                    from collaboration_dynamic_evidence import project
+                    descriptor=project(m,origin)
+                    if descriptor is not None:
+                        result["evidence"]=descriptor
             with closing(self.store.connect()) as db,db:
                 db.execute("""UPDATE dynamic_launches SET state=?,mission_id=?,result=?
                     WHERE objective_id=? AND commitment_id=? AND origin=? AND result IS NULL""",
