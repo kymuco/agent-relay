@@ -300,6 +300,50 @@ dependency holds, persistence and owner isolation. Actual live remote
 steering and reconciliation of late external effects require further
 acceptance.
 
+## NA-09.5a — Project Knowledge & Historical Evidence
+
+Opt in with `PROJECT_KNOWLEDGE=on` and Project Kernel enabled. Append-only
+project-scoped knowledge events use the existing SQLite journal. A note is
+an owner statement (decision, finding, hypothesis, open_question or
+rejected_approach), not a verified fact, an applied requirement or a grant.
+Optional evidence references identify exact mission/event pairs already
+recorded by the Host in the existing linked mission task ledger (first,
+second and native tasks). Check project, owner, agent, chat, repo and exact
+result identity. The reference stores the SHA-256 of original persisted
+result text plus a small historical observation envelope. No worker prose,
+current remote claims, inferred test success or automatic semantic
+promotion. A reference does not prove the note's conclusion.
+
+Every mutation checks exact project knowledge revision, existing owner
+scope and source message receipt. Supersession adds a new record referencing
+one active note; retirement removes a note from active context without
+deleting history. Keys and old records are retained. Max 24 active notes,
+four references per note; history paginated. Existing project command
+cursor caveat remains. Note retirement is not privacy deletion.
+
+```
+/project@BOT remember PROJECT_ID | {"base_revision":0,"kind":"decision","title":"Use SQLite","body":"Keep one journal"}
+/project@BOT knowledge PROJECT_ID
+/project@BOT knowledge-show PROJECT_ID NOTE_ID
+/project@BOT knowledge-evidence PROJECT_ID
+/project@BOT forget-note PROJECT_ID REV NOTE_ID | reason
+```
+Optional `supersedes` (active note ID) and `evidence` (array of objects
+with mission_id and event_id) belong in remember JSON. Knowledge history
+supports an exclusive revision cursor; evidence supports an offset.
+All active notes and latest six linked ledger results ordered by mission
+creation and task number, with total count, enter the planning contract.
+A change to this included context or knowledge revision fences an old
+planning claim. Existing 100 KB overall context cap still applies; no
+silent omission of active notes. Existing knowledge remains included when
+the command feature is switched off. No automatic model consolidation,
+retrieval across projects, semantic fact extraction or knowledge-driven
+mission execution in this slice. NA-09.5b can add bounded advisory
+consolidation with explicit provenance and authority separation.
+K01–K08 cover recovery, replay, revision CAS, history, source scope,
+exact historical result references, planning stale-return fence and
+Host control. Synthetic ledger fixtures are not live results.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

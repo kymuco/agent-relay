@@ -245,6 +245,7 @@ class Config:
     project_task_graph_enabled: bool = False
     project_steering_enabled: bool = False
     project_mission_fence_enabled: bool = False
+    project_knowledge_enabled: bool = False
     project_planning_enabled: bool = False
     project_intent_enabled: bool = False
     project_intent_cognition: bool = False
@@ -455,6 +456,7 @@ class Config:
             project_task_graph_enabled=os.getenv('PROJECT_TASK_GRAPH','off').strip().lower()=='on',
             project_steering_enabled=os.getenv('PROJECT_STEERING','off').strip().lower()=='on',
             project_mission_fence_enabled=os.getenv('PROJECT_MISSION_FENCE','off').strip().lower()=='on',
+            project_knowledge_enabled=os.getenv('PROJECT_KNOWLEDGE','off').strip().lower()=='on',
             project_planning_enabled=os.getenv('PROJECT_PLANNING','off').strip().lower()=='on',
             project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
             project_intent_cognition=os.getenv('PROJECT_INTENT_COGNITION','off').strip().lower()=='on',
@@ -718,6 +720,8 @@ class AgentRelay:
             raise ValueError('Project Steering requires Task Graph and Intent Inbox')
         if getattr(config,'project_mission_fence_enabled',False) and not getattr(config,'project_steering_enabled',False):
             raise ValueError('Project Mission Fence requires Project Steering')
+        if getattr(config,'project_knowledge_enabled',False) and not getattr(config,'project_kernel_enabled',False):
+            raise ValueError('Project Knowledge requires Project Kernel')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -787,6 +791,10 @@ class AgentRelay:
         if getattr(config,'project_kernel_enabled',False):
             from project_kernel import ProjectKernel
             self.project_kernel = ProjectKernel(self.events)
+        self.project_knowledge = None
+        if getattr(config,'project_knowledge_enabled',False):
+            from project_knowledge import ProjectKnowledge
+            self.project_knowledge = ProjectKnowledge(self.project_kernel)
         self.project_task_graph = None
         if getattr(config,'project_task_graph_enabled',False):
             from project_task_graph import TaskGraph
@@ -2029,6 +2037,12 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
+                    if verb in ("remember","forget-note","knowledge","knowledge-show","knowledge-evidence"):
+                        memory=getattr(self,"project_knowledge",None)
+                        if memory is None:
+                            return "Project Knowledge отключён."
+                        from project_knowledge import command as knowledge_command
+                        return knowledge_command(memory,verb,arg,owner=owner,policy=policy,message_id=message["message_id"])
                     if verb in ("bind-task","mission-pause","mission-resume","mission-fence"):
                         fence=getattr(self,"project_mission_fence",None)
                         if fence is None:
@@ -2062,8 +2076,10 @@ class AgentRelay:
                         reply+="\nsteer OBJECTIVE_ID INTENT_ID GRAPH_REV STEER_REV | KEY,KEY or *\nreview-task OBJECTIVE_ID KEY GRAPH_REV STEER_REV | reason\nsteering OBJECTIVE_ID"
                     if verb=="help" and getattr(self,"project_mission_fence",None) is not None:
                         reply+="\nbind-task OBJECTIVE_ID KEY MISSION_ID GRAPH_REV\nmission-pause PROJECT_ID\nmission-resume PROJECT_ID\nmission-fence PROJECT_ID"
+                    if verb=="help" and getattr(self,"project_knowledge",None) is not None:
+                        reply+="\nremember PROJECT_ID | JSON\nforget-note PROJECT_ID REV NOTE_ID | reason\nknowledge PROJECT_ID [before]\nknowledge-show PROJECT_ID NOTE_ID\nknowledge-evidence PROJECT_ID [offset]"
                     return reply
-                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence"):
+                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence"):
                     reply=run()
                 else:
                     reply=self.control.admit(generation,run)
