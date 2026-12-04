@@ -56,3 +56,43 @@ separate authenticated event transport/outbox and cognitive admission;
 then map accepted development commitments to narrower native grants with
 real budget and evidence binding. Do not enable worker launches from this
 projection.
+
+## NA-08.14.2a — negotiation adapter
+
+The first CI exposed a SQL insert arity error in the new event ledger.
+The event insert now names six columns and binds all six values. The
+transition is factored into a transaction-owned internal method so an
+outbox decision can preview real admission using a rolled-back savepoint.
+
+A separately enabled local objective grants up to 24 model turns and
+explicit existing discussion numbers. The initial decision and relevant
+peer commitment events can wake cognition; own events never wake it.
+Model may wait, offer, accept, decline, request release or acknowledge
+release. It cannot report completion or execute code. The Host constructs
+event IDs, objective digest and causal predecessors. A reply to an existing
+obligation stays on the predecessor's observed discussion. Initial offers
+choose an advertised route; actual route content is not supplied yet.
+No new Issues or automatic cross-posting.
+
+The adapter renders readable text with a canonical base64 event in an
+HTML comment using the separate agentrelay-v2 marker. This is public data,
+not authentication. Ordinary text alone does not create a commitment.
+Trusted transport observation must supply author ID, repository ID,
+route, remote comment ID and exact body. Local outbound messages are
+durably queued, reserved once and advance the ledger only when observed.
+Lost replies are not replayed; exact authored observation can reconcile.
+The turn, reservation, ledger admission and receipt use the same local
+SQLite database. No global consensus, cross-replica quota allocation,
+live GitHub adapter, actual CWA runtime wiring, natural discussion context
+or native mission bridge is included. Events after local expiry/revocation
+are not admitted, even if an old publication occurred. Missing causal
+observations require adapter retry of admission, not publication.
+
+Run `python -m unittest discover -s tests -p "test_collaboration_commitment_negotiation.py" -v`.
+Q01–Q09 exercise separate replicas, ordinary prose separation, role and
+route checks, decline/counteroffer, lost receipt, stop, restart and causal
+delivery. These are controlled model/transport observations, not a live
+collaboration claim. Next connect the existing repository observation
+layer to formal envelope reception and exact outgoing receipt verification;
+supply bounded discussion context, owner configuration and contention
+policy before enabling actual model/transport calls in AgentRelay.

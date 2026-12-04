@@ -182,74 +182,79 @@ class CommitmentLedger:
         now=int(self.clock())
         with closing(self.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
-            row=db.execute("SELECT body,owner,generation,deadline,closed FROM dynamic_objectives WHERE id=?",
-                           (e["objective_id"],)).fetchone()
-            require(row is not None,"dynamic_objective_unknown")
-            m=decode(row[0])
-            validate(e,m)
-            require(positive(author_id) and self.accounts.get(e["actor"])==author_id
-                    and repository==m["repository"] and positive(repository_id)
-                    and repository_id==m["repository_id"],"dynamic_observer_identity")
-            require(row[1] in owners,"dynamic_owner_denied")
-            raw=encode(e)
-            old=db.execute("SELECT body,author_id,repository_id FROM dynamic_events WHERE event_id=?",
-                           (e["event_id"],)).fetchone()
-            if old:
-                require(old==(raw,author_id,repository_id),"dynamic_event_conflict")
-                return False
-            require(not row[4] and generation==row[2] and m["created_at"]<=now<row[3],"dynamic_grant_not_live")
-            require(db.execute("SELECT count(*) FROM dynamic_events WHERE objective_id=?",(m["id"],)).fetchone()[0]
-                    <m["max_events"],"dynamic_event_budget")
-            graph=self._graph(db,m["id"])
-            cid,kind,p=e["commitment_id"],e["kind"],e["payload"]
-            cur=graph.get(cid)
-            if kind=="offer":
-                require(cur is None,"dynamic_commitment_exists")
-                require(len(graph)<m["max_commitments"],"dynamic_commitment_budget")
-                require(now<p["deadline"]<=row[3],"dynamic_task_deadline")
-                # Dependencies and supersession must point backward to existing
-                # immutable records. Cycles cannot be added by later edits.
-                require(all(x in graph for x in p["dependencies"]),"dynamic_dependency_unknown")
-                if p["supersedes"]:
-                    old=graph.get(p["supersedes"])
-                    require(old and old["state"] in ("declined","released")
-                            and {old["proposer"],old["offer"]["performer"]}=={e["actor"],p["performer"]}
-                            and not any(x["offer"]["supersedes"]==p["supersedes"] for x in graph.values()),
-                            "dynamic_supersession")
-                cur=dict(id=cid,proposer=e["actor"],offer=p,state="offered",
-                         last_event_id=e["event_id"],report=None)
-            else:
-                require(cur is not None and cur["last_event_id"]==e["previous"],"dynamic_causal_mismatch")
-                performer,proposer=cur["offer"]["performer"],cur["proposer"]
-                state=cur["state"]
-                require(now<cur["offer"]["deadline"],"dynamic_task_deadline")
-                transitions={
-                    ("offered","accept"):(performer,"accepted"),
-                    ("offered","decline"):(performer,"declined"),
-                    ("accepted","report"):(performer,"reported"),
-                    ("reported","acknowledge"):(proposer,"acknowledged"),
-                    ("accepted","release_request"):(performer,"release_requested"),
-                    ("reported","release_request"):(performer,"release_requested"),
-                    ("release_requested","release_ack"):(proposer,"released"),
-                }
-                rule=transitions.get((state,kind))
-                require(rule and e["actor"]==rule[0],"dynamic_transition_denied")
-                if kind=="report":
-                    require(all(graph[x]["state"]=="acknowledged" for x in cur["offer"]["dependencies"]),
-                            "dynamic_dependency_not_acknowledged")
-                    if p["status"]=="completed":
-                        require(p["evidence_sha256"] is not None and
-                                (cur["offer"]["mode"]!="development" or p["head_sha"] is not None),
-                                "dynamic_result_identity")
-                    cur["report"]=p
-                if kind=="acknowledge":
-                    require(cur["report"]["status"]=="completed","dynamic_result_not_completed")
-                cur.update(state=rule[1],last_event_id=e["event_id"])
-            db.execute("""INSERT INTO dynamic_commitments VALUES (?,?,?)
-                ON CONFLICT(objective_id,id) DO UPDATE SET body=excluded.body""",(m["id"],cid,encode(cur)))
-            db.execute("INSERT INTO dynamic_events VALUES (?,?,?,?,?)",
-                       (e["event_id"],m["id"],cid,raw,author_id,repository_id))
-            return True
+            return self._apply(db,e,author_id=author_id,repository=repository,
+                repository_id=repository_id,generation=generation,owners=owners,now=now)
+
+    def _apply(self,db,e,*,author_id,repository,repository_id,generation,owners,now):
+        """Internal transaction-owned transition; caller must hold writer lock."""
+        row=db.execute("SELECT body,owner,generation,deadline,closed FROM dynamic_objectives WHERE id=?",
+                       (e["objective_id"],)).fetchone()
+        require(row is not None,"dynamic_objective_unknown")
+        m=decode(row[0])
+        validate(e,m)
+        require(positive(author_id) and self.accounts.get(e["actor"])==author_id
+                and repository==m["repository"] and positive(repository_id)
+                and repository_id==m["repository_id"],"dynamic_observer_identity")
+        require(row[1] in owners,"dynamic_owner_denied")
+        raw=encode(e)
+        old=db.execute("SELECT body,author_id,repository_id FROM dynamic_events WHERE event_id=?",
+                       (e["event_id"],)).fetchone()
+        if old:
+            require(old==(raw,author_id,repository_id),"dynamic_event_conflict")
+            return False
+        require(not row[4] and generation==row[2] and m["created_at"]<=now<row[3],"dynamic_grant_not_live")
+        require(db.execute("SELECT count(*) FROM dynamic_events WHERE objective_id=?",(m["id"],)).fetchone()[0]
+                <m["max_events"],"dynamic_event_budget")
+        graph=self._graph(db,m["id"])
+        cid,kind,p=e["commitment_id"],e["kind"],e["payload"]
+        cur=graph.get(cid)
+        if kind=="offer":
+            require(cur is None,"dynamic_commitment_exists")
+            require(len(graph)<m["max_commitments"],"dynamic_commitment_budget")
+            require(now<p["deadline"]<=row[3],"dynamic_task_deadline")
+            # Dependencies and supersession must point backward to existing
+            # immutable records. Cycles cannot be added by later edits.
+            require(all(x in graph for x in p["dependencies"]),"dynamic_dependency_unknown")
+            if p["supersedes"]:
+                old=graph.get(p["supersedes"])
+                require(old and old["state"] in ("declined","released")
+                        and {old["proposer"],old["offer"]["performer"]}=={e["actor"],p["performer"]}
+                        and not any(x["offer"]["supersedes"]==p["supersedes"] for x in graph.values()),
+                        "dynamic_supersession")
+            cur=dict(id=cid,proposer=e["actor"],offer=p,state="offered",
+                     last_event_id=e["event_id"],report=None)
+        else:
+            require(cur is not None and cur["last_event_id"]==e["previous"],"dynamic_causal_mismatch")
+            performer,proposer=cur["offer"]["performer"],cur["proposer"]
+            state=cur["state"]
+            require(now<cur["offer"]["deadline"],"dynamic_task_deadline")
+            transitions={
+                ("offered","accept"):(performer,"accepted"),
+                ("offered","decline"):(performer,"declined"),
+                ("accepted","report"):(performer,"reported"),
+                ("reported","acknowledge"):(proposer,"acknowledged"),
+                ("accepted","release_request"):(performer,"release_requested"),
+                ("reported","release_request"):(performer,"release_requested"),
+                ("release_requested","release_ack"):(proposer,"released"),
+            }
+            rule=transitions.get((state,kind))
+            require(rule and e["actor"]==rule[0],"dynamic_transition_denied")
+            if kind=="report":
+                require(all(graph[x]["state"]=="acknowledged" for x in cur["offer"]["dependencies"]),
+                        "dynamic_dependency_not_acknowledged")
+                if p["status"]=="completed":
+                    require(p["evidence_sha256"] is not None and
+                            (cur["offer"]["mode"]!="development" or p["head_sha"] is not None),
+                            "dynamic_result_identity")
+                cur["report"]=p
+            if kind=="acknowledge":
+                require(cur["report"]["status"]=="completed","dynamic_result_not_completed")
+            cur.update(state=rule[1],last_event_id=e["event_id"])
+        db.execute("""INSERT INTO dynamic_commitments VALUES (?,?,?)
+            ON CONFLICT(objective_id,id) DO UPDATE SET body=excluded.body""",(m["id"],cid,encode(cur)))
+        db.execute("INSERT INTO dynamic_events (event_id,objective_id,commitment_id,body,author_id,repository_id) VALUES (?,?,?,?,?,?)",
+                   (e["event_id"],m["id"],cid,raw,author_id,repository_id))
+        return True
 
     def view(self,oid,*,owner,generation):
         """Owner-only local projection; no ready item is execution authority."""
