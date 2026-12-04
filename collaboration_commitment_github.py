@@ -200,7 +200,7 @@ class GitHubNegotiation:
                     verified.add((m["repository_id"],number))
         return verified
 
-    def tick(self,control,client,send,*,generation,owners,permitted,forbidden_ids=()):
+    def tick(self,control,client,send,*,generation,owners,permitted,forbidden_ids=(),native=None):
         if not permitted() or not self.scopes(generation,owners):
             return False
         # A single existing collaboration lane owns this adapter. Throttle
@@ -212,7 +212,11 @@ class GitHubNegotiation:
         verified=self.scan(control,generation=generation,owners=owners,permitted=permitted)
         if not verified or not permitted():
             return False
-        p=control.admit(generation,lambda:self.neg.reserve(generation,owners,verified=verified))
+        if native is not None:
+            require(native.github is self,"dynamic_report_bridge")
+            control.admit(generation,lambda:native.queue_report(generation,owners,verified))
+        p=control.admit(generation,lambda:self.neg.reserve(generation,owners,verified=verified,
+                                                           allow_native_reports=native is not None))
         if p:
             if not permitted():
                 return True

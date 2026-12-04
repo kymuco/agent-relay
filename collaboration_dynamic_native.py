@@ -35,6 +35,14 @@ class DynamicNative:
                 state TEXT NOT NULL,mission_id TEXT,result BLOB,
                 PRIMARY KEY(objective_id,commitment_id),UNIQUE(mission_id))""")
 
+        from collaboration_dynamic_reporting import initialize
+        with closing(self.store.connect()) as db,db:
+            initialize(db)
+
+    def queue_report(self,generation,owners,verified):
+        from collaboration_dynamic_reporting import queue
+        return queue(self,generation,owners,verified)
+
     def enable(self,oid,limit,*,owner,generation):
         require(matches(oid,ID_RE) and type(limit) is int and 1<=limit<=MAX_LAUNCHES,
                 "dynamic_work_limits")
@@ -188,8 +196,11 @@ class DynamicNative:
                 lines.append(f"Native · {oid} · launches {len(rows)}/{limit}")
                 for cid,state,mid,raw in rows:
                     r=decode(raw) if raw else {}
+                    report=db.execute("""SELECT o.state FROM dynamic_native_reports n JOIN dynamic_outbox o
+                        ON o.id=n.event_id WHERE n.objective_id=? AND n.commitment_id=?""",(oid,cid)).fetchone()
                     lines.append(f"{cid} · {state} · mission {mid or '-'} · result {r.get('status','-')}"
-                                 + (f" · HEAD {r['head_sha']}" if r.get("head_sha") else ""))
+                                 + (f" · HEAD {r['head_sha']}" if r.get("head_sha") else "")
+                                 + (f" · report {report[0]}" if report else " · report pending" if raw else ""))
         return "\n".join(lines)[:1700]
 
 

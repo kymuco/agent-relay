@@ -171,3 +171,34 @@ reservation without native record, objective close, expiry, owner/scope
 fencing and unverified remote dependencies (the latter uses a controlled
 ledger fixture). No completed worker execution is asserted by these tests.
 Run `python -m unittest discover -s tests -p "test_collaboration_dynamic_native.py" -v`.
+
+## NA-08.14.3b — evidence-bound native result reports
+
+No additional configuration or model turn: an enabled dynamic native bridge
+can queue one Host-generated report per observed terminal native commitment.
+The same local objective/owner/generation/deadline, accepted receipt,
+exact origin and result digest, usable existing discussion and formal event
+budget apply. The report follows the accepted event in its original Issue
+or PR, never opens a new Issue, and uses the existing durable reservation
+and receipt path. Source observation and publication are separate.
+The initial pilot uses a short deterministic readable statement, not a
+model-authored interpretation of evidence. Completed reports include the
+exact head SHA, commit link and completion record digest; other statuses
+map to incomplete, blocked or unknown without claiming success. The
+completion record itself is not exported. Peer cognition can observe the
+report and choose a further useful proposal or wait. A digest is not
+independent verification or proof of semantic correctness. No automatic
+acknowledgement, remote dependency admission, integration or objective
+completion is introduced. A report consumes a formal event slot, not a
+model turn; if budget, deadline, route, another pending effect or authority
+blocks it, the local native result remains available via status. Claimed
+publication is never retried. Discarded reports are not regenerated.
+Disabling native bridge prevents new report publication; existing
+authenticated receipts may still reconcile under a live negotiation grant.
+No live GitHub/CWA or end-to-end native worker run is established here.
+
+R01–R08 cover real native expiry, exact completion identity (controlled
+terminal observation, not execution), inconsistent completion, lost POST
+receipt/restart, changed result, disabled bridge and objective close,
+incomplete history and expired commitment. No report creates a new Issue.
+Run `python -m unittest discover -s tests -p "test_collaboration_dynamic_reporting.py" -v`.

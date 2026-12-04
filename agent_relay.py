@@ -2229,11 +2229,15 @@ class AgentRelay:
                     project=getattr(self,"project_context",None)
                     progressed=False
                     dynamic=getattr(self,"dynamic_negotiation",None)
+                    bridge=getattr(self,"dynamic_native",None)
+                    if bridge is not None and self.missions is not None and permitted():
+                        # Observe terminal native results before another model
+                        # decides whether to release or change this commitment.
+                        self.control.admit(generation,lambda:bridge.observe(self.missions.by_shared_origin))
                     if dynamic is not None:
                         progressed=dynamic.tick(self.control,self._collaboration_cwa_client,self._cwa_send,
                             generation=generation,owners=self.config.mission_allowed_user_ids,
-                            permitted=permitted,forbidden_ids=forbidden)
-                    bridge=getattr(self,"dynamic_native",None)
+                            permitted=permitted,forbidden_ids=forbidden,native=bridge)
                     if bridge is not None and permitted():
                         from collaboration_dynamic_native import tick as dynamic_native_tick
                         dynamic_native_tick(self,bridge,generation)
