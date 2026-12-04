@@ -669,6 +669,49 @@ fixtures are synthetic. No live provider/Developer acceptance yet.
 The existing command cursor limitation remains. NA-09.7 and later live
 acceptance must validate actual distributed cooperation.
 
+## NA-09.7a — Initial Bilateral Shared Direction Ledger
+
+Opt in with `PROJECT_SHARED_DIRECTION=on`, Project Kernel and configured
+GitHub dynamic negotiation/NaturalStore. The long-lived shared direction
+is distinct from the existing bounded dynamic objective and commitments.
+One immutable initial manifest (revision 1, no predecessor) binds a
+shared ID, repository name and pinned numeric ID, an already observed
+discussion number, exactly two configured agent/account identities,
+direction and criteria. Local project IDs, grants, budgets and private
+memory are not wire fields. Both owners independently prepare the same
+exact manifest in their own local project journal. No auto-join.
+
+```
+/project@BOT direction-prepare PROJECT_ID | JSON
+/project@BOT direction-show PROJECT_ID
+/project@BOT direction-vote PROJECT_ID
+```
+
+Preparation uses owner source replay protection, repository scope and
+existing NaturalStore identity/route pins. It records local consent to
+the exact candidate, not a remote vote. direction-vote renders a
+deterministic positive vote draft using the existing canonical protocol
+encoding and GitHub marker format; it does not publish. The trusted
+observation seam validates exact manifest digest, actor, configured
+numeric author, repo/ID, discussion number, remote ID and canonical vote.
+Both actual local observations are required for agreed_observed;
+one peer message or local preparation alone is insufficient. Exact
+receipt replay is idempotent; conflicting IDs/bodies are rejected.
+Historical agreement is distinct from current owner/generation scope.
+No local project direction is overwritten. No automatic plan, grant,
+commitment, execution or semantic certification follows from agreement.
+
+This slice is a local replica and transport contract only. No Host
+transport calls observe yet, no automatic publication, no full-scan
+receipt reconciliation or edit detection, no revision/supersession,
+no reauthorization after generation change. Existing dynamic events
+remain unchanged. NA-09.7b must connect authenticated transport with
+bounded owner authority, publication reservation and bilateral revision
+CAS, preserving the local scope distinction. D01–D07 test independent
+replicas with synthetic authenticated observations, replay, scope,
+wrong author/route/hash, immutable version and Host no-dispatch.
+No claim of live Yuki compatibility.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before
