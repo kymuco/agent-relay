@@ -1188,3 +1188,20 @@ admit or authorize another worker. No wire format change, peer authority
 transfer, new ledger, or new execution lane. Existing route freshness and
 external connector enforcement remain separate concerns; this is not database
 integrity protection. Negotiation grant typing is a separate follow-up.
+
+
+### SEC-01b3b — typed distributed negotiation authority
+
+New local negotiation grants bind `dynamic.negotiation_authority.v1` to
+exact manifest, repository ID, actor, owner, generation, local deadline,
+allowed discussion numbers, cognitive-turn ceiling and manifest event and
+commitment budgets. The contract explicitly has no development authority.
+Existing scope checks revalidate this local contract at cognitive claims,
+proposal handling, outbox reservation, publication admission and receipt
+observation. The shared cognitive debit remains in the existing counter,
+including the existing review and objective-assessment lanes. The scope
+rejects an out-of-range counter; it does not reconstruct all historic debits.
+The nullable local migration retains legacy grants without widening or
+rewriting them. No wire-format change, new peer permission, or new execution
+lane. Reconciliation after revocation and journal integrity remain separate
+work; a typed contract is not an external connector ACL.

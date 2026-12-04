@@ -15,6 +15,18 @@ from collaboration_commitments import require, positive, event, EXPIRY_CLEANUP, 
 MARKER=re.compile(r"\n\n<!-- agentrelay-v2:([A-Za-z0-9+/=]+) -->\Z")
 MAX_TURNS=24
 MAX_WIRE=40000
+AUTHORITY_SCHEMA="dynamic.negotiation_authority.v1"
+
+
+def negotiation_authority(m,actor,owner,generation,deadline,routes,limit):
+    """Local-only ceiling; never part of a peer event or model proposal."""
+    return dict(schema=AUTHORITY_SCHEMA,
+        effects=["collaboration.negotiate","collaboration.publish_observed_protocol"],
+        objective_id=m["id"],manifest_sha256=manifest_digest(m),
+        actor=actor,owner=owner,generation=generation,deadline=deadline,
+        repository=m["repository"],repository_id=m["repository_id"],
+        routes=routes,max_cognitive_turns=limit,max_events=m["max_events"],
+        max_commitments=m["max_commitments"],execution_authorized=False)
 
 
 def render_message(e,text):
@@ -47,7 +59,9 @@ class Negotiation:
         with closing(ledger.connect()) as db,db:
             db.execute("""CREATE TABLE IF NOT EXISTS dynamic_negotiation(
                 objective_id TEXT PRIMARY KEY,routes BLOB NOT NULL,turn_limit INTEGER NOT NULL,
-                used INTEGER NOT NULL DEFAULT 0)""")
+                used INTEGER NOT NULL DEFAULT 0,authority BLOB)""")
+            if "authority" not in {r[1] for r in db.execute("PRAGMA table_info(dynamic_negotiation)")}:
+                db.execute("ALTER TABLE dynamic_negotiation ADD COLUMN authority BLOB")
             db.execute("""CREATE TABLE IF NOT EXISTS dynamic_turns(
                 id TEXT PRIMARY KEY,objective_id TEXT NOT NULL,trigger TEXT NOT NULL,
                 snapshot BLOB NOT NULL,state TEXT NOT NULL,conversation_id TEXT UNIQUE,
@@ -70,7 +84,7 @@ class Negotiation:
 
     def _scope(self,db,oid,generation,owners):
         row=db.execute("""SELECT o.body,o.owner,o.generation,o.deadline,o.closed,
-            n.routes,n.turn_limit,n.used FROM dynamic_objectives o
+            n.routes,n.turn_limit,n.used,n.authority FROM dynamic_objectives o
             JOIN dynamic_negotiation n ON n.objective_id=o.id WHERE o.id=?""",(oid,)).fetchone()
         if not row:
             return None
@@ -78,7 +92,21 @@ class Negotiation:
         now=int(self.ledger.clock())
         if row[1] not in owners or row[2]!=generation or row[4] or not m["created_at"]<=now<row[3]:
             return None
-        return dict(manifest=m,owner=row[1],deadline=row[3],routes=decode(row[5]),
+        try:
+            routes=decode(row[5])
+            if (m["id"]!=oid or self.ledger.agent not in m["participants"]
+                    or not positive(row[1]) or not positive(row[3]) or row[3]>m["deadline"]
+                    or not isinstance(routes,list) or not 1<=len(routes)<=8
+                    or not all(positive(x) for x in routes) or routes!=sorted(set(routes))
+                    or type(row[6]) is not int or not 1<=row[6]<=MAX_TURNS
+                    or type(row[7]) is not int or not 0<=row[7]<=row[6]):
+                return None
+            if row[8] is not None and row[8]!=encode(negotiation_authority(
+                    m,self.ledger.agent,row[1],row[2],row[3],routes,row[6])):
+                return None
+        except (ValueError,TypeError,KeyError):
+            return None
+        return dict(manifest=m,owner=row[1],deadline=row[3],routes=routes,
                     limit=row[6],used=row[7])
 
     def enable(self,oid,*,owner,generation,routes,turn_limit):
@@ -99,9 +127,12 @@ class Negotiation:
                 and decode(r[0])["created_at"]<=int(self.ledger.clock())<r[3],"negotiation_grant")
         old=db.execute("SELECT routes,turn_limit FROM dynamic_negotiation WHERE objective_id=?",(oid,)).fetchone()
         if old:
-            require(old==(encode(routes),turn_limit),"negotiation_grant_conflict")
+            require(old==(encode(routes),turn_limit) and self._scope(db,oid,generation,{owner}) is not None,
+                    "negotiation_grant_conflict")
             return False
-        db.execute("INSERT INTO dynamic_negotiation VALUES (?,?,?,0)",(oid,encode(routes),turn_limit))
+        authority=negotiation_authority(decode(r[0]),self.ledger.agent,owner,generation,r[3],routes,turn_limit)
+        db.execute("""INSERT INTO dynamic_negotiation(objective_id,routes,turn_limit,used,authority)
+            VALUES (?,?,?,0,?)""",(oid,encode(routes),turn_limit,encode(authority)))
         return True
 
     def _snapshot(self,db,oid,scope):
@@ -359,7 +390,8 @@ class Negotiation:
             if not scope:
                 return False
             m=scope["manifest"]
-            if (m["repository"],m["repository_id"])!=(p["repository"],p["repository_id"]):
+            if ((m["repository"],m["repository_id"])!=(p["repository"],p["repository_id"])
+                    or p["number"] not in scope["routes"]):
                 return False
             # Re-run the existing reservation gates on this exact effect
             # within the same control admission as the dispatch marker.
@@ -418,6 +450,8 @@ class Negotiation:
                 if not scope:
                     continue
                 m=scope["manifest"]
+                if number not in scope["routes"]:
+                    continue
                 if verified is not None and (m["repository_id"],number) not in verified:
                     continue
                 from collaboration_dynamic_completion import is_vote,reservation,frozen

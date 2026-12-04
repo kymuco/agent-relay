@@ -83,6 +83,43 @@ class NegotiationTests(unittest.TestCase):
         self.assertTrue(self.receive(self.b,p,101))
         return p
 
+    def test_sec01b3b_changed_turn_ceiling_cannot_claim(self):
+        from collaboration_protocol import decode
+        with closing(self.a.ledger.connect()) as db,db:
+            raw=db.execute("SELECT authority FROM dynamic_negotiation").fetchone()[0]
+            contract=decode(raw)
+            self.assertEqual(contract["max_cognitive_turns"],4)
+            self.assertFalse(contract["execution_authorized"])
+            db.execute("UPDATE dynamic_negotiation SET turn_limit=5")
+        self.assertFalse(self.turn(self.a,self.offer()))
+        self.assertEqual(self.calls,0)
+
+    def test_sec01b3b_changed_routes_block_reserved_publication(self):
+        from collaboration_protocol import encode
+        self.assertTrue(self.turn(self.a,self.offer()))
+        p=self.a.reserve(self.gen,self.owners,tracked=True)
+        self.assertIsNotNone(p)
+        with closing(self.a.ledger.connect()) as db,db:
+            db.execute("UPDATE dynamic_negotiation SET routes=?",(encode([1,2,3]),))
+        self.assertFalse(self.a.begin_dispatch(p,self.gen,self.owners))
+        with closing(self.a.ledger.connect()) as db:
+            self.assertEqual(db.execute("SELECT state FROM dynamic_dispatch").fetchone(),("prepared",))
+
+    def test_sec01b3b_legacy_grant_retains_original_scope(self):
+        with closing(self.a.ledger.connect()) as db,db:
+            db.execute("UPDATE dynamic_negotiation SET authority=NULL")
+        self.assertTrue(self.turn(self.a,self.offer()))
+        p=self.reserve(self.a)
+        self.assertEqual(p["number"],2)
+        with closing(self.a.ledger.connect()) as db:
+            self.assertEqual(db.execute("SELECT authority,used FROM dynamic_negotiation").fetchone(),(None,1))
+
+    def test_sec01b3b_overbudget_scope_fails_closed(self):
+        with closing(self.a.ledger.connect()) as db,db:
+            db.execute("UPDATE dynamic_negotiation SET used=5")
+        self.assertFalse(self.turn(self.a,self.offer()))
+        self.assertEqual(self.calls,0)
+
     def test_q01_offer_and_accept_in_existing_pr(self):
         self.send_offer()
         self.assertTrue(self.turn(self.b,self.decision("accept")))
