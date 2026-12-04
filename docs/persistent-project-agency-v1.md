@@ -1005,6 +1005,41 @@ DA01–DA05 test scoped grants, exact admission, no duplicate, revoke, stale
 scope and rollback using synthetic receipts. Live distributed acceptance,
 result-driven new direction/commitment generation and recovery are pending.
 
+## NA-09.7d2 — Direction-bound Result-driven Negotiation
+
+Reuse existing Dynamic Objective Assessment and its durable one-shot
+`objective:ASSESSMENT_ID` negotiation trigger for a current continue
+recommendation. No extra model, assessment budget, worker, publication
+lane or wire schema. For a bound dynamic objective, the existing
+negotiation snapshot now includes the exact observed agreed direction,
+criteria, bounded deadline and remaining local admission budget. The
+original dynamic objective remains the assessment target; public
+direction is extra context, not proof of semantic alignment.
+
+New offers and accepts are fenced by the current activity binding;
+scope, expiry, revoke, generation, direction digest, fresh scan and
+project pause are checked through the existing project journal. Blocked
+bindings cannot advertise offers/accepts, even after Shared Direction is
+disabled. Local development acceptance requires available admission
+budget; accepted development with less than 180s remaining is blocked
+at reservation. Peer offers can remain useful with zero local budget.
+At model return the exact existing snapshot must match; before reserving
+new work publication the activity context must equal the saved context.
+Old queued new-work decisions without a matching binding are discarded.
+Release, decline, historical report and acknowledgement paths keep their
+existing independent authority. Already claimed external sends cannot
+be recalled; no atomic cross-database or remote transaction is claimed.
+
+Activity show reads historical objective assessment IDs and decisions
+from the original ledger; no duplicate authoritative result state.
+DA06–DA09 cover current context, publication, revoked/changed observation,
+deadline and budget. Existing objective assessment tests cover the
+result-driven trigger independently. A fully integrated live
+assessment-to-next-mission experiment, automatic new dynamic objective
+registration, new direction proposal generation and grant renewal remain
+pending. Local assessment can still record historical observations after
+activity expiry; it cannot authorize new work.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

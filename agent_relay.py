@@ -1014,6 +1014,13 @@ class AgentRelay:
             self.project_shared_direction = SharedDirection(self.project_kernel,self.natural_collaboration,
                 transport_connected=getattr(config,'project_shared_direction_observe',False),
                 publish_enabled=getattr(config,'project_shared_direction_publish',False))
+        self._activity_journal=self.events
+        if self.dynamic_negotiation is not None:
+            # Preserve historical fences even when the work runtime is disabled.
+            path=Path(str(config.work_state_file)+'.events.sqlite3')
+            if self._activity_journal is None and path.exists():
+                self._activity_journal=EventJournal(path,'bot-'+str(self.bot_id))
+            self.dynamic_negotiation.neg.project_activity_reader=self._project_activity_context
         self.project_direction_cognition = None
         self._direction_cognition_thread = None
         self._direction_cognition_next_poll = 0.0
@@ -2017,6 +2024,17 @@ class AgentRelay:
         text = str(message.get('text') or '').strip().split(maxsplit=1)
         return bool(text and text[0].lower() ==
                     f'/catchup@{self.bot_username}'.lower())
+
+    def _project_activity_context(self,scope,generation):
+        # Called inside existing control admission and dynamic transactions.
+        # Do not reacquire ControlState's non-reentrant lock or query the
+        # dynamic execution projection here.
+        from project_distributed_activity import negotiation_context
+        projects={alias:repo for alias,repo in self.work_repos.items()
+            if alias in self.work_projects and alias in self.config.action_auto_projects}
+        policy=MissionPolicy(self.config.mission_allowed_user_ids,projects,self.config.chat_id,generation,
+            execution_enabled=self.config.mission_execution_enabled is True and self.dynamic_native is not None)
+        return negotiation_context(self._activity_journal,self.project_shared_direction,scope,policy,int(time.time()))
 
     def _mission_policy(self, generation: int | None = None) -> MissionPolicy:
         projects = {alias: repo for alias, repo in self.work_repos.items()

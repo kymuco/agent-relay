@@ -131,6 +131,33 @@ class ObjectiveTests(unittest.TestCase):
         self.assertEqual(self.records()[0][1],"format_failed")
         self.assertFalse(self.view(self.b)["objective_completed"])
 
+    def test_o09_result_followup_is_bound_to_current_project_context(self):
+        self.report()
+        self.assertTrue(self.assess_tick())
+        aid=self.records()[0][0]
+        activity=dict(state="current",direction="Improve verified stability",
+            criteria=["Evidence supports outcome"],deadline=self.m["deadline"],
+            remaining_admissions=1,direction_sha256="a"*64,
+            dynamic_sha256=manifest_digest(self.m),execution_authorized=False)
+        self.b.neg.project_activity_reader=lambda scope,generation:dict(activity)
+        def next_offer(data):
+            self.assertEqual(data["objective_assessment"]["id"],aid)
+            self.assertEqual(data["project_activity"],activity)
+            return dict(action="offer",number=2,text="Investigate the incomplete result.",
+                offer=dict(performer="ragna",mode="analysis",goal="Identify the remaining limitation",
+                    criteria=["Report limitations"],paths=[],dependencies=[],
+                    deadline=self.m["deadline"],supersedes=None))
+        self.assertTrue(self.tick(self.b,next_offer))
+        with closing(self.b.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT state FROM dynamic_turns WHERE trigger=?",
+                ("objective:"+aid,)).fetchone(),("queued",))
+        activity["state"]="blocked"
+        self.assertIsNone(self.b.neg.reserve(self.gen,self.owners,verified={(99,2)}))
+        self.assertEqual(len(self.remote.posts),3)
+        with closing(self.b.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT state FROM dynamic_outbox").fetchone(),("discarded",))
+
+
 
 class AssessmentContractTests(unittest.TestCase):
     def test_o07_peer_claim_cannot_support_positive_criterion(self):

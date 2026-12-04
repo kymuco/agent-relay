@@ -123,6 +123,46 @@ def permits(db,origin,policy,now):
         and v["direction_sha256"]==g["direction_sha256"] and e.get("activity_grant_id")==g["grant_id"])
 
 
+def negotiation_context(journal,direction,scope,policy,now):
+    """Project-side read projection only; safe while dynamic DB is locked.
+
+    No local intents, grant IDs, private project data or new authority in
+    the model context. A historical binding remains a fence when disabled.
+    """
+    if journal is None:
+        return None
+    m=scope["manifest"]
+    with closing(journal._connect()) as db:
+        db.row_factory=None
+        db.execute("BEGIN")
+        journal._check_identity(db)
+        g=binding(db,m["id"])
+        if g is None:
+            return None
+        value=dict(direction_sha256=g["direction_sha256"],dynamic_sha256=g["dynamic_sha256"],
+            deadline=min(g["expires_at"],scope["deadline"]),remaining_admissions=0,
+            state="blocked",direction=None,criteria=[],execution_authorized=False)
+        if (direction is None or not direction.transport_connected or not _live(g,policy,now)
+                or g["owner"]!=scope["owner"] or manifest_digest(m)!=g["dynamic_sha256"]):
+            return value
+        try:
+            base,_,_=direction._read(db,g["project_id"],g["owner"],policy,writable=True)
+            _,active=direction._heads(db,base)
+            scan=db.execute("SELECT attempted_at,state FROM project_direction_scans WHERE direction_id=?",
+                (base["id"],)).fetchone()
+            p=direction.kernel.project(db,g["project_id"],g["owner"],policy,writable=True)
+            if (active is None or manifest_digest(active)!=g["direction_sha256"]
+                    or not scan or scan[1]!="observed" or not 0<=now-scan[0]<=180
+                    or paused(db,g["owner"],policy.chat_id,p["alias"],p["repository"])):
+                return value
+        except (ValueError,TypeError,KeyError):
+            return value
+        used=db.execute("SELECT count(*) FROM project_activity_admissions WHERE dynamic_id=?",
+            (m["id"],)).fetchone()[0]
+        return dict(value,state="current",direction=active["direction"],criteria=active["criteria"],
+            remaining_admissions=max(0,g["limit"]-used))
+
+
 def _advance_one(direction,bridge,policy,dynamic_id):
     with direction.kernel.transaction(write=True) as db:
         now=int(direction.kernel.clock())
@@ -229,8 +269,18 @@ def command(direction,verb,arg,*,owner,policy,message_id):
         direction._read(db,g["project_id"],owner,policy)
         rows=db.execute("""SELECT commitment_id,objective_id FROM project_activity_admissions
             WHERE dynamic_id=? ORDER BY created_at,commitment_id""",(g["dynamic_id"],)).fetchall()
-        return "\n".join(["Activity grant · "+g["grant_id"],"Direction: "+g["direction_sha256"],
+        lines=["Activity grant · "+g["grant_id"],"Direction: "+g["direction_sha256"],
             "Admission budget: "+str(len(rows))+"/"+str(g["limit"]),
             "Expires: "+str(g["expires_at"])+" · revoked: "+str(g["revoked"]),
             "Local grant scope current: "+str(_live(g,policy,int(direction.kernel.clock()))),
-            "Native lane only · admission is not execution"]+[cid+" · "+oid for cid,oid in rows])
+            "Native lane only · admission is not execution"]+[cid+" · "+oid for cid,oid in rows]
+        # Historical read-through of the original assessment ledger, not
+        # a second mutable result store or authority to complete a project.
+        with closing(direction.store.connect()) as other:
+            other.execute("BEGIN")
+            from collaboration_dynamic_objective import projection
+            for assessment in projection(other,g["dynamic_id"]):
+                result=assessment["assessment"]
+                lines.append("Historical assessment · "+assessment["id"]+" · "+assessment["state"]
+                    +(" · "+result["recommendation"] if result else ""))
+        return "\n".join(lines)

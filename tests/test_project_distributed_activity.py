@@ -103,3 +103,73 @@ class DistributedActivityTests(TestCase):
             self.advance()
         self.assertEqual(list_mappings(self.f.a,self.f.f.pid,owner=10,policy=self.p),[])
         self.assertFalse(allowed(self.host,self.origin,self.p))
+
+
+    def attach_reader(self):
+        from project_distributed_activity import negotiation_context
+        self.f.neg.project_activity_reader=lambda scope,generation:negotiation_context(
+            self.f.f.k.journal,self.host.project_shared_direction,scope,
+            replace(self.p,generation=generation),1000)
+
+    def snapshot(self):
+        with closing(self.f.ledger.connect()) as db:
+            scope=self.f.neg._scope(db,self.f.m["id"],0,{10})
+            return self.f.neg._snapshot(db,self.f.m["id"],scope)
+
+    def offer(self,deadline=1400):
+        return dict(action="offer",number=8,text="Review the next concrete improvement.",
+            offer=dict(performer="yuki",mode="analysis",goal="Review interface",
+                criteria=["Report findings"],paths=[],dependencies=[],deadline=deadline,supersedes=None))
+
+    def test_da06_bound_context_and_no_stale_offer_after_revocation(self):
+        self.attach_reader()
+        self.assertNotIn("project_activity",self.snapshot())
+        gid=self.grant()
+        context=self.snapshot()["project_activity"]
+        self.assertEqual(context["direction"],self.f.f.m["direction"])
+        self.assertEqual(context["criteria"],self.f.f.m["criteria"])
+        self.assertFalse(context["execution_authorized"])
+        q=self.f.neg.claim(0,{10})
+        self.assertIsNotNone(q)
+        self.assertTrue(self.f.neg.finish(q,self.offer(),"followup-1",0,{10}))
+        revoke(self.f.a,gid,owner=10,policy=self.p,message_id=4)
+        self.assertIsNone(self.f.neg.reserve(0,{10}))
+        with closing(self.f.ledger.connect()) as db:
+            self.assertEqual(db.execute("SELECT state FROM dynamic_outbox").fetchone(),("discarded",))
+        self.assertFalse(self.snapshot()["can_offer"])
+
+    def test_da07_current_offer_uses_existing_outbox(self):
+        self.attach_reader()
+        self.grant()
+        q=self.f.neg.claim(0,{10})
+        self.assertIsNotNone(q)
+        self.assertTrue(self.f.neg.finish(q,self.offer(),"followup-2",0,{10}))
+        p=self.f.neg.reserve(0,{10})
+        self.assertIsNotNone(p)
+        self.assertIsNone(self.f.neg.reserve(0,{10}))
+        self.assertEqual(self.f.neg.ledger.view(self.f.m["id"],owner=10,generation=0)["commitments"][0]["state"],"accepted")
+
+    def test_da08_deadline_and_budget_are_checked(self):
+        from collaboration_commitment_negotiation import decision_event,activity_effect
+        self.attach_reader()
+        self.grant()
+        s=self.snapshot()
+        with self.assertRaises(ValueError):
+            decision_event(s,self.offer(deadline=1490))
+        self.enable()
+        self.assertIsNotNone(self.advance())
+        context=self.snapshot()["project_activity"]
+        self.assertEqual(context["remaining_admissions"],0)
+        self.assertFalse(activity_effect(context,"accept",self.f.of["payload"],"ragna"))
+        self.assertTrue(activity_effect(context,"offer",self.offer()["offer"],"ragna"))
+
+    def test_da09_changed_direction_observation_discards_late_decision(self):
+        self.attach_reader()
+        self.grant()
+        q=self.f.neg.claim(0,{10})
+        self.assertIsNotNone(q)
+        self.f.a.scan_failure(self.f.f.pid,10,self.p,"conflict")
+        self.assertFalse(self.f.neg.finish(q,self.offer(),"followup-3",0,{10}))
+        self.assertFalse(self.snapshot()["can_offer"])
+        self.host.project_shared_direction=None
+        self.assertEqual(self.snapshot()["project_activity"]["state"],"blocked")
