@@ -73,6 +73,33 @@ class Preflight:
     head_sha: str | None
     files: tuple[FileFact,...]
     execution_authorized: bool = False
+    expected_tree_sha: str | None = None
+
+
+def tree_oid(rows):
+    """Canonical Git tree ordering, preserving all untouched sibling modes."""
+    rows=sorted(rows,key=lambda r:r[0].encode("utf-8")+(b"/" if r[1]==DIRECTORY else b""))
+    raw=b"".join(format(mode,"o").encode("ascii")+b" "+name.encode("utf-8")+b"\0"+bytes.fromhex(sha)
+        for name,mode,sha in rows)
+    return oid("tree",raw)
+
+
+def edited_tree(root,edits,lookup):
+    """Predict the complete new tree from verified immutable trees and edits."""
+    groups={}
+    for path,text in edits:
+        first,sep,rest=path.partition("/")
+        groups.setdefault(first,[]).append((rest if sep else "",text))
+    rows={name:(mode,sha) for name,mode,sha in (lookup(root) if root is not None else ())}
+    for name,items in groups.items():
+        if items[0][0]=="":
+            require(len(items)==1,"edit_overlap")
+            rows[name]=(REGULAR,oid("blob",items[0][1].encode("utf-8")))
+        else:
+            existing=rows.get(name)
+            require(existing is None or existing[0]==DIRECTORY,"non_directory_ancestor")
+            rows[name]=(DIRECTORY,edited_tree(existing[1] if existing else None,items,lookup))
+    return tree_oid((name,mode,sha) for name,(mode,sha) in rows.items())
 
 
 def checked_entries(obj, expected):
@@ -209,11 +236,14 @@ class GitHubReadAdapter:
             raise ObservationRejected("path_invalid")
 
         files=[]
+        expected_tree=None
         if req.operation=="commit_files":
             for edit in req.edits:
                 sha=lookup(head_tree,edit.path)
                 require(sha==edit.expected_blob,"blob_precondition")
                 files.append(FileFact(edit.path,sha))
+            expected_tree=edited_tree(head_tree,[(e.path,e.text) for e in req.edits],tree)
+            require(expected_tree!=head_tree,"no_tree_change")
         elif req.operation=="read_file":
             root=base_tree if req.expected_sha==base else head_tree
             sha=lookup(root,req.path)
@@ -228,4 +258,7 @@ class GitHubReadAdapter:
                 and obj["byteSize"]==len(raw_text) and oid("blob",raw_text)==sha,"blob_identity")
             files.append(FileFact(req.path,sha,obj["text"]))
         require(permitted() is True,"authority_changed")
-        return Preflight(decision.request_sha256,rid,refid,head,tuple(files))
+        if req.operation=="create_branch":
+            expected_tree=base_tree
+        return Preflight(decision.request_sha256,rid,refid,head,tuple(files),
+            expected_tree_sha=expected_tree)

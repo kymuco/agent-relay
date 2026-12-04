@@ -386,3 +386,22 @@ callback is checked before and after each query. There are no mutation
 methods, live runtime integration, credential provisioning or durable debit
 in this slice. Actual mutations must use atomic ref preconditions and fresh
 Host reservations; preflight does not make a mutable branch immutable.
+
+
+### SEC-02b2 — bounded mutation transport
+
+The read preflight computes the expected complete tree for text additions and
+replacements, preserving sibling modes and allowing new directories. No-op
+commits are rejected. The separate mutation adapter uses only fixed GraphQL
+createRef and createCommitOnBranch operations. Repository/ref node identities
+and expectedHeadOid bind writes to the preflight state. A required trusted
+begin_submission callback receives the exact authority, request, tree and
+mutation digests before any mutation; there is no default admission. The
+callback must be implemented by the durable Host ledger in SEC-02c. Responses
+are checked for exact ref, repository, commit parent, message and predicted
+tree. Ambiguous responses, including API errors, are uncertain, not retryable.
+A post-stop receipt remains a historical observation only. No runtime wiring,
+credential provisioning or live mutation is enabled by this slice. A matching
+response is not an independent later read or proof of current branch state.
+The default-branch observation is not an atomic repository-settings fence;
+restricted credentials and branch protection remain deployment requirements.
