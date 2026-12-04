@@ -243,6 +243,7 @@ class Config:
     collaboration_join_max_turns: int = 12
     project_kernel_enabled: bool = False
     project_task_graph_enabled: bool = False
+    project_steering_enabled: bool = False
     project_planning_enabled: bool = False
     project_intent_enabled: bool = False
     project_intent_cognition: bool = False
@@ -451,6 +452,7 @@ class Config:
             collaboration_cross_lane_attention=os.getenv('COLLABORATION_CROSS_LANE_ATTENTION','off').strip().lower()=='on',
             project_kernel_enabled=os.getenv('PROJECT_KERNEL','off').strip().lower()=='on',
             project_task_graph_enabled=os.getenv('PROJECT_TASK_GRAPH','off').strip().lower()=='on',
+            project_steering_enabled=os.getenv('PROJECT_STEERING','off').strip().lower()=='on',
             project_planning_enabled=os.getenv('PROJECT_PLANNING','off').strip().lower()=='on',
             project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
             project_intent_cognition=os.getenv('PROJECT_INTENT_COGNITION','off').strip().lower()=='on',
@@ -709,6 +711,9 @@ class AgentRelay:
             raise ValueError('Project Task Graph requires Project Kernel')
         if getattr(config,'project_planning_enabled',False) and not (getattr(config,'project_task_graph_enabled',False) and getattr(config,'project_intent_cognition',False)):
             raise ValueError('Project planning requires Task Graph and acknowledged Intent Cognition')
+        if getattr(config,'project_steering_enabled',False) and not (
+                getattr(config,'project_task_graph_enabled',False) and getattr(config,'project_intent_enabled',False)):
+            raise ValueError('Project Steering requires Task Graph and Intent Inbox')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -786,6 +791,10 @@ class AgentRelay:
         if getattr(config,'project_intent_enabled',False):
             from project_intent import IntentInbox
             self.project_intents = IntentInbox(self.project_kernel)
+        self.project_steering = None
+        if getattr(config,'project_steering_enabled',False):
+            from project_steering import Steering
+            self.project_steering = Steering(self.project_task_graph,self.project_intents)
         self.intent_cognition = None
         self._intent_thread = None
         self._intent_next_poll = 0.0
@@ -2012,6 +2021,12 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
+                    if verb in ("steer","review-task","steering"):
+                        steering=getattr(self,"project_steering",None)
+                        if steering is None:
+                            return "Project Steering отключён."
+                        from project_steering import command as steering_command
+                        return steering_command(steering,verb,arg,owner=owner,policy=policy,message_id=message["message_id"])
                     if verb in ("plan-next","plan-status"):
                         planner=getattr(self,"project_planning",None)
                         if planner is None:
@@ -2029,8 +2044,10 @@ class AgentRelay:
                         reply+="\nplan OBJECTIVE_ID | JSON\ntasks OBJECTIVE_ID [offset]\ntask OBJECTIVE_ID KEY\nplan-history OBJECTIVE_ID [before]"
                     if verb=="help" and getattr(self,"project_planning",None) is not None:
                         reply+="\nplan-next OBJECTIVE_ID\nplan-status REQUEST_ID"
+                    if verb=="help" and getattr(self,"project_steering",None) is not None:
+                        reply+="\nsteer OBJECTIVE_ID INTENT_ID GRAPH_REV STEER_REV | KEY,KEY or *\nreview-task OBJECTIVE_ID KEY GRAPH_REV STEER_REV | reason\nsteering OBJECTIVE_ID"
                     return reply
-                if verb in ("help","list","show","tasks","task","plan-history","plan-status"):
+                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering"):
                     reply=run()
                 else:
                     reply=self.control.admit(generation,run)

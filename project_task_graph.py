@@ -60,10 +60,24 @@ def normalize(patch):
     return dict(base_revision=rev,ops=result)
 
 
-def readiness(task,tasks):
-    if task["state"]!="open":
-        return task["state"]
-    return "ready" if all(tasks[d]["state"]=="accepted" for d in task["depends_on"]) else "blocked"
+def effective_acceptance(k,tasks,holds,memo):
+    if k not in memo:
+        t=tasks[k]
+        memo[k]=(t["state"]=="accepted" and k not in holds
+            and all(effective_acceptance(d,tasks,holds,memo) for d in t["depends_on"]))
+    return memo[k]
+
+
+def readiness(task,tasks,holds=(),memo=None):
+    if task["state"]=="cancelled":
+        return "cancelled"
+    memo={} if memo is None else memo
+    if task["key"] in holds:
+        return "review_required"
+    ready=all(effective_acceptance(d,tasks,holds,memo) for d in task["depends_on"])
+    if task["state"]=="accepted":
+        return "accepted" if ready else "review_required"
+    return "ready" if ready else "blocked"
 
 
 def validate_graph(tasks):
@@ -103,6 +117,25 @@ class TaskGraph:
                 owner INTEGER NOT NULL,chat INTEGER NOT NULL,message_id INTEGER NOT NULL,
                 created_at INTEGER NOT NULL,
                 PRIMARY KEY(objective_id,revision))""")
+            # Holds are enforced even when the steering command feature is off.
+            db.execute("""CREATE TABLE IF NOT EXISTS project_steering_events(
+                objective_id TEXT NOT NULL REFERENCES project_objectives(id),
+                revision INTEGER NOT NULL,intent_id TEXT,
+                kind TEXT NOT NULL,body TEXT NOT NULL,
+                PRIMARY KEY(objective_id,revision),UNIQUE(objective_id,intent_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS project_steering_holds(
+                objective_id TEXT NOT NULL,task_key TEXT NOT NULL,revision INTEGER NOT NULL,
+                PRIMARY KEY(objective_id,task_key),
+                FOREIGN KEY(objective_id,task_key) REFERENCES project_tasks(objective_id,task_key))""")
+
+    @staticmethod
+    def steering_state(db,oid):
+        revision=db.execute("SELECT coalesce(max(revision),0) FROM project_steering_events WHERE objective_id=?",
+            (oid,)).fetchone()[0]
+        holds=dict(db.execute("SELECT task_key,revision FROM project_steering_holds WHERE objective_id=?",(oid,)))
+        requirements=[json.loads(body) for body, in db.execute("""SELECT body FROM project_steering_events
+            WHERE objective_id=? AND kind='apply' ORDER BY revision""",(oid,))]
+        return dict(revision=revision,holds=holds,requirements=requirements)
 
     def _objective(self,db,oid,owner,policy,*,writable=False):
         row=db.execute("SELECT project_id,goal FROM project_objectives WHERE id=?",(ident(oid),)).fetchone()
@@ -134,7 +167,10 @@ class TaskGraph:
         newrev=rev+1
         # Acceptance must refer to a previously existing ready task,
         # never a newly created or newly unblocked item in this patch.
-        before={k:readiness(t,tasks) for k,t in tasks.items()}
+        validate_graph(tasks)
+        holds=self.steering_state(db,oid)["holds"]
+        memo={}
+        before={k:readiness(t,tasks,holds,memo) for k,t in tasks.items()}
         for op in patch["ops"]:
             k,action=op["key"],op["op"]
             if action=="add":
@@ -169,12 +205,16 @@ class TaskGraph:
             o=self._objective(db,oid,owner,policy)
             rev,tasks=self._load(db,oid)
             validate_graph(tasks)
-            rows=[{**t,"readiness":readiness(t,tasks),
-                "blocked_by":[d for d in t["depends_on"] if tasks[d]["state"]!="accepted"]}
+            steering=self.steering_state(db,oid)
+            holds=steering["holds"]
+            memo={}
+            rows=[{**t,"readiness":readiness(t,tasks,holds,memo),
+                "review_revision":holds.get(t["key"]),
+                "blocked_by":[d for d in t["depends_on"] if not effective_acceptance(d,tasks,holds,memo)]}
                 for t in tasks.values()]
             rows.sort(key=lambda t:(-t["priority"],t["created_revision"],t["key"]))
             ready=[t["key"] for t in rows if t["readiness"]=="ready"]
-            return dict(objective=o,revision=rev,tasks=rows,
+            return dict(objective=o,revision=rev,tasks=rows,steering=steering,
                 next_candidate=ready[0] if ready and o["scope_current"] else None,
                 execution_authorized=False)
 
@@ -209,8 +249,10 @@ def command(graph,verb,arg,*,owner,policy,message_id):
         v=graph.history(oid,before=number(words[1]) if len(words)==2 else None,**args)
         lines=["Plan history (owner metadata)"]
         for item in v["items"]:
-            lines.append(f'Revision {item["revision"]} · '+", ".join(
-                o["op"]+":"+o["key"] for o in item["patch"]["ops"]))
+            p=item["patch"]
+            lines.append(f'Revision {item["revision"]} · '+(
+                "steering:"+p["steering_event"] if "steering_event" in p else ", ".join(
+                o["op"]+":"+o["key"] for o in p["ops"])))
         if v["next_before"] is not None:
             lines.append("Next before: "+str(v["next_before"]))
         return "\n".join(lines)
@@ -229,6 +271,7 @@ def command(graph,verb,arg,*,owner,policy,message_id):
     rows=v["tasks"]
     lines=[f'Plan revision {v["revision"]} · tasks {len(rows)}',
         "Scope: "+("configured" if v["objective"]["scope_current"] else "changed"),
+        "Steering revision: "+str(v["steering"]["revision"]),
         "Next candidate (not dispatched): "+(v["next_candidate"] or "-")]
     lines.extend(f'{t["key"]} · {t["readiness"]} · {t["priority"]} · {t["title"]}'
         for t in rows[offset:offset+PAGE])

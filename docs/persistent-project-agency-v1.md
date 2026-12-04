@@ -220,6 +220,47 @@ P01–P07 cover replay, exact revision admission, human intent fences,
 malformed/terminal/cyclic patches, recovery, no-change, owner/identity and
 Host serialization/stop. NA-09.4 owns live steering and applied direction.
 
+## NA-09.4a — Objective Steering & Selective Review Holds
+
+Opt in with `PROJECT_STEERING=on`, task graph and intent inbox. An explicit
+owner command applies a previously owner-classified requirement, direction,
+prohibition, preference or assignment to one objective in the same project.
+Model classification alone is insufficient. No modification of the original
+objective or mission grant. Both exact graph and steering revisions are required.
+Select existing task keys or all current non-cancelled tasks with `*`.
+The Host derives transitive dependants; unrelated objectives are untouched.
+No automatic semantic impact analysis yet; owner target selection is a
+bootstrap contract. A maximum of 32 applied intentions per objective is
+retained in the active planning context; exceeding it is rejected, not truncated.
+No supersession of applied requirements yet.
+
+Applied intent, holds, graph revision marker and owner source receipt commit
+atomically. Historical accepted/cancelled task state is preserved; a hold
+changes effective readiness to review_required. A held accepted prerequisite
+no longer satisfies its dependants, including new ones. Owner review clears
+one exact hold against current graph and steering revisions; it does not prove
+tests or new execution. Review of downstream tasks does not bypass upstream
+holds. Existing holds survive disabling the steering feature while the graph
+remains enabled. Graph/intent/planning read models show applied steering.
+Planning claims include the applied direction and holds, and steering bumps
+the objective graph revision, rejecting stale owner/model patches. Revising
+an open task does not clear holds. Unrelated objectives can continue.
+
+```
+/project@BOT steer OBJECTIVE_ID INTENT_ID GRAPH_REV STEER_REV | task-a,task-b
+/project@BOT steering OBJECTIVE_ID
+/project@BOT review-task OBJECTIVE_ID TASK_KEY GRAPH_REV STEER_REV | reason
+```
+
+This is task metadata only. No cancellation of in-flight CWA, modification
+of MissionStore, execution authority, project pause, shared commitment
+revision or dispatch fence yet. Do not treat a hold as proof that an active
+mission has stopped. NA-09.4b must connect exact mission bindings to a safe
+execution admission boundary before enabling continuous project activity.
+The existing /project cursor caveat remains. S01–S07 cover selective holds,
+restart, transitive readiness, replan/acceptance, scope, stale planning,
+classification, all-target mode and Host control.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

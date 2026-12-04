@@ -102,12 +102,17 @@ class IntentInbox:
         p=self.kernel.project(db,row[0],owner,policy)
         attempt=db.execute("SELECT state,decision FROM project_intent_cognition WHERE intent_id=?",(iid,)).fetchone()
         proposal=json.loads(attempt[1]) if attempt and attempt[0]=="observed" else None
+        applications=[]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_steering_events'").fetchone():
+            applications=[dict(objective_id=o,revision=r) for o,r in db.execute(
+                "SELECT objective_id,revision FROM project_steering_events WHERE intent_id=? AND kind='apply' ORDER BY objective_id",(iid,))]
         return dict(id=iid,project_id=p["id"],alias=p["alias"],scope_current=p["scope_current"],
             body=row[1],raw=row[2],message_id=row[3],update_id=row[4],received_at=row[5],
             state="classified" if row[8] is not None else "proposed" if proposal else "received",
             interpretation=None if row[8] is None else dict(kind=row[6],summary=row[7],
                 source_seq=row[8],source="owner"),
-            model_proposal=proposal,cognition_state=attempt[0] if attempt else "not_claimed",applied=False)
+            model_proposal=proposal,cognition_state=attempt[0] if attempt else "not_claimed",
+            applied=bool(applications),applications=applications)
 
     def show(self,iid,*,owner,policy):
         self.kernel.scope(owner,policy)
@@ -157,7 +162,8 @@ def command(inbox,raw,*,owner,policy,message_id,update_id):
             +"Cognition: "+v["cognition_state"]+"\n"
             +(c["kind"]+" · "+c["summary"]+" (owner)\n" if c else "")
             +(p["kind"]+" · "+p["summary"]+" (model proposal, advisory)\n" if p else "")
-            +"Not applied; no execution\n"+v["body"][:1600])
+            +("Applied to "+str(len(v["applications"]))+" objective(s); no execution\n" if v["applied"]
+              else "Not applied; no execution\n")+v["body"][:1600])
     if words and words[0]=="classify" and sep and len(words)==3:
         iid=inbox.classify(words[1],words[2],tail,**source)
         return "Interpretation recorded · "+iid+" · not applied; no execution"
