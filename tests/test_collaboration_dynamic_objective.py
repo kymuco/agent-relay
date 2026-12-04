@@ -155,7 +155,11 @@ class ObjectiveTests(unittest.TestCase):
         self.assertIsNone(self.b.neg.reserve(self.gen,self.owners,verified={(99,2)}))
         self.assertEqual(len(self.remote.posts),3)
         with closing(self.b.store.connect()) as db:
-            self.assertEqual(db.execute("SELECT state FROM dynamic_outbox").fetchone(),("discarded",))
+            self.assertEqual(db.execute("""SELECT o.state FROM dynamic_outbox o
+                JOIN dynamic_turns t ON t.id=o.turn_id
+                WHERE t.objective_id=? AND t.trigger=?""",
+                (self.m["id"],"objective:"+aid)).fetchall(),[("discarded",)])
+            self.assertEqual(db.execute("SELECT count(*) FROM dynamic_outbox WHERE state='sent'").fetchone(),(1,))
 
 
 
