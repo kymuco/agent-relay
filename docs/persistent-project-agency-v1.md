@@ -1101,6 +1101,40 @@ outbox and are not migrated here. Irreducibly ambiguous submissions,
 late events after expiry, and expired obligations are not automatically
 resolved. No new wire schema, remote idempotency guarantee or live test.
 
+## NA-09.7e3 — Expired Commitment Recovery
+
+A deadline is a local authority boundary, not an agreement or evidence
+of a completed result. The original graph and event identities remain
+unchanged. Expired unresolved offers/accepts/release requests appear as
+explicit local observations in negotiation and owner status. An accepted
+or release-requested commitment continues to hold conflicting paths
+until the existing authenticated bilateral release handshake completes.
+
+Within a still-live original objective, only the existing decline,
+release_request and release_ack transitions may be admitted after a
+commitment deadline. They retain the exact actor, causal predecessor,
+route, event budget and receipt checks. New accept, report and result
+acknowledgement after the deadline remain denied. No unilateral release,
+automatic supersession, grant renewal or peer impersonation. One
+expiry-triggered cognitive turn per exact observed event may consider
+advertised cleanup actions under the existing negotiation budget;
+no periodic wake or new worker. Other non-overlapping commitments retain
+their existing admission rules.
+
+Expired unresolved commitments may enter a quiescent local assessment
+checkpoint if exact current receipts/routes and the existing no-inflight
+conditions hold. A stable deadline fact is not positive evidence and
+forbids stop_candidate, while wait/continue/stop_unresolved remain
+advisory. No duplicate assessment budget or completion path.
+
+C10–C11, O10–O11 and G13–G14 exercise late cleanup, expiry assessment,
+scope, path fences, no completion and one-shot wake. This is a semantic
+extension of the existing wire format: older peers may reject cleanup
+after a task deadline. No historical admission of previously unseen
+expired offers/accepts, no late admission after parent expiry, no remote
+cancellation, no resolution of ambiguous external submissions or
+cross-objective ownership recovery. Live interoperability is pending.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

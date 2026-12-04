@@ -96,7 +96,9 @@ class GitHubNegotiation:
                     if priority:
                         lines.append(f"Priority · {priority[0]} · score {priority[1]}")
                 for c in v["commitments"]:
-                    lines.append(f"{c['id']} · {c['offer']['performer']} · {c['offer']['mode']} · {c['state']}")
+                    lines.append(f"{c['id']} · {c['offer']['performer']} · {c['offer']['mode']} · {c['state']}"
+                        + (" · expired unresolved (not released)" if c["expired_unresolved"] else
+                           " · deadline elapsed" if c["expired"] else ""))
                 from collaboration_dynamic_review import projection
                 for review in projection(db,oid):
                     assessment=review["assessment"] or {}

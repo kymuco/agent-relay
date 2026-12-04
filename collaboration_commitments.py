@@ -22,6 +22,13 @@ MAX_EVENTS=128
 MAX_BYTES=16384
 MODES=("analysis","review","development")
 KINDS=("offer","accept","decline","report","acknowledge","release_request","release_ack")
+# Cleanup narrows authority; it cannot establish work or a result.
+EXPIRY_CLEANUP=("decline","release_request","release_ack")
+UNRESOLVED=("offered","accepted","release_requested")
+
+
+def expired_unresolved(c,now):
+    return c["state"] in UNRESOLVED and now>=c["offer"]["deadline"]
 
 
 def require(ok,code):
@@ -245,7 +252,8 @@ class CommitmentLedger:
             require(cur is not None and cur["last_event_id"]==e["previous"],"dynamic_causal_mismatch")
             performer,proposer=cur["offer"]["performer"],cur["proposer"]
             state=cur["state"]
-            require(now<cur["offer"]["deadline"],"dynamic_task_deadline")
+            require(now<cur["offer"]["deadline"] or kind in EXPIRY_CLEANUP,
+                    "dynamic_task_deadline")
             transitions={
                 ("offered","accept"):(performer,"accepted"),
                 ("offered","decline"):(performer,"declined"),
@@ -309,6 +317,7 @@ class CommitmentLedger:
             ready=live and now<task["deadline"] and c["state"]=="accepted" and not waiting and not conflicts
             result.append({**c,"dependency_wait":waiting,"path_conflicts":sorted(conflicts),
                            "candidate_ready":ready,"expired":now>=task["deadline"],
+                           "expired_unresolved":expired_unresolved(c,now),
                            "execution_authorized":False,"semantic_certification":False})
         return dict(objective_id=oid,objective_sha256=manifest_digest(m),authority_live=live,
                     commitments=result,budget=dict(commitments_used=len(graph),commitments_limit=m["max_commitments"],

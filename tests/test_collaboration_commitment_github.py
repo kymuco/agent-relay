@@ -252,3 +252,52 @@ class GitHubNegotiationTests(unittest.TestCase):
         with closing(self.a.store.connect()) as db:
             self.assertEqual(db.execute("SELECT used FROM dynamic_negotiation").fetchone(),(1,))
         self.assertEqual(self.remote.posts,[])
+
+
+    def test_g13_expired_accepted_commitment_cleanup_after_peer_returns(self):
+        self.tick(self.a,self.offer)
+        self.tick(self.a)
+        self.tick(self.b,self.accept)
+        self.tick(self.b)
+        self.tick(self.a,{"action":"wait"})
+        self.now=1900
+        self.b=self.node("silverwolf")
+        def cleanup(data):
+            self.assertEqual(len(data["expired_unresolved"]),1)
+            action=data["actions"][0]
+            self.assertEqual(action["kinds"],["release_request"])
+            return dict(action="release_request",number=action["number"],text="Cannot proceed",
+                commitment_id=action["commitment_id"],payload={"reason":"Deadline elapsed"})
+        self.assertTrue(self.tick(self.b,cleanup))
+        self.assertTrue(self.tick(self.b))
+        def acknowledge(data):
+            action=data["actions"][0]
+            self.assertEqual(action["kinds"],["release_ack"])
+            return dict(action="release_ack",number=action["number"],text="Agreed release",
+                commitment_id=action["commitment_id"],payload={})
+        self.assertTrue(self.tick(self.a,acknowledge))
+        # Parent deadline is 2000, and fixture ticks add 31 seconds;
+        # use a same-time permitted scan/reservation for the final receipt.
+        self.a.next_poll=0
+        self.now=1993
+        self.assertTrue(self.a.tick(self.control,object(),lambda *a,**k:self.fail("unexpected model"),
+            generation=self.gen,owners=self.owners,permitted=lambda:True))
+        self.assertEqual(self.view(self.a)["commitments"][0]["state"],"released")
+        self.b.scan(self.control,generation=self.gen,owners=self.owners,permitted=lambda:True)
+        self.assertEqual(self.view(self.a),self.view(self.b))
+        self.assertEqual(len(self.remote.posts),4)
+
+    def test_g14_expiry_wake_is_one_shot_without_new_peer_event(self):
+        self.tick(self.a,self.offer)
+        self.tick(self.a)
+        self.tick(self.b,self.accept)
+        self.tick(self.b)
+        self.now=1900
+        def wait(data):
+            self.assertEqual(data["actions"][0]["kinds"],["release_request"])
+            return {"action":"wait"}
+        self.assertTrue(self.tick(self.b,wait))
+        self.assertFalse(self.tick(self.b))
+        with closing(self.b.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM dynamic_turns WHERE trigger LIKE 'expiry:%'").fetchone(),(1,))
+        self.assertEqual(len(self.remote.posts),2)

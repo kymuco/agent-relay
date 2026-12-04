@@ -161,6 +161,27 @@ class ObjectiveTests(unittest.TestCase):
                 (self.m["id"],"objective:"+aid)).fetchall(),[("discarded",)])
             self.assertEqual(db.execute("SELECT count(*) FROM dynamic_outbox WHERE state='sent'").fetchone(),(1,))
 
+    def test_o10_expired_unresolved_is_assessable_without_completion(self):
+        self.setup_bridge()
+        self.accepted()
+        # The peer must have observed the acceptance while it was live.
+        self.assertTrue(self.tick(self.b,{"action":"wait"}))
+        self.enable_assessment(self.b)
+        self.now=1900
+        def assess(data):
+            v=data["checkpoint"]
+            fact=next(f for f in v["facts"] if f["kind"]=="local_deadline_observation")
+            self.assertEqual(fact["state"],"accepted")
+            self.assertFalse(fact["release_observed"])
+            self.assertFalse(fact["execution_authorized"])
+            return self.evaluate(data,"stop_unresolved")
+        self.assertTrue(self.assess_tick(assess))
+        self.assertEqual(decode(self.records()[0][2])["recommendation"],"stop_unresolved")
+        self.assertFalse(self.view(self.b)["objective_completed"])
+        self.assertEqual(self.view(self.b)["commitments"][0]["state"],"accepted")
+        self.assertEqual(len(self.remote.posts),2)
+        self.assertFalse(self.assess_tick())
+
 
 
 class AssessmentContractTests(unittest.TestCase):
@@ -183,5 +204,15 @@ class AssessmentContractTests(unittest.TestCase):
         self.assertEqual(parse(json.dumps(d),v),d)
         v["reported_heads"].append("b"*40)
         d["checkpoint_sha256"]=manifest_digest(v)
+        with self.assertRaisesRegex(ProtocolError,"objective_stop_unsupported"):
+            parse(json.dumps(d),v)
+
+
+    def test_o11_expiry_cannot_be_stop_candidate_even_with_positive_result(self):
+        v=dict(manifest={"criteria":["Correctness"]},reported_heads=["a"*40],
+               facts=[dict(id="n",kind="local_native_observation",report_matches=True),
+                      dict(id="x",kind="local_deadline_observation")])
+        d=dict(checkpoint_sha256=manifest_digest(v),criteria=[dict(index=0,status="supported",
+               reason="Local result",references=["n"])],recommendation="stop_candidate",summary="Candidate")
         with self.assertRaisesRegex(ProtocolError,"objective_stop_unsupported"):
             parse(json.dumps(d),v)

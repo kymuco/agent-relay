@@ -182,7 +182,15 @@ class ReportingTests(unittest.TestCase):
     def test_r08_expired_commitment_retains_result_without_publication(self):
         self.expire()
         self.now=1900
-        self.assertFalse(self.report_tick())
+        # Expiry still forbids the native report, but a bounded cleanup
+        # negotiation can consider release without claiming completion.
+        verified=self.a.scan(self.control,generation=self.gen,owners=self.owners,
+            permitted=lambda:True)
+        self.assertFalse(self.bridge.queue_report(self.gen,self.owners,verified))
+        def wait(data):
+            self.assertEqual(data["actions"][0]["kinds"],["release_request"])
+            return {"action":"wait"}
+        self.assertTrue(self.tick(self.a,wait))
         self.assertIsNone(self.report_state())
         self.assertEqual(decode(self.rows()[0][2])["status"],"expired")
         self.assertEqual(len(self.remote.posts),2)

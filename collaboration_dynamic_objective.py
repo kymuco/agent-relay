@@ -2,7 +2,7 @@
 from contextlib import closing
 
 from collaboration_protocol import encode,decode,manifest_digest,bounded,ProtocolError,new_id
-from collaboration_commitments import require
+from collaboration_commitments import require,expired_unresolved
 from collaboration_dynamic_chain import exists,receipt_event,proof_for
 from collaboration_dynamic_review import projection as reviews
 
@@ -20,7 +20,8 @@ def checkpoint(neg,db,scope,*,ignore_claimed_turn=False,ignore_completion=False)
     m=scope["manifest"]
     oid=m["id"]
     graph=neg.ledger._graph(db,oid)
-    if not graph or any(c["state"] not in TERMINAL for c in graph.values()):
+    now=int(neg.ledger.clock())
+    if not graph or any(c["state"] not in TERMINAL and not expired_unresolved(c,now) for c in graph.values()):
         return None
     for (eid,) in db.execute("SELECT id FROM dynamic_outbox WHERE objective_id=? AND state IN ('queued','claimed')",(oid,)):
         if not (ignore_completion and exists(db,"dynamic_completion_intents") and db.execute(
@@ -39,7 +40,8 @@ def checkpoint(neg,db,scope,*,ignore_claimed_turn=False,ignore_completion=False)
     for cid,c in sorted(graph.items()):
         state=c["state"]
         eid=c["last_event_id"]
-        kind={"reported":"report","acknowledged":"acknowledge","declined":"decline","released":"release_ack"}[state]
+        kind={"reported":"report","acknowledged":"acknowledge","declined":"decline","released":"release_ack",
+              "offered":"offer","accepted":"accept","release_requested":"release_request"}[state]
         observed=receipt_event(db,m,cid,eid,kind)
         if not observed or observed[1] not in scope["routes"] or observed[2]!=neg.ledger.accounts.get(observed[0]["actor"]):
             return None
@@ -47,6 +49,10 @@ def checkpoint(neg,db,scope,*,ignore_claimed_turn=False,ignore_completion=False)
         facts.append(dict(id="event:"+eid,kind="authenticated_event",commitment_id=cid,
                           event_kind=kind,actor=observed[0]["actor"],state=state,
                           number=observed[1]))
+        if expired_unresolved(c,now):
+            facts.append(dict(id="expiry:"+eid,kind="local_deadline_observation",commitment_id=cid,
+                deadline=c["offer"]["deadline"],state=state,release_observed=False,
+                execution_authorized=False,semantic_certification=False))
         p=c.get("report")
         if p:
             facts.append(dict(id="report:"+cid,kind="attributed_report",commitment_id=cid,
@@ -127,7 +133,8 @@ def parse(text,v):
     if d["recommendation"]=="stop_candidate":
         # Conservative first slice: multiple uncomposed results cannot be
         # declared sufficient. Still only an advisory recommendation.
-        require(all(c["status"]=="supported" for c in d["criteria"])
+        require(not any(f["kind"]=="local_deadline_observation" for f in v["facts"])
+                and all(c["status"]=="supported" for c in d["criteria"])
                 and len(v["reported_heads"])==1
                 and any(f["kind"]=="local_verified_dependency_observation" or
                         (f["kind"]=="local_native_observation" and f["report_matches"]) for f in v["facts"]),
@@ -202,6 +209,8 @@ class ObjectiveAssessment:
             "Indices 0..N-1, status supported, partial, unsatisfied, unknown. Use unknown for insufficient evidence. "
             "Recommendations continue (concrete useful next work), wait (missing evidence), stop_unresolved (no useful next work), "
             "stop_candidate (all criteria supported on a single reported HEAD with native/CI observation, still advisory). "
+            "A local_deadline_observation is an unresolved obligation, not evidence of completion or agreed release. "
+            "Do not recommend stop_candidate with an expired unresolved obligation. "
             "Do not invent new work merely to continue. Do not disclose private data. Data JSON:\n"
             +encode(dict(checkpoint=q["checkpoint"],checkpoint_sha256=q["checkpoint_sha256"])).decode("utf-8"))
         try:

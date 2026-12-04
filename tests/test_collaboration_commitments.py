@@ -212,3 +212,48 @@ class DynamicCommitmentTests(unittest.TestCase):
         self.assertFalse(self.apply(r))
         self.assertEqual(self.view()["budget"]["events_used"],3)
         self.assertEqual(self.item(e)["state"],"reported")
+
+
+    def test_c10_expired_obligation_requires_bilateral_cleanup(self):
+        a=self.offer(mode="development",paths=["a.py"])
+        self.both(a)
+        aa=self.next(a,"wolfie","accept")
+        self.both(aa)
+        b=self.offer("wolfie","ragna","development",["a.py"])
+        b=event(self.m,b["commitment_id"],b["actor"],"offer",payload={**b["payload"],"deadline":1990})
+        self.both(b)
+        self.both(self.next(b,"ragna","accept"))
+        self.now=1900
+        self.assertTrue(self.item(a)["expired_unresolved"])
+        self.assertEqual(self.item(a)["state"],"accepted")
+        self.assertFalse(self.item(b)["candidate_ready"])
+        self.assertEqual(self.item(b)["path_conflicts"],[a["commitment_id"]])
+        with self.assertRaisesRegex(ProtocolError,"dynamic_task_deadline"):
+            self.apply(self.next(aa,"wolfie","report",dict(status="completed",summary="Late",
+                head_sha="a"*40,evidence_sha256="b"*64)))
+        with self.assertRaisesRegex(ProtocolError,"dynamic_transition_denied"):
+            self.apply(self.next(aa,"ragna","release_request",dict(reason="Peer unavailable")))
+        r=self.next(aa,"wolfie","release_request",dict(reason="Deadline elapsed"))
+        self.both(r)
+        self.assertFalse(self.item(b)["candidate_ready"])
+        self.both(self.next(r,"ragna","release_ack"))
+        self.assertEqual(self.item(a)["state"],"released")
+        self.assertFalse(self.item(a)["expired_unresolved"])
+        self.assertTrue(self.item(b)["candidate_ready"])
+        self.assertEqual(self.view(),self.view(self.b))
+        self.assertFalse(self.view()["objective_completed"])
+
+    def test_c11_expired_offer_decline_only_and_parent_deadline(self):
+        e=self.offer()
+        self.both(e)
+        self.now=1900
+        with self.assertRaisesRegex(ProtocolError,"dynamic_task_deadline"):
+            self.apply(self.next(e,"wolfie","accept"))
+        self.both(self.next(e,"wolfie","decline",dict(reason="Expired")))
+        self.assertEqual(self.item(e)["state"],"declined")
+        self.now=1899
+        f=self.offer()
+        self.both(f)
+        self.now=2000
+        with self.assertRaisesRegex(ProtocolError,"dynamic_grant_not_live"):
+            self.apply(self.next(f,"wolfie","decline",dict(reason="Expired")))
