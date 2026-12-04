@@ -136,6 +136,8 @@ class AgencyStore:
             self._objective(db,row[1],owner,policy)
             db.execute("""UPDATE project_agency_grants SET revoked_at=?,revoked_message_id=?
                 WHERE id=? AND revoked_at IS NULL""",(now,message_id,gid))
+            from project_mission_fence import invalidate
+            invalidate(db,now)
             return gid
         return self.kernel.change(owner,policy,message_id,"agency_revoked",dict(grant_id=gid),apply)
 
@@ -203,7 +205,7 @@ def command(agency,verb,arg,*,owner,policy,message_id):
     if verb=="agency-revoke":
         require(len(words)==1,"agency_syntax")
         agency.revoke(words[0],message_id=message_id,**args)
-        return "Activity allowance revoked · no further budget reservations"
+        return "Activity allowance revoked · no further reservations; bound native mission invalidated if active"
     require(len(words) in (1,2),"agency_syntax")
     before=number(words[1]) if len(words)==2 else None
     if verb=="agency-show":

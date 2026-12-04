@@ -852,6 +852,10 @@ class AgentRelay:
         if self.project_agency is not None:
             from project_opportunities import OpportunityDiscovery
             self.project_opportunities = OpportunityDiscovery(self.project_agency,self.project_planning)
+        self.project_agency_admission = None
+        if self.project_opportunities is not None:
+            from project_agency_admission import AgencyAdmission
+            self.project_agency_admission = AgencyAdmission(self.project_opportunities,self.missions)
         self.mission_cognition = (MissionCognition(mission_client, registry, self._cwa_send,
                                                    agent_name=self.agent_name,
                                                     goal_attachment=config.mission_goal_attachment)
@@ -1976,7 +1980,8 @@ class AgentRelay:
                              shared_integration_enabled=self.config.collaboration_shared_integration is True,
                              shared_revision_enabled=self.config.collaboration_shared_revision is True,
                              semantic_repair_enabled=getattr(self.config,'mission_self_correction',False) is True,
-                             dynamic_origins=dynamic_origins)
+                             dynamic_origins=dynamic_origins,
+                             project_agency_enabled=getattr(self.config,"project_agency_enabled",False) is True)
 
     def _consume_project_intent(self,update,*,acknowledge=True):
         """Explicit project intent receipt before cursor; never dispatches a model.
@@ -2065,6 +2070,12 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
+                    if verb=="agency-admit":
+                        admission=getattr(self,"project_agency_admission",None)
+                        if admission is None:
+                            return "Project Agency Admission отключён."
+                        from project_agency_admission import command as admission_command
+                        return admission_command(admission,arg,owner=owner,policy=policy)
                     if verb=="opportunities":
                         discovery=getattr(self,"project_opportunities",None)
                         if discovery is None:
@@ -2127,7 +2138,7 @@ class AgentRelay:
                     if verb=="help" and getattr(self,"project_consolidation",None) is not None:
                         reply+="\nconsolidate PROJECT_ID MINUTES COUNT\nconsolidate-stop PROJECT_ID\nconsolidation PROJECT_ID\nconsolidation-show PROJECT_ID ATTEMPT_ID"
                     if verb=="help" and getattr(self,"project_agency",None) is not None:
-                        reply+="\nagency-start OBJECTIVE_ID MINUTES PLANS MISSIONS\nagency-revoke GRANT_ID\nagency OBJECTIVE_ID\nagency-show GRANT_ID [before]\nopportunities GRANT_ID"
+                        reply+="\nagency-start OBJECTIVE_ID MINUTES PLANS MISSIONS\nagency-revoke GRANT_ID\nagency OBJECTIVE_ID\nagency-show GRANT_ID [before]\nopportunities GRANT_ID\nagency-admit GRANT_ID OPPORTUNITY_SHA CONTEXT_SHA"
                     return reply
                 if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show","opportunities"):
                     reply=run()

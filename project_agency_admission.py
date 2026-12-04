@@ -1,0 +1,140 @@
+"""NA-09.6c1: atomic task mission admission with parent authority.
+
+No scheduler invokes admission automatically in this slice. Owner preview
+and exact candidate admission are the bootstrap interface.
+"""
+import json
+import time
+from project_kernel import ident,require
+from project_agency import HEX64,MISSION_LIMITS
+from project_mission_fence import fingerprint,exists
+from project_intent_cognition import digest
+
+
+def _parent(db,origin):
+    if not exists(db,"project_agency_grants") or not exists(db,"project_agency_debits"):
+        return None
+    row=db.execute("""SELECT g.body,g.revoked_at,d.seq,d.kind,d.opportunity,d.objective_id,
+        d.created_at FROM project_agency_grants g JOIN project_agency_debits d ON d.grant_id=g.id
+        WHERE g.id=? AND d.id=?""",(origin.get("grant_id"),origin.get("debit_id"))).fetchone()
+    if not row:
+        return None
+    g=json.loads(row[0])
+    if (digest(g)!=origin.get("grant_sha256") or g["id"]!=origin.get("grant_id")
+            or row[3]!="mission" or row[4]!=origin.get("opportunity")
+            or row[5]!=g["objective"]["id"] or row[5]!=origin.get("objective_id")):
+        return None
+    return g,row
+
+
+def parent_reason(db,grant,now=None):
+    origin=grant.get("agency_origin")
+    if not isinstance(origin,dict):
+        return "agency_parent_missing"
+    parent=_parent(db,origin)
+    if parent is None:
+        return "agency_parent_missing"
+    g,r=parent
+    now=int(time.time()) if now is None else now
+    if r[1] is not None:
+        return "agency_parent_revoked"
+    if not g["created_at"]<=now<g["expires_at"]:
+        return "agency_parent_deadline"
+    if (grant["agent_id"]!=g["agent_id"] or grant["owner_user_id"]!=g["owner"]
+            or grant["chat_id"]!=g["chat"] or grant["generation"]!=g["generation"]
+            or grant["project"]!=g["project"]["alias"] or grant["repository"]!=g["project"]["repository"]
+            or grant["expires_at"]>g["expires_at"] or grant["created_at"]<r[6]
+            or grant["message_id"]!=(3<<61)+r[2]
+            or grant["max_tasks"]!=1 or grant["max_worker_turns"]!=1 or grant["max_decisions"]!=12
+            or grant["expires_at"]-grant["created_at"]>30*60
+            or grant["merge_allowed"] is not False or grant["peer_delegation_allowed"] is not False):
+        return "agency_parent_scope"
+    if not exists(db,"project_task_mission_bindings"):
+        return "agency_binding_missing"
+    b=db.execute("""SELECT objective_id,task_key,fingerprint FROM project_task_mission_bindings
+        WHERE mission_id=?""",(grant["mission_id"],)).fetchone()
+    if b!=(origin.get("objective_id"),origin.get("task_key"),origin.get("fingerprint")):
+        return "agency_binding_missing"
+    return None
+
+
+def validate_creation(db,origin,request,owner,policy,now,agent_id):
+    """Only the same transaction's exact fresh debit may mint a child."""
+    parent=_parent(db,origin)
+    require(parent is not None,"agency_parent_missing")
+    g,r=parent
+    require(r[1] is None and g["created_at"]<=r[6]<=now<g["expires_at"]
+        and now+request.minutes*60<=g["expires_at"] and request.minutes<=MISSION_LIMITS["max_minutes"]
+        and g["owner"]==owner and g["chat"]==policy.chat_id and g["generation"]==policy.generation
+        and g["agent_id"]==agent_id and request.project==g["project"]["alias"]
+        and policy.projects.get(request.project)==g["project"]["repository"],"agency_parent_scope")
+    require(not db.execute("""SELECT 1 FROM missions WHERE json_extract(grant_body,'$.agency_origin.debit_id')=?""",
+        (origin["debit_id"],)).fetchone(),"agency_debit_used")
+    from project_task_graph import TaskGraph
+    rev,tasks=TaskGraph._load(db,origin["objective_id"])
+    t=tasks.get(origin["task_key"])
+    require(t is not None and rev==origin["graph_revision"]
+        and fingerprint(db,origin["objective_id"],origin["task_key"])==origin["fingerprint"]
+        and t["description"]==request.goal and tuple(t["criteria"])==request.criteria,
+        "agency_task_contract")
+    expected=digest(dict(schema="project.mission.opportunity.v1",objective_id=origin["objective_id"],
+        task_key=origin["task_key"],fingerprint=origin["fingerprint"]))
+    require(expected==origin["opportunity"],"agency_opportunity")
+    require(0<r[2]<(1<<61),"agency_source_capacity")
+    # Separate namespace from human (<2^62) and ordinary shared origins.
+    return (3<<61)+r[2]
+
+
+class AgencyAdmission:
+    def __init__(self,discovery,missions):
+        self.discovery=discovery
+        self.agency=discovery.agency
+        self.kernel=self.agency.kernel
+        self.missions=missions
+        require(missions.journal.path==self.kernel.journal.path
+            and missions.journal.agent_id==self.kernel.journal.agent_id,"agency_journal_mismatch")
+
+    def admit(self,gid,opportunity,context_sha,*,owner,policy):
+        from mission_state import MissionRequest
+        self.kernel.scope(owner,policy)
+        require(policy.project_agency_enabled and policy.execution_enabled,"agency_execution_disabled")
+        require(isinstance(opportunity,str) and HEX64.fullmatch(opportunity)
+            and isinstance(context_sha,str) and HEX64.fullmatch(context_sha),"agency_digest")
+        with self.kernel.transaction(write=True) as db:
+            row=self.agency._row(db,ident(gid))
+            require(row is not None and row[2:4]==(owner,policy.chat_id),"agency_not_found")
+            now=int(self.missions.clock())
+            self.missions._refresh(db,policy,now)
+            v=self.discovery.evaluate(db,gid,policy,now=now)
+            c=v["candidate"]
+            require(c is not None and c["kind"]=="mission" and c["opportunity"]==opportunity
+                and c["context_sha256"]==context_sha,"agency_candidate_stale")
+            g=json.loads(row[4])
+            debit=self.agency.reserve(db,gid,"mission",opportunity,policy,now=now)
+            require(debit is not None,"agency_debit_denied")
+            oid=v["objective_id"]
+            rev,tasks=self.discovery.graph._load(db,oid)
+            t=tasks[c["task_key"]]
+            origin=dict(grant_id=gid,grant_sha256=digest(g),debit_id=debit["id"],
+                objective_id=oid,task_key=t["key"],fingerprint=c["fingerprint"],
+                graph_revision=rev,opportunity=opportunity,context_sha256=context_sha)
+            # Leave a one-second guard for the next clock read in create.
+            minutes=min(MISSION_LIMITS["max_minutes"],(g["expires_at"]-now-1)//60)
+            require(minutes>=1,"agency_deadline_too_close")
+            request=MissionRequest(g["project"]["alias"],minutes,12,1,1,t["description"],tuple(t["criteria"]))
+            m=self.missions.create(request,owner_user_id=owner,message_id=None,policy=policy,
+                arm_cognition=True,admission_preview=True,execution_grant=True,arm_review=True,
+                integration=True,autonomous=True,_agency_db=db,_agency_origin=origin)
+            mid=m["mission_id"]
+            db.execute("INSERT INTO project_mission_links VALUES (?,?,?)",(mid,oid,now))
+            db.execute("INSERT INTO project_task_mission_bindings VALUES (?,?,?,?,?)",
+                (mid,oid,t["key"],c["fingerprint"],rev))
+            require(parent_reason(db,m,int(self.missions.clock())) is None,"agency_parent_not_live")
+            return m
+
+
+def command(admission,arg,*,owner,policy):
+    words=arg.split()
+    require(len(words)==3,"agency_admission_syntax")
+    m=admission.admit(*words,owner=owner,policy=policy)
+    return "Native mission grant recorded · "+m["mission_id"]+" · task bound; execution not observed"

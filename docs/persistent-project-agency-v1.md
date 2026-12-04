@@ -483,6 +483,37 @@ signal, dedup, pause/scope/expiry, ordering/restart and Host no-effect.
 NA-09.6c must connect candidates to atomic admission and enforce parent
 grant at every native checkpoint before dispatch.
 
+## NA-09.6c1 — Atomic Task Mission Admission
+
+Explicit bootstrap command (existing PROJECT_AGENCY opt-in):
+`/project@BOT agency-admit GRANT_ID OPPORTUNITY_SHA CONTEXT_SHA`.
+Only owner, current generation, execution-enabled policy and exact
+read-only mission candidate are accepted. Recompute after native refresh
+inside the immediate transaction. A single transaction records debit,
+immutable native grant, objective link and exact task binding. Failure
+rolls all of them back. The internal source namespace is distinct from
+Telegram and ordinary shared origins. Parent grant digest and debit ID
+are embedded in the child; native grant scope is one task, one worker
+turn, 12 decisions, isolated integration branch, at most 30 minutes
+and before parent expiry. No automatic completion/evidence or semantic
+repair grant in this slice. Existing native cognition/dispatch may
+process an admitted mission; admission is not evidence of dispatch.
+
+Native refresh and existing worker checkpoints enforce parent identity,
+revocation, deadline, feature policy and exact task binding even after
+budget exhaustion. Revocation invalidates the active child in the same
+transaction. Child deadline invalidates rather than expiring into
+renewable/post-expiry lifecycle; late external effects cannot be undone.
+Existing project pause and graph invalidation continue to apply.
+Manual command admission is protected by control.admit; existing native
+slot and worker dispatch checks remain. No automatic scheduler invokes
+admission, no autonomous planning debit integration yet, no automatic
+task acceptance or result-driven replanning. To bootstrap use a mission-
+only allowance with a ready task (otherwise a fresh planning signal has
+precedence). Parent grant and mission limits are operational, not token
+or currency budgets. C01–C08 cover exact candidate, atomic rollback,
+scope, revoke, expiry, disabled policy, task fence and restart.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

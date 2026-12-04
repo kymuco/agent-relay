@@ -9,7 +9,7 @@ import json
 import re
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from typing import Mapping
 
@@ -69,6 +69,7 @@ class MissionPolicy:
     shared_revision_enabled: bool = False
     semantic_repair_enabled: bool = False
     dynamic_origins: frozenset[str] = frozenset()
+    project_agency_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -241,7 +242,9 @@ class MissionStore:
             reason = "owner_or_chat_changed"
         elif policy.projects.get(grant["project"]) != grant["repository"]:
             reason = "project_scope_changed"
-        elif (project_reason := project_mission_reason(db,grant)):
+        elif grant.get("agency_origin") and not policy.project_agency_enabled:
+            reason = "project_agency_disabled"
+        elif (project_reason := project_mission_reason(db,grant,now)):
             reason = project_reason
         elif grant.get("semantic_repair_policy") and not policy.semantic_repair_enabled:
             reason = "semantic_repair_disabled"
@@ -259,18 +262,39 @@ class MissionStore:
         elif now < (renewal[0] if renewal else grant["created_at"]):
             reason = "clock_moved_before_creation"
         elif now >= grant["expires_at"]:
-            status, reason = "expired", "deadline_reached"
+            status, reason = ("invalidated","agency_child_deadline") if grant.get("agency_origin") else ("expired","deadline_reached")
         if reason:
             db.execute("UPDATE missions SET status=?, ended_at=?, end_reason=? WHERE mission_id=?",
                        (status, now, reason, mission_id))
+
+    @contextmanager
+    def _creation_transaction(self, external_db):
+        if external_db is not None:
+            if not external_db.in_transaction:
+                raise MissionRejected("agency_transaction_required")
+            self.journal._check_identity(external_db)
+            yield external_db
+        else:
+            with closing(self.journal._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                self.journal._check_identity(db)
+                yield db
 
     def create(self, request: MissionRequest, *, owner_user_id: int, message_id: int,
                policy: MissionPolicy, arm_cognition: bool = False,
                admission_preview: bool = False, execution_grant: bool = False,
                arm_review: bool = False, integration: bool = False,
                format_recovery: bool = False, autonomous: bool = False,
-               auto_completion: bool = False, auto_evidence: bool = False, shared_origin=None) -> dict:
+               auto_completion: bool = False, auto_evidence: bool = False, shared_origin=None,
+               _agency_db=None, _agency_origin=None) -> dict:
         request.validate()
+        if (_agency_db is None)!=(_agency_origin is None):
+            raise MissionRejected("agency_transaction_required")
+        if _agency_origin is not None:
+            if (shared_origin is not None or message_id is not None or not policy.project_agency_enabled
+                    or not autonomous or not integration or auto_completion or auto_evidence
+                    or request.max_tasks!=1 or request.max_worker_turns!=1 or request.max_decisions!=12):
+                raise MissionRejected("agency_origin_denied")
         if type(auto_evidence) is not bool or (auto_evidence and not auto_completion):
             raise MissionRejected("evidence_requires_auto_completion")
         if type(auto_completion) is not bool or (auto_completion and not autonomous):
@@ -302,7 +326,7 @@ class MissionStore:
                     or ("base" in shared_origin and not dynamic and not policy.shared_integration_enabled)
                     or ("revision" in shared_origin and (not policy.shared_revision_enabled or request.max_tasks!=1 or request.max_worker_turns!=1))):
                 raise MissionRejected("shared_origin_denied")
-        elif type(message_id) is not int or not 0<message_id<(1<<62):
+        elif _agency_origin is None and (type(message_id) is not int or not 0<message_id<(1<<62)):
             raise MissionRejected("owner_not_allowed")
         if type(owner_user_id) is not int or owner_user_id not in policy.owners:
             raise MissionRejected("owner_not_allowed")
@@ -310,10 +334,11 @@ class MissionStore:
         if not repository:
             raise MissionRejected("project_not_allowed")
         now = int(self.clock())
-        with closing(self.journal._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            self.journal._check_identity(db)
+        with self._creation_transaction(_agency_db) as db:
             self._refresh(db, policy, now)
+            if _agency_origin is not None:
+                from project_agency_admission import validate_creation
+                message_id=validate_creation(db,_agency_origin,request,owner_user_id,policy,now,self.journal.agent_id)
             if project_mission_paused(db,owner_user_id,policy.chat_id,request.project,repository):
                 raise MissionRejected("project_mission_paused")
             if shared_origin is not None:
@@ -378,6 +403,8 @@ class MissionStore:
                 "execution_grant": execution_grant is True,
                 "format_recovery": format_recovery is True and arm_cognition is True,
             }
+            if _agency_origin is not None:
+                grant["agency_origin"]=_agency_origin
             if shared_origin is not None:
                 grant["shared_origin"]=shared_origin
                 db.execute("UPDATE mission_shared_origins SET mission_id=? WHERE origin=?",(grant["mission_id"],origin_key))

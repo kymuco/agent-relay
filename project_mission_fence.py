@@ -41,7 +41,12 @@ def fingerprint(db,oid,k):
     return hashlib.sha256(canonical(body).encode("utf-8")).hexdigest()
 
 
-def reason(db,grant):
+def reason(db,grant,now=None):
+    if grant.get("agency_origin"):
+        from project_agency_admission import parent_reason
+        why=parent_reason(db,grant,now)
+        if why:
+            return why
     if paused(db,grant["owner_user_id"],grant["chat_id"],grant["project"],grant["repository"]):
         return "project_mission_paused"
     if not exists(db,"project_task_mission_bindings"):
@@ -59,7 +64,7 @@ def invalidate(db,now):
         return
     row=db.execute("SELECT mission_id,grant_body FROM missions WHERE status='active'").fetchone()
     if row:
-        why=reason(db,json.loads(row[1]))
+        why=reason(db,json.loads(row[1]),now)
         if why:
             db.execute("""UPDATE missions SET status='invalidated',ended_at=?,end_reason=?
                 WHERE mission_id=? AND status='active'""",(now,why,row[0]))
