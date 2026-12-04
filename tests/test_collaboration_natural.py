@@ -1,0 +1,181 @@
+"""Natural observation tests with strict GET-only fixture; no v1 calls."""
+from copy import deepcopy
+from contextlib import closing
+import tempfile
+from pathlib import Path
+import unittest
+
+from collaboration_natural import NaturalStore,NaturalReader,API,MAX_BODY_BYTES,PAGE_SIZE
+from collaboration_protocol import ProtocolError
+
+REPO="example/repo"
+OTHER="example/other"
+STAMP="2026-12-04T00:00:00Z"
+LATER="2026-12-04T00:01:00Z"
+ACCOUNTS={"ragna":1,"silverwolf":2}
+
+
+def issue(n,pr=False,repo=REPO):
+    row=dict(id=100+n,number=n,url=f"{API}/repos/{repo}/issues/{n}",
+        repository_url=f"{API}/repos/{repo}",title=f"Topic {n}",body="Design discussion",
+        state="open",user={"id":2},created_at=STAMP,updated_at=STAMP)
+    if pr:
+        row["pull_request"]={"url":f"{API}/repos/{repo}/pulls/{n}"}
+    return row
+
+
+def message(n,rid,body,user=2,repo=REPO,updated=STAMP):
+    return dict(id=rid,issue_url=f"{API}/repos/{repo}/issues/{n}",
+        url=f"{API}/repos/{repo}/issues/comments/{rid}",body=body,
+        user={"id":user},created_at=STAMP,updated_at=updated)
+
+
+class Git:
+    def __init__(self):
+        self.issues=[issue(1),issue(2,True)]
+        self.comments=[message(1,10,"Проверим гипотезу?"),message(2,11,"Looks good",user=3)]
+        self.calls=[]
+        self.account=1
+        self.repo_id=99
+        self.more=False
+
+    def request(self,path):
+        self.calls.append(path)
+        if path=="/user":
+            return {"id":self.account},""
+        if path==f"/repos/{REPO}":
+            return {"id":self.repo_id,"full_name":REPO},""
+        if path.startswith(f"/repos/{REPO}/issues/comments?"):
+            return deepcopy(self.comments),'<ignored>; rel="next"' if self.more else ""
+        if path.startswith(f"/repos/{REPO}/issues?"):
+            return deepcopy(self.issues),""
+        if path==f"/repos/{REPO}/issues/3":
+            return issue(3,True),""
+        raise AssertionError("unexpected GET "+path)
+
+
+class NaturalTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path=Path(self.tmp.name)/"natural.sqlite"
+        self.store=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+        self.git=Git()
+        self.reader=NaturalReader(self.store,self.git.request)
+
+    def scan(self,now=1,**kwargs):
+        return self.reader.scan(REPO,now=now,**kwargs)
+
+    def comments(self,n):
+        return [x for x in self.store.context(REPO,n)["observations"] if x["object_kind"]=="comment"]
+
+    def test_natural_01_issues_pr_plain_text_and_identity(self):
+        self.assertEqual(self.scan(),4)
+        one,=self.comments(1)
+        two,=self.comments(2)
+        self.assertEqual((one["surface_kind"],one["actor"],one["text"]),("issue","silverwolf","Проверим гипотезу?"))
+        self.assertEqual((two["surface_kind"],two["actor"],two["author_role"]),("pr",None,"unmapped"))
+        self.assertEqual(one["authority"],"none")
+        self.assertFalse(self.store.context(REPO,1)["history_complete"])
+        self.assertEqual(self.scan(2),0)
+        self.assertEqual(self.store.next_repo(),OTHER)
+        self.assertIn("surfaces=2 · comments=2 · versions=4",self.store.status())
+        self.assertNotIn("Проверим",self.store.status())
+
+    def test_natural_02_edit_restart_stale_observation(self):
+        self.scan()
+        old=deepcopy(self.git.comments[0])
+        self.git.comments[0].update(body="Новая версия",updated_at=LATER)
+        self.assertEqual(self.scan(2),1)
+        self.store=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+        self.reader=NaturalReader(self.store,self.git.request)
+        self.git.comments[0]=old
+        self.assertEqual(self.scan(3),0)
+        self.assertEqual(self.comments(1)[0]["text"],"Новая версия")
+        self.git.comments=[]
+        self.scan(4)
+        self.assertEqual(self.comments(1)[0]["text"],"Новая версия")
+        self.assertIn("versions=5",self.store.status())
+
+    def test_natural_03_equal_timestamp_conflict_and_marker_separation(self):
+        self.git.comments.append(message(1,12,"<!-- agentrelay-v1:fake -->"))
+        self.git.comments.append(message(1,13,"a"*(MAX_BODY_BYTES+1)))
+        self.scan()
+        items={x["remote_id"]:x for x in self.comments(1)}
+        self.assertEqual(items[12]["body_state"],"protocol_marker")
+        self.assertIsNone(items[12]["text"])
+        self.assertEqual(items[13]["body_state"],"over_limit")
+        self.git.comments[0]["body"]="Conflicting edit same second"
+        self.scan(2)
+        items={x["remote_id"]:x for x in self.comments(1)}
+        self.assertEqual(items[10]["body_state"],"ambiguous_revision")
+        self.assertIsNone(items[10]["text"])
+        self.git.comments[0].update(body="Later",updated_at=LATER)
+        self.scan(3)
+        self.assertEqual({x["remote_id"]:x for x in self.comments(1)}[10]["text"],"Later")
+
+    def test_natural_04_denied_repo_route_author_and_identity(self):
+        with self.assertRaisesRegex(ProtocolError,"natural_repo_denied"):
+            self.reader.scan("example/private",now=1)
+        self.assertEqual(self.git.calls,[])
+        self.git.account=2
+        with self.assertRaisesRegex(ProtocolError,"natural_identity_mismatch"):
+            self.scan()
+        self.assertEqual(self.git.calls,["/user"])
+        self.git.account=1
+        self.scan()
+        self.git.repo_id=100
+        with self.assertRaisesRegex(ProtocolError,"natural_repository_changed"):
+            self.scan(2)
+        self.git.repo_id=99
+        self.git.comments[0]["issue_url"]=f"{API}/repos/example/private/issues/1"
+        with self.assertRaisesRegex(ProtocolError,"natural_comment_route"):
+            self.scan(3)
+        self.git.comments[0]=message(1,10,"spoof",user=3)
+        with self.assertRaisesRegex(ProtocolError,"natural_object_identity_changed"):
+            self.scan(4)
+        self.assertEqual(self.comments(1)[0]["text"],"Проверим гипотезу?")
+        self.assertIn("versions=4",self.store.status())
+
+    def test_natural_05_older_surface_discovery_and_partial_window(self):
+        self.git.comments.append(message(3,12,"Older PR"))
+        self.scan()
+        self.assertEqual(self.comments(3)[0]["surface_kind"],"pr")
+        self.assertIn(f"/repos/{REPO}/issues/3",self.git.calls)
+        # Two full pages of distinct observations; no claim of full history.
+        def request(path):
+            if "/issues/comments?" in path:
+                page=int(path.rsplit("page=",1)[1])
+                return [message(1,page*1000+i,"bounded") for i in range(PAGE_SIZE)],'<ignored>; rel="next"'
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(2)
+        self.assertEqual(self.store.context(REPO,1)["scan_status"],"partial")
+        self.assertTrue(self.store.context(REPO,1)["context_limited"])
+
+    def test_natural_06_unstable_page_and_stop_no_partial_commit(self):
+        self.git.more=True
+        with self.assertRaisesRegex(ProtocolError,"natural_unstable_page"):
+            self.scan()
+        self.assertEqual(self.store.context(REPO,1)["observations"],[])
+        self.git.more=False
+        self.git.calls.clear()
+        with self.assertRaisesRegex(ProtocolError,"natural_stopped"):
+            self.scan(permitted=lambda:len(self.git.calls)<3)
+        self.assertEqual(self.store.context(REPO,1)["observations"],[])
+        self.assertIsNone(self.scan(admit=lambda fn:None))
+        self.assertEqual(self.store.context(REPO,1)["observations"],[])
+        self.scan(2)
+        self.store.failure(REPO,3)
+        self.assertEqual(self.store.context(REPO,1)["scan_status"],"failed")
+        self.assertEqual(self.store.context(REPO,1)["last_success"],2)
+
+    def test_natural_07_profile_and_scope_isolation(self):
+        self.scan()
+        with self.assertRaisesRegex(ProtocolError,"natural_state_identity"):
+            NaturalStore(self.path,"silverwolf",ACCOUNTS,[REPO])
+        narrow=NaturalStore(self.path,"ragna",ACCOUNTS,[OTHER])
+        self.assertNotIn(REPO,narrow.status())
+        with self.assertRaisesRegex(ProtocolError,"natural_repo_denied"):
+            narrow.context(REPO,1)
+        self.assertIsNone(narrow.context(OTHER,1)["last_success"])

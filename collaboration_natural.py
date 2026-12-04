@@ -1,0 +1,320 @@
+"""NA-08.12.1 — bounded natural GitHub observation, not a formal inbox.
+
+GET only. Remote text is data, even from a configured peer. No v1 parser,
+model invocation, commitment, wake, reply, work, or remote mutation.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+from datetime import datetime, timezone
+import hashlib
+from pathlib import Path
+import re
+import sqlite3
+
+from collaboration_protocol import AGENT_RE, REPO_RE, ProtocolError, matches, encode, decode
+
+API = "https://api.github.com"
+PAGE_SIZE = 30
+MAX_PAGES = 2
+MAX_UNINDEXED = 8
+MAX_BODY_BYTES = 12000
+MAX_REVISIONS = 20000
+MAX_REPOS = 8
+MARKER = re.compile(r"agentrelay-v[0-9]+\s*:", re.IGNORECASE)
+
+
+def require(condition, code):
+    if not condition:
+        raise ProtocolError(code)
+
+
+def positive(value):
+    return type(value) is int and 0 < value <= (1<<63)-1
+
+
+def timestamp(value):
+    require(isinstance(value,str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",value),
+            "natural_timestamp")
+    try:
+        datetime.strptime(value,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise ProtocolError("natural_timestamp") from None
+    return value
+
+
+def route(value,expected):
+    return isinstance(value,str) and value.casefold()==expected.casefold()
+
+
+def content(body):
+    # Store exact UTF-8 digest, not a silently truncated body. A marker is
+    # classified only lexically; never decoded or passed into v1 admission.
+    require(body is None or isinstance(body,str),"natural_body")
+    if body is None:
+        return dict(text=None,body_sha256=None,body_state="absent")
+    raw=body.encode("utf-8")
+    state=("protocol_marker" if MARKER.search(body) else
+           "over_limit" if len(raw)>MAX_BODY_BYTES else "natural")
+    return dict(text=body if state=="natural" else None,
+                body_sha256=hashlib.sha256(raw).hexdigest(),body_state=state)
+
+
+def author(row):
+    user=row.get("user")
+    # Deleted users may be absent; do not infer identity from login/text.
+    if user is None:
+        return None
+    require(isinstance(user,dict) and positive(user.get("id")),"natural_author")
+    return user["id"]
+
+
+def common(row):
+    require(isinstance(row,dict) and positive(row.get("id")),"natural_object_id")
+    created,updated=timestamp(row.get("created_at")),timestamp(row.get("updated_at"))
+    require(created<=updated,"natural_timestamp_order")
+    return dict(remote_id=row["id"],author_id=author(row),created_at=created,updated_at=updated)
+
+
+def surface(repo,row):
+    result=common(row)
+    number=row.get("number")
+    require(positive(number) and route(row.get("url"),f"{API}/repos/{repo}/issues/{number}")
+            and route(row.get("repository_url"),f"{API}/repos/{repo}"),"natural_surface_route")
+    kind="pr" if "pull_request" in row else "issue"
+    if kind=="pr":
+        pr=row["pull_request"]
+        require(isinstance(pr,dict) and route(pr.get("url"),f"{API}/repos/{repo}/pulls/{number}"),
+                "natural_pr_route")
+    require(row.get("state") in ("open","closed") and isinstance(row.get("title"),str)
+            and len(row["title"].encode("utf-8"))<=1024,"natural_surface_shape")
+    return dict(**result,object_kind="surface",surface_kind=kind,number=number,
+                state=row["state"],title=row["title"],**content(row.get("body")))
+
+
+def comment_number(repo,row):
+    require(isinstance(row,dict),"natural_comment_shape")
+    url=row.get("issue_url")
+    prefix=f"{API}/repos/{repo}/issues/"
+    require(isinstance(url,str) and url.casefold().startswith(prefix.casefold()),"natural_comment_route")
+    suffix=url[len(prefix):]
+    require(re.fullmatch(r"[1-9][0-9]{0,18}",suffix) is not None and positive(int(suffix)),
+            "natural_comment_route")
+    return int(suffix)
+
+
+def comment(repo,row,target):
+    result=common(row)
+    number=comment_number(repo,row)
+    require(number==target["number"] and route(row.get("url"),
+            f"{API}/repos/{repo}/issues/comments/{result['remote_id']}"),"natural_comment_route")
+    return dict(**result,object_kind="comment",surface_kind=target["surface_kind"],
+                number=number,**content(row.get("body")))
+
+
+class NaturalStore:
+    def __init__(self,path,agent,accounts,repositories):
+        require(matches(agent,AGENT_RE) and agent in accounts and
+                all(matches(k,AGENT_RE) and positive(v) for k,v in accounts.items()) and
+                len(set(accounts.values()))==len(accounts),"natural_accounts")
+        require(0<len(repositories)<=MAX_REPOS and all(matches(r,REPO_RE) for r in repositories),
+                "natural_repositories")
+        self.repositories=tuple(sorted({r.casefold() for r in repositories}))
+        require(len(self.repositories)==len(repositories),"natural_duplicate_repository")
+        self.agent=agent
+        self.accounts=dict(accounts)
+        self.path=Path(path)
+        require(not self.path.is_symlink(),"natural_state_path")
+        self.path.parent.mkdir(parents=True,exist_ok=True)
+        with closing(self.connect()) as db,db:
+            db.execute("CREATE TABLE IF NOT EXISTS natural_identity (slot INTEGER PRIMARY KEY CHECK(slot=1),agent TEXT,account INTEGER)")
+            db.execute("INSERT OR IGNORE INTO natural_identity VALUES (1,?,?)",(agent,accounts[agent]))
+            require(db.execute("SELECT agent,account FROM natural_identity WHERE slot=1").fetchone()==
+                    (agent,accounts[agent]),"natural_state_identity")
+            db.execute("CREATE TABLE IF NOT EXISTS natural_repos (repo TEXT PRIMARY KEY,remote_id INTEGER NOT NULL)")
+            db.execute("""CREATE TABLE IF NOT EXISTS natural_objects (
+                repo TEXT,kind TEXT,remote_id INTEGER,number INTEGER,surface_kind TEXT,
+                author_id INTEGER,created_at TEXT,PRIMARY KEY(repo,kind,remote_id))""")
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS natural_surface_number
+                ON natural_objects(repo,number) WHERE kind='surface'""")
+            db.execute("""CREATE TABLE IF NOT EXISTS natural_revisions (
+                repo TEXT,kind TEXT,remote_id INTEGER,revision TEXT,updated_at TEXT,
+                observed_at INTEGER,body BLOB,PRIMARY KEY(repo,kind,remote_id,revision))""")
+            db.execute("""CREATE INDEX IF NOT EXISTS natural_revision_latest
+                ON natural_revisions(repo,kind,remote_id,updated_at)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS natural_scans (
+                repo TEXT PRIMARY KEY,attempted_at INTEGER NOT NULL,last_success INTEGER,
+                status TEXT NOT NULL,detail BLOB)""")
+
+    def connect(self):
+        db=sqlite3.connect(self.path,timeout=2)
+        db.execute("PRAGMA synchronous=FULL")
+        return db
+
+    def allowed(self,repo):
+        require(isinstance(repo,str) and repo.casefold() in self.repositories,"natural_repo_denied")
+        return repo.casefold()
+
+    def next_repo(self):
+        with closing(self.connect()) as db:
+            attempts=dict(db.execute("SELECT repo,attempted_at FROM natural_scans"))
+        return min(self.repositories,key=lambda r:(attempts.get(r,-1),r))
+
+    def record(self,repo,repo_id,rows,detail,now):
+        repo=self.allowed(repo)
+        require(positive(repo_id),"natural_repo_identity")
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT OR IGNORE INTO natural_repos VALUES (?,?)",(repo,repo_id))
+            require(db.execute("SELECT remote_id FROM natural_repos WHERE repo=?",(repo,)).fetchone()==(repo_id,),
+                    "natural_repository_changed")
+            added=0
+            for row in rows:
+                key=(repo,row["object_kind"],row["remote_id"])
+                # Author deletion/redaction is not a new identity. Fail closed
+                # on any identity discrepancy rather than overwrite history.
+                identity=(row["number"],row["surface_kind"],row["author_id"],row["created_at"])
+                old=db.execute("""SELECT number,surface_kind,author_id,created_at
+                    FROM natural_objects WHERE repo=? AND kind=? AND remote_id=?""",key).fetchone()
+                require(old is None or old==identity,"natural_object_identity_changed")
+                db.execute("INSERT OR IGNORE INTO natural_objects VALUES (?,?,?,?,?,?,?)",(*key,*identity))
+                require(db.execute("""SELECT 1 FROM natural_objects WHERE repo=? AND kind=? AND remote_id=?""",key).fetchone(),
+                        "natural_surface_identity_changed")
+                raw=encode(row)
+                revision=hashlib.sha256(raw).hexdigest()
+                added+=db.execute("INSERT OR IGNORE INTO natural_revisions VALUES (?,?,?,?,?,?,?)",
+                                  (*key,revision,row["updated_at"],now,raw)).rowcount
+            require(db.execute("SELECT count(*) FROM natural_revisions WHERE repo=?",(repo,)).fetchone()[0]
+                    <=MAX_REVISIONS,"natural_retention_limit")
+            status="partial" if detail["partial"] else "observed_window"
+            db.execute("""INSERT INTO natural_scans VALUES (?,?,?,?,?)
+                ON CONFLICT(repo) DO UPDATE SET attempted_at=excluded.attempted_at,
+                last_success=excluded.last_success,status=excluded.status,detail=excluded.detail""",
+                (repo,now,now,status,encode(detail)))
+            return added
+
+    def failure(self,repo,now):
+        repo=self.allowed(repo)
+        with closing(self.connect()) as db,db:
+            db.execute("""INSERT INTO natural_scans VALUES (?,?,NULL,'failed',NULL)
+                ON CONFLICT(repo) DO UPDATE SET attempted_at=excluded.attempted_at,status='failed'""",(repo,now))
+
+    def context(self,repo,number,*,limit=12):
+        """Bounded latest observed versions, not a complete thread or authority.
+
+        At equal remote timestamp conflicting versions remain ambiguous.
+        Older replays never replace newer observations. No deletion inference.
+        """
+        repo=self.allowed(repo)
+        require(positive(number) and type(limit) is int and 1<=limit<=20,"natural_context")
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            rows=db.execute("""SELECT o.kind,o.remote_id,o.author_id,o.surface_kind,
+                    r.updated_at,count(*),min(r.body)
+                FROM natural_objects o JOIN natural_revisions r
+                ON r.repo=o.repo AND r.kind=o.kind AND r.remote_id=o.remote_id
+                WHERE o.repo=? AND o.number=? AND r.updated_at=(
+                    SELECT max(x.updated_at) FROM natural_revisions x
+                    WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+                GROUP BY o.kind,o.remote_id
+                ORDER BY CASE o.kind WHEN 'surface' THEN 0 ELSE 1 END,
+                    r.updated_at DESC,o.remote_id DESC LIMIT ?""",(repo,number,limit+1)).fetchall()
+            scan=db.execute("SELECT status,last_success FROM natural_scans WHERE repo=?",(repo,)).fetchone()
+        observations=[]
+        used=0
+        by_id={v:k for k,v in self.accounts.items()}
+        for kind,rid,aid,skind,updated,count,raw in rows[:limit]:
+            if count!=1:
+                item=dict(object_kind=kind,remote_id=rid,number=number,surface_kind=skind,
+                          author_id=aid,updated_at=updated,text=None,body_state="ambiguous_revision")
+            else:
+                item=decode(raw)
+            actor=by_id.get(aid)
+            item.update(actor=actor,author_role=("self" if actor==self.agent else
+                        "configured_peer" if actor else "unmapped"),authority="none")
+            text=item.get("text")
+            if text is not None:
+                size=len(text.encode("utf-8"))
+                if used+size>MAX_BODY_BYTES*2:
+                    item["text"]=None
+                    item["body_state"]="context_budget"
+                else:
+                    used+=size
+            observations.append(item)
+        return dict(repository=repo,number=number,observations=observations,
+                    scan_status=scan[0] if scan else "not_observed",last_success=scan[1] if scan else None,
+                    context_limited=len(rows)>limit or any(x["body_state"]=="context_budget" for x in observations),
+                    history_complete=False,authority="none")
+
+    def status(self):
+        lines=["Natural collaboration · read-only observation"]
+        with closing(self.connect()) as db:
+            for repo in self.repositories:
+                scan=db.execute("SELECT status,last_success,detail FROM natural_scans WHERE repo=?",(repo,)).fetchone()
+                counts=dict(db.execute("SELECT kind,count(*) FROM natural_objects WHERE repo=? GROUP BY kind",(repo,)))
+                revisions=db.execute("SELECT count(*) FROM natural_revisions WHERE repo=?",(repo,)).fetchone()[0]
+                detail=decode(scan[2]) if scan and scan[2] else {}
+                lines.append(f'{repo} · {scan[0] if scan else "not_observed"} · last success={scan[1] if scan else "-"}'
+                    f' · surfaces={counts.get("surface",0)} · comments={counts.get("comment",0)} · versions={revisions}'
+                    f' · unresolved routes={detail.get("unresolved_routes","-")}')
+        lines.append("Bounded recent windows; full history, deletion and remote liveness unknown. No model or work.")
+        return "\n".join(lines)
+
+
+class NaturalReader:
+    """Read adapter accepts a GET callable (path -> JSON, Link header)."""
+    def __init__(self,store,request):
+        self.store=store
+        self.request=request
+
+    def scan(self,repo,*,now,permitted=lambda:True,admit=lambda fn:fn()):
+        repo=self.store.allowed(repo)
+        def get(path):
+            require(permitted(),"natural_stopped")
+            data,link=self.request(path)  # no request body, never follow URLs
+            require(permitted(),"natural_stopped")
+            require(isinstance(link,str),"natural_link")
+            return data,link
+        def pages(path):
+            rows=[]
+            full=False
+            for page in range(1,MAX_PAGES+1):
+                data,link=get(f"{path}&per_page={PAGE_SIZE}&page={page}")
+                require(isinstance(data,list) and len(data)<=PAGE_SIZE,"natural_page_shape")
+                require(all(isinstance(x,dict) and positive(x.get("id")) for x in data),"natural_page_identity")
+                rows.extend(data)
+                if 'rel="next"' not in link and len(data)<PAGE_SIZE:
+                    full=True
+                    break
+            require(len({x["id"] for x in rows})==len(rows),"natural_unstable_page")
+            return rows,full
+        identity,_=get("/user")
+        require(isinstance(identity,dict) and identity.get("id")==self.store.accounts[self.store.agent]
+                and positive(identity.get("id")),"natural_identity_mismatch")
+        meta,_=get(f"/repos/{repo}")
+        require(isinstance(meta,dict) and positive(meta.get("id")) and
+                route(meta.get("full_name"),repo),"natural_repository_identity")
+        prefix=f"/repos/{repo}/issues"
+        listing,surface_full=pages(prefix+"?state=all&sort=updated&direction=desc")
+        comments,comment_full=pages(prefix+"/comments?sort=updated&direction=desc")
+        targets={}
+        for row in listing:
+            target=surface(repo,row)
+            require(target["number"] not in targets,"natural_surface_number_conflict")
+            targets[target["number"]]=target
+        # Resolve comments on older surfaces directly, bounded by read budget.
+        missing=sorted({comment_number(repo,row) for row in comments}-set(targets))
+        for number in missing[:MAX_UNINDEXED]:
+            row,_=get(f"{prefix}/{number}")
+            target=surface(repo,row)
+            require(target["number"]==number,"natural_surface_route")
+            targets[number]=target
+        messages=[comment(repo,row,targets[n]) for row in comments
+                  if (n:=comment_number(repo,row)) in targets]
+        detail=dict(partial=not surface_full or not comment_full or len(missing)>MAX_UNINDEXED,
+                    surface_window_exhausted=surface_full,comment_window_exhausted=comment_full,
+                    unresolved_routes=max(0,len(missing)-MAX_UNINDEXED),
+                    latest_surface_update=max((x["updated_at"] for x in targets.values()),default=None),
+                    latest_comment_update=max((x["updated_at"] for x in messages),default=None))
+        require(permitted(),"natural_stopped")
+        return admit(lambda:self.store.record(repo,meta["id"],[*targets.values(),*messages],detail,now))

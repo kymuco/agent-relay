@@ -221,6 +221,7 @@ class Config:
     collaboration_transport: str = 'github'
     collaboration_threads: tuple[str,...] = ()
     collaboration_github_accounts: str = ''
+    collaboration_natural_repositories: tuple[str,...] = ()
     collaboration_cognition_enabled: bool = False
     collaboration_cognition_ack: bool = False
     collaboration_auto_join: bool = False
@@ -421,6 +422,7 @@ class Config:
             collaboration_transport=os.getenv('COLLABORATION_TRANSPORT','github').strip().lower(),
             collaboration_threads=tuple(x.strip() for x in os.getenv('COLLABORATION_GITHUB_THREADS','').split(',') if x.strip()),
             collaboration_github_accounts=os.getenv('COLLABORATION_GITHUB_ACCOUNTS','').strip(),
+            collaboration_natural_repositories=tuple(x.strip() for x in os.getenv('COLLABORATION_NATURAL_REPOSITORIES','').split(',') if x.strip()),
             collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
@@ -733,6 +735,14 @@ class AgentRelay:
         self.collaboration = None
         self._collaboration_thread = None
         self._collaboration_next_poll = 0.0
+        self.natural_collaboration = None
+        self._natural_reader = None
+        self._natural_thread = None
+        self._natural_next_poll = 0.0
+        natural_repos=getattr(config,"collaboration_natural_repositories",())
+        if natural_repos and (not config.collaboration_enabled or config.collaboration_transport!="github"
+                or not set(natural_repos)<=set(config.collaboration_repositories)):
+            raise ValueError("Natural observation requires explicit GitHub collaboration repository scope")
         self.dialogues = None
         self._shared_join_policy = None
         if config.collaboration_shared_revision and not config.collaboration_shared_integration:
@@ -770,6 +780,14 @@ class AgentRelay:
                 self.collaboration=CollaborationStore(profile_directory(config.agent_profile)/'collaboration-github.sqlite3',
                     config.collaboration_id,config.collaboration_peers,config.collaboration_repositories,
                     threads=config.collaboration_threads)
+                if natural_repos:
+                    from collaboration_natural import NaturalStore,NaturalReader
+                    self.natural_collaboration=NaturalStore(profile_directory(config.agent_profile)/"natural-github.sqlite3",
+                        config.collaboration_id,accounts,natural_repos)
+                    # Separate HTTP client; only its GET callable is used by the reader.
+                    reader=GitHubDiscussion(config.collaboration_token,config.collaboration_id,
+                        accounts,config.collaboration_threads)
+                    self._natural_reader=NaturalReader(self.natural_collaboration,reader.request)
             elif config.collaboration_transport=='http':
                 self.collaboration_client = MailboxClient(config.collaboration_url,config.collaboration_token)
                 self.collaboration = CollaborationStore(profile_directory(config.agent_profile)/'collaboration.sqlite3',
@@ -1805,6 +1823,9 @@ class AgentRelay:
         try:
             if store is None:
                 reply="Collaboration отключён."
+            elif verb=="natural-status":
+                natural=getattr(self,"natural_collaboration",None)
+                reply=natural.status() if natural is not None and not arg.strip() else "Natural observation отключено или неверный аргумент."
             elif verb=="lifecycle":
                 from agency_lifecycle import shared,render
                 dialogues=getattr(self,"dialogues",None)
@@ -1999,6 +2020,33 @@ class AgentRelay:
                 "Shared mission completed · "+cp["shared_id"]+"\n"+cp["repository"]+"\n"+
                 cp["branch"]+" @ "+cp["head_sha"]+"\n"+
                 "Both assessments approved · "+result["completion_sha256"]+"\nNo default branch merge."})
+
+    def _tick_natural_observation(self):
+        reader=getattr(self,"_natural_reader",None)
+        if reader is None or self.control.paused or self._shutdown.is_set():
+            return
+        if self._natural_thread is not None and self._natural_thread.is_alive():
+            return
+        if time.monotonic()<self._natural_next_poll:
+            return
+        self._natural_next_poll=time.monotonic()+60
+        generation=self.control.generation()
+        def observe():
+            permitted=lambda:self._run_permitted(generation)
+            repo=None
+            try:
+                repo=reader.store.next_repo()
+                reader.scan(repo,now=int(time.time()),permitted=permitted,
+                    admit=lambda fn:self.control.admit(generation,fn) if permitted() else None)
+            except Exception as exc:
+                LOG.warning("Natural observation deferred (%s)",type(exc).__name__)
+                if repo is not None and permitted():
+                    try:
+                        self.control.admit(generation,lambda:reader.store.failure(repo,int(time.time())))
+                    except (ValueError,OSError,sqlite3.Error):
+                        LOG.warning("Natural observation failure status unavailable")
+        self._natural_thread=threading.Thread(target=observe,name="AgentRelayNaturalObservation",daemon=True)
+        self._start_managed_thread(self._natural_thread)
 
     def _tick_collaboration(self):
         store=getattr(self,"collaboration",None)
@@ -5189,6 +5237,7 @@ class AgentRelay:
                 self._tick_goal_evaluation()
                 self._tick_mission_completion()
                 self._tick_collaboration()
+                self._tick_natural_observation()
                 updates = self.api.call('getUpdates', {
                     'offset': self.cursor.offset,
                     'timeout': 30,

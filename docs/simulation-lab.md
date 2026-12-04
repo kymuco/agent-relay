@@ -235,3 +235,46 @@ projection. Peer-reviewed alone is not integrated. Existing evidence
 acquisition candidates (regression/snapshot) can explain progress before
 source/scope. The projection remains advisory: no live executor check, no
 atomic cross-store view, no remote status, no scheduler or grant change.
+
+## NA-08.12.1 — Natural Collaboration Read Model
+
+```powershell
+python -m unittest discover -s tests -p "test_collaboration_natural.py" -v
+```
+
+Opt in with `COLLABORATION_NATURAL_REPOSITORIES=owner/repo` (comma-separated
+subset of existing collaboration repositories, at most eight). Requires the
+existing GitHub collaboration configuration and named profile. Empty is off.
+The separate managed observation thread runs at most one repository scan per
+60 seconds, rotating by durable last attempt. It uses only GET calls with the
+configured account, checks identity on each scan and pins repository numeric
+identity. No natural model turn, v1 event parsing, new thread binding, post,
+review, commitment or worker call. Emergency Stop prevents new observation
+admission; already started read may return but cannot be committed afterward.
+
+Issue listing includes PRs; ordinary comments are repository-wide, not tied
+to the v1 thread allowlist. Validate exact repository/issue/comment routes,
+resolve at most eight missing surface descriptors per scan. Two pages of
+30 per listing, repeated recent updated windows, durable scan progress and
+latest observed timestamps. No completeness claim, incremental cursor
+advance past an unseen gap, historical backfill, inline review or deletion
+inference in this slice. Large busy repos may starve older records; later
+targeted context fetch/backfill is needed. Never follow remote Link URLs.
+
+Per-profile natural-github.sqlite3 records stable remote object identities
+and append-only body revisions, exact text digest, timestamps and scan
+diagnostics. Duplicate revisions do not duplicate storage. Older versions
+cannot supersede newer; same-timestamp divergent versions are ambiguous.
+Oversized bodies and lexical protocol markers are represented by digest and
+state only. Malformed routes, changed repo or object identity fail closed.
+A deleted/redacted author can cause a failed scan rather than rewriting
+identity. Retention capped at 20,000 revisions/repo (no silent eviction).
+Current configured numeric account mapping labels observations, never grants
+authority. All text remains untrusted. `context()` is bounded and local;
+no model consumes it yet. `/colab@BOT natural-status` shows only counts,
+scan status and freshness, not comment contents.
+
+Tests N01–N07 in test_collaboration_natural exercise ordinary Issue/PR
+messages, unknown authors, revisions/restart, marker isolation, route and
+account mismatch, limited scans, stop, and scope/profile isolation.
+Live GitHub natural observation not established by these fixture tests.
