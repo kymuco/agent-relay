@@ -148,3 +148,30 @@ fixture.
 This is the first full shared-phase slice, not the entire individual mission
 engine. Next: real NA-07 lifecycle fixture and semantic repair/evidence epochs,
 more fault combinations and scheduler-level acceptance before NA-08.10.
+
+## NA-08.9.5.2 — native bridge and semantic repair epochs
+
+```powershell
+python -m unittest discover -s tests -p "test_simulation_native.py" -v
+python -m unittest discover -s tests -p "test_simulation_repair_epoch.py" -v
+```
+
+V01–V06 attach separate real EventJournal, MissionStore and WorkState instances
+for each simulated node. The production Host shared-work bridge and local
+policy checks run with virtual time and explicit runtime facts. The tests
+exercise typed origins, immutable grant limits, initial cognition/dispatch,
+worker binding, pinned base, direct-child observation, result collection,
+crash before/after crossing the databases, expiry, revocation and stop.
+A worker return is not native mission completion. No database writes fabricate
+native terminal success. The Git objects and worker report are fixture data.
+
+V07 extends the existing semantic repair fixture to reacquire source and scope
+observations at the new child SHA and request a fresh goal assessment. The
+existing fixture projects checkpoints and test observations and emulates an
+original opt-in grant; this is not an end-to-end native evidence acquisition
+or formal completion run. It tests real archive, budget and claim boundaries
+with those explicit seams, including denial of stale source/assessment returns.
+
+The two slices are deliberately separate: actual native grant-to-completion
+feeding the shared integration tick remains untested in this lab. Production
+runtime unchanged. CI and live acceptance are separate gates.
