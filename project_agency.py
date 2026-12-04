@@ -137,7 +137,9 @@ class AgencyStore:
             db.execute("""UPDATE project_agency_grants SET revoked_at=?,revoked_message_id=?
                 WHERE id=? AND revoked_at IS NULL""",(now,message_id,gid))
             from project_mission_fence import invalidate
+            from project_agency_planning import invalidate_plans
             invalidate(db,now)
+            invalidate_plans(db,now,grant_id=gid)
             return gid
         return self.kernel.change(owner,policy,message_id,"agency_revoked",dict(grant_id=gid),apply)
 

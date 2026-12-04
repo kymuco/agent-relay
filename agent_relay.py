@@ -2070,6 +2070,12 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
+                    if verb=="agency-plan-admit":
+                        discovery=getattr(self,"project_opportunities",None)
+                        if discovery is None:
+                            return "Project Agency Planning отключён."
+                        from project_agency_planning import command as plan_admission_command
+                        return plan_admission_command(discovery,arg,owner=owner,policy=policy)
                     if verb=="agency-admit":
                         admission=getattr(self,"project_agency_admission",None)
                         if admission is None:
@@ -2138,7 +2144,7 @@ class AgentRelay:
                     if verb=="help" and getattr(self,"project_consolidation",None) is not None:
                         reply+="\nconsolidate PROJECT_ID MINUTES COUNT\nconsolidate-stop PROJECT_ID\nconsolidation PROJECT_ID\nconsolidation-show PROJECT_ID ATTEMPT_ID"
                     if verb=="help" and getattr(self,"project_agency",None) is not None:
-                        reply+="\nagency-start OBJECTIVE_ID MINUTES PLANS MISSIONS\nagency-revoke GRANT_ID\nagency OBJECTIVE_ID\nagency-show GRANT_ID [before]\nopportunities GRANT_ID\nagency-admit GRANT_ID OPPORTUNITY_SHA CONTEXT_SHA"
+                        reply+="\nagency-start OBJECTIVE_ID MINUTES PLANS MISSIONS\nagency-revoke GRANT_ID\nagency OBJECTIVE_ID\nagency-show GRANT_ID [before]\nopportunities GRANT_ID\nagency-admit GRANT_ID OPPORTUNITY_SHA CONTEXT_SHA\nagency-plan-admit GRANT_ID OPPORTUNITY_SHA CONTEXT_SHA"
                     return reply
                 if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show","opportunities"):
                     reply=run()

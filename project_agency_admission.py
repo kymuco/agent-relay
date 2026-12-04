@@ -11,7 +11,7 @@ from project_mission_fence import fingerprint,exists
 from project_intent_cognition import digest
 
 
-def _parent(db,origin):
+def _parent(db,origin,kind='mission'):
     if not exists(db,"project_agency_grants") or not exists(db,"project_agency_debits"):
         return None
     row=db.execute("""SELECT g.body,g.revoked_at,d.seq,d.kind,d.opportunity,d.objective_id,
@@ -21,7 +21,7 @@ def _parent(db,origin):
         return None
     g=json.loads(row[0])
     if (digest(g)!=origin.get("grant_sha256") or g["id"]!=origin.get("grant_id")
-            or row[3]!="mission" or row[4]!=origin.get("opportunity")
+            or row[3]!=kind or row[4]!=origin.get("opportunity")
             or row[5]!=g["objective"]["id"] or row[5]!=origin.get("objective_id")):
         return None
     return g,row

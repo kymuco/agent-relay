@@ -50,17 +50,18 @@ class OpportunityDiscovery:
             " ORDER BY m.seq DESC LIMIT 6",(oid,)).fetchall()
         return dict(total=total,recent=[list(r) for r in rows])
 
-    def _plan_signal(self,db,oid,context):
+    @classmethod
+    def _plan_signal(cls,db,oid,context):
         # Exclude model's own graph output, time, budgets and transient
         # intent attempt states. Keep a separate exact-context digest.
         intents=[dict(id=i["id"],body=i["body"],interpretation=i["interpretation"],
             model_proposal=i["model_proposal"]) for i in context["recent_intents"]]
         return dict(schema="project.plan.opportunity.v1",objective_id=oid,
-            owner_graph_revision=self._owner_graph_revision(db,oid),
+            owner_graph_revision=cls._owner_graph_revision(db,oid),
             steering_revision=context["steering"]["revision"],
             intent_count=context["intent_count"],intent_watermark=context["intent_watermark"],
             recent_intents=intents,knowledge=context.get("knowledge"),
-            terminal_missions=self._terminal_missions(db,oid))
+            terminal_missions=cls._terminal_missions(db,oid))
 
     def evaluate(self,db,gid,policy,*,now=None):
         """One read snapshot; never reserve, refresh MissionStore or invoke models."""

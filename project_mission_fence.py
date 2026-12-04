@@ -123,6 +123,9 @@ class MissionFence:
             db.execute("""INSERT INTO project_mission_control VALUES (?,?)
                 ON CONFLICT(project_id) DO UPDATE SET paused=excluded.paused""",(pid,int(value)))
             invalidate(db,now)
+            if value:
+                from project_agency_planning import invalidate_plans
+                invalidate_plans(db,now,project_id=pid)
             return pid
         return self.kernel.change(owner,policy,message_id,"project_mission_control",
             dict(project_id=pid,paused=value),apply)

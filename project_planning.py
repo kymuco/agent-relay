@@ -64,6 +64,9 @@ class PlanningLane:
                 generation INTEGER NOT NULL,state TEXT NOT NULL,claim TEXT,
                 decision TEXT,conversation_id TEXT UNIQUE,applied_revision INTEGER,
                 created_at INTEGER NOT NULL,ended_at INTEGER)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS project_agency_plan_bindings(
+                request_id TEXT PRIMARY KEY REFERENCES project_planning_requests(id),
+                grant_id TEXT NOT NULL, debit_id TEXT UNIQUE NOT NULL, body TEXT NOT NULL)""")
 
     def _context(self,db,oid,owner,policy):
         o=self.graph._objective(db,oid,owner,policy,writable=True)
@@ -121,6 +124,15 @@ class PlanningLane:
             raise
         c=dict(id=rid,owner=owner,chat=chat,message_id=msg,generation=gen,
             agent_id=self.kernel.journal.agent_id,context=context)
+        from project_agency_planning import binding, live
+        origin=binding(db,rid)
+        if origin is not None:
+            if not live(db,origin,c,policy,int(self.kernel.clock())):
+                return None
+            c["agency_origin"]=origin
+        elif msg>=1<<62:
+            # Internal source slots must never fall back to manual authority.
+            return None
         c["request_sha256"]=digest(c)
         return c
 
@@ -205,7 +217,8 @@ class PlanningLane:
                 (ident(rid),owner,policy.chat_id)).fetchone()
             require(row is not None,"planning_not_found")
             self.graph._objective(db,row[0],owner,policy)
-            return dict(id=rid,objective_id=row[0],state=row[1],
+            from project_agency_planning import binding
+            return dict(id=rid,objective_id=row[0],state=row[1],agency_origin=binding(db,rid),
                 decision=json.loads(row[2]) if row[2] else None,applied_revision=row[3],
                 request_sha256=json.loads(row[4])["request_sha256"] if row[4] else None,
                 execution_authorized=False)

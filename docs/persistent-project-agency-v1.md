@@ -514,6 +514,43 @@ precedence). Parent grant and mission limits are operational, not token
 or currency budgets. C01–C08 cover exact candidate, atomic rollback,
 scope, revoke, expiry, disabled policy, task fence and restart.
 
+## NA-09.6c2 — Atomic Planning Admission
+
+Bootstrap command:
+`/project@BOT agency-plan-admit GRANT_ID OPPORTUNITY_SHA CONTEXT_SHA`.
+The existing agency feature and exact owner/current-generation policy
+are required. Native execution is not required for a plan-only allowance.
+In one immediate transaction recompute the exact plan candidate, check
+queue capacity, debit its opportunity, insert the ordinary queued
+planning request and bind immutable parent/debit/context provenance.
+Internal source slot uses the debit sequence, not a Telegram message.
+Failure rolls back all three records. Duplicate opportunity cannot
+mint a second request, even under a replacement allowance.
+
+The existing PlanningLane claims and processes the queued request.
+Parent identity, scope, feature, generation, time window, project
+pause, exact original context and planning signal are checked both
+at claim and on return. Remaining budget does not gate an already
+debited child. A changed terminal mission observation also fences the
+claim, even if the ordinary planning context is unchanged. Internal
+source without binding cannot fall back to manual authority.
+Revocation and project pause mark queued/claimed children stale in
+the same transaction; unpause does not revive them. An already sent
+provider call may still finish; its result is not admitted.
+Queued requests survive restart only while exact authority/context
+remain valid; claimed requests become interrupted, with no refund
+or replay. Manual planning retains separate authority and behavior.
+Model output remains add/revise metadata only, with the same existing
+read-only prompt caveat (not provider ACL). Plan status includes origin
+in the internal read model. No automatic scheduler yet.
+
+AP01–AP08 cover final-budget claim, atomic rollback, stale context,
+revocation/pause-resume, deadline, disabled policy, restart, replay
+and manual compatibility. Both planning and mission admission now
+have atomic parent budget bindings. NA-09.6d must reconcile actual
+mission results to task state and prevent blind repeat; NA-09.6e
+connects admission to continuous scheduling after these checks.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before
