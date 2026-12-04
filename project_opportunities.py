@@ -1,0 +1,171 @@
+"""NA-09.6b: deterministic read-only opportunity discovery.
+
+Candidates are not reservations. Recompute in the same immediate
+transaction as a future debit and operation.
+"""
+from project_kernel import ident,require
+from project_intent_cognition import digest
+from project_mission_fence import fingerprint
+from project_task_graph import readiness,validate_graph
+from project_agency import MAX_LIVE
+
+ACTIONABLE=("requirement","direction","prohibition","preference","assignment","unclear")
+
+
+class OpportunityDiscovery:
+    def __init__(self,agency,planner):
+        self.agency,self.planner=agency,planner
+        self.kernel=agency.kernel
+        self.graph=planner.graph
+
+    @staticmethod
+    def _used(db,oid,kind,op):
+        return bool(db.execute("""SELECT 1 FROM project_agency_debits
+            WHERE objective_id=? AND kind=? AND opportunity=?""",(oid,kind,op)).fetchone())
+
+    @staticmethod
+    def _owner_graph_revision(db,oid):
+        return db.execute("""SELECT coalesce(max(r.revision),0)
+            FROM project_task_revisions r JOIN project_changes c
+            ON c.chat=r.chat AND c.message_id=r.message_id AND c.owner=r.owner
+            WHERE r.objective_id=? AND c.kind='task_graph_revised'""",(oid,)).fetchone()[0]
+
+    @staticmethod
+    def _pending_intent(db,pid):
+        # Model-only classification is insufficient for native admission.
+        marks=",".join("?" for _ in ACTIONABLE)
+        return db.execute(f"""SELECT count(*) FROM project_intents i
+            LEFT JOIN project_intent_interpretations c ON c.intent_id=i.id
+            WHERE i.project_id=? AND (c.kind IS NULL OR c.kind='unclear' OR
+                (c.kind IN ({marks}) AND NOT EXISTS(
+                    SELECT 1 FROM project_steering_events s WHERE s.intent_id=i.id AND s.kind='apply')))""",
+            (pid,*ACTIONABLE)).fetchone()[0]
+
+    @staticmethod
+    def _terminal_missions(db,oid):
+        where="""FROM project_mission_links l JOIN missions m ON m.mission_id=l.mission_id
+            WHERE l.objective_id=? AND m.status!='active'"""
+        total=db.execute("SELECT count(*) "+where,(oid,)).fetchone()[0]
+        rows=db.execute("SELECT m.mission_id,m.status,m.end_reason "+where+
+            " ORDER BY m.seq DESC LIMIT 6",(oid,)).fetchall()
+        return dict(total=total,recent=[list(r) for r in rows])
+
+    def _plan_signal(self,db,oid,context):
+        # Exclude model's own graph output, time, budgets and transient
+        # intent attempt states. Keep a separate exact-context digest.
+        intents=[dict(id=i["id"],body=i["body"],interpretation=i["interpretation"],
+            model_proposal=i["model_proposal"]) for i in context["recent_intents"]]
+        return dict(schema="project.plan.opportunity.v1",objective_id=oid,
+            owner_graph_revision=self._owner_graph_revision(db,oid),
+            steering_revision=context["steering"]["revision"],
+            intent_count=context["intent_count"],intent_watermark=context["intent_watermark"],
+            recent_intents=intents,knowledge=context.get("knowledge"),
+            terminal_missions=self._terminal_missions(db,oid))
+
+    def evaluate(self,db,gid,policy,*,now=None):
+        """One read snapshot; never reserve, refresh MissionStore or invoke models."""
+        row=self.agency._row(db,ident(gid))
+        require(row is not None,"agency_not_found")
+        now=int(self.kernel.clock()) if now is None else now
+        v=self.agency._view(db,row,policy,now)
+        g=v["grant"]
+        oid=g["objective"]["id"]
+        result=dict(grant_id=gid,objective_id=oid,state=v["state"],
+            remaining=v["remaining"],candidate=None,reason=v["state"],
+            pending_intents=None,execution_authorized=False)
+        if not any(v["eligible"].values()):
+            if v["state"]=="live":
+                result["reason"]="no_eligible_budget"
+            return result
+        result["pending_intents"]=self._pending_intent(db,g["project"]["id"])
+        if db.execute("""SELECT 1 FROM project_planning_requests WHERE objective_id=?
+            AND state IN ('queued','claimed')""",(oid,)).fetchone():
+            result["reason"]="planning_pending"
+            return result
+        try:
+            ctx=self.planner._context(db,oid,g["owner"],policy)
+        except ValueError as exc:
+            if str(exc)!="planning_context_limit":
+                raise
+            result["reason"]="planning_context_limit"
+            return result
+        op=digest(self._plan_signal(db,oid,ctx))
+        context_sha=digest(ctx)
+        if v["eligible"]["plan"] and not self._used(db,oid,"plan",op):
+            result.update(reason="new_planning_signal",candidate=dict(kind="plan",opportunity=op,
+                context_sha256=context_sha,graph_revision=ctx["revision"]))
+            return result
+        if not v["eligible"]["mission"]:
+            result["reason"]="no_new_planning_signal"
+            return result
+        if result["pending_intents"]:
+            result["reason"]="human_intent_unresolved"
+            return result
+        # Stored active state can be expired but not refreshed. Read-only
+        # discovery conservatively leaves that slot unavailable.
+        if db.execute("SELECT 1 FROM missions WHERE status='active'").fetchone():
+            result["reason"]="native_mission_slot_busy"
+            return result
+        rev,tasks=self.graph._load(db,oid)
+        validate_graph(tasks)
+        holds=ctx["steering"]["holds"]
+        ordered=sorted(tasks.values(),key=lambda t:(-t["priority"],t["created_revision"],t["key"]))
+        ready=0
+        for t in ordered:
+            if readiness(t,tasks,holds)!="ready":
+                continue
+            ready+=1
+            fp=fingerprint(db,oid,t["key"])
+            require(fp is not None,"opportunity_fingerprint")
+            op=digest(dict(schema="project.mission.opportunity.v1",objective_id=oid,
+                task_key=t["key"],fingerprint=fp))
+            if self._used(db,oid,"mission",op):
+                continue
+            if db.execute("""SELECT 1 FROM project_task_mission_bindings
+                WHERE objective_id=? AND task_key=? AND fingerprint=?""",(oid,t["key"],fp)).fetchone():
+                continue
+            result.update(reason="ready_task",candidate=dict(kind="mission",opportunity=op,
+                task_key=t["key"],fingerprint=fp,graph_revision=rev,context_sha256=context_sha))
+            return result
+        result["reason"]="ready_tasks_already_attempted" if ready else "no_ready_tasks"
+        return result
+
+    def preview(self,gid,*,owner,policy):
+        self.kernel.scope(owner,policy)
+        with self.kernel.transaction() as db:
+            row=self.agency._row(db,ident(gid))
+            require(row is not None and row[2:4]==(owner,policy.chat_id),"agency_not_found")
+            self.agency._objective(db,row[1],owner,policy)
+            return self.evaluate(db,gid,policy)
+
+    def discover(self,policy):
+        """Scheduler-ready snapshot, least recent debit first; no effects."""
+        with self.kernel.transaction() as db:
+            now=int(self.kernel.clock())
+            rows=db.execute("""SELECT g.id FROM project_agency_grants g
+                WHERE g.revoked_at IS NULL AND g.chat=?
+                AND json_extract(g.body,'$.generation')=?
+                AND json_extract(g.body,'$.created_at')<=?
+                AND json_extract(g.body,'$.expires_at')>?
+                ORDER BY coalesce((SELECT max(d.seq) FROM project_agency_debits d
+                    WHERE d.grant_id=g.id),0),g.seq""",(policy.chat_id,policy.generation,now,now)).fetchall()
+            result=[]
+            for gid, in rows:
+                v=self.evaluate(db,gid,policy,now=now)
+                if v["candidate"] is not None:
+                    result.append(v)
+                    if len(result)>=MAX_LIVE:
+                        break
+            return result
+
+
+def command(discovery,arg,*,owner,policy):
+    v=discovery.preview(arg.strip(),owner=owner,policy=policy)
+    c=v["candidate"]
+    lines=["Opportunity preview · no dispatch",v["reason"],
+        f'Plans remaining {v["remaining"]["plan"]} · missions remaining {v["remaining"]["mission"]}',
+        "Unresolved project intents "+(str(v["pending_intents"]) if v["pending_intents"] is not None else "not evaluated")]
+    if c:
+        lines.extend([c["kind"]+(" · "+c["task_key"] if "task_key" in c else ""),
+            "Opportunity SHA-256: "+c["opportunity"],"Context SHA-256: "+c["context_sha256"]])
+    return "\n".join(lines)

@@ -848,6 +848,10 @@ class AgentRelay:
         if getattr(config,'project_agency_enabled',False):
             from project_agency import AgencyStore
             self.project_agency = AgencyStore(self.project_kernel)
+        self.project_opportunities = None
+        if self.project_agency is not None:
+            from project_opportunities import OpportunityDiscovery
+            self.project_opportunities = OpportunityDiscovery(self.project_agency,self.project_planning)
         self.mission_cognition = (MissionCognition(mission_client, registry, self._cwa_send,
                                                    agent_name=self.agent_name,
                                                     goal_attachment=config.mission_goal_attachment)
@@ -2061,6 +2065,12 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
+                    if verb=="opportunities":
+                        discovery=getattr(self,"project_opportunities",None)
+                        if discovery is None:
+                            return "Project Opportunities отключён."
+                        from project_opportunities import command as opportunity_command
+                        return opportunity_command(discovery,arg,owner=owner,policy=policy)
                     if verb in ("agency-start","agency-revoke","agency","agency-show"):
                         agency=getattr(self,"project_agency",None)
                         if agency is None:
@@ -2117,9 +2127,9 @@ class AgentRelay:
                     if verb=="help" and getattr(self,"project_consolidation",None) is not None:
                         reply+="\nconsolidate PROJECT_ID MINUTES COUNT\nconsolidate-stop PROJECT_ID\nconsolidation PROJECT_ID\nconsolidation-show PROJECT_ID ATTEMPT_ID"
                     if verb=="help" and getattr(self,"project_agency",None) is not None:
-                        reply+="\nagency-start OBJECTIVE_ID MINUTES PLANS MISSIONS\nagency-revoke GRANT_ID\nagency OBJECTIVE_ID\nagency-show GRANT_ID [before]"
+                        reply+="\nagency-start OBJECTIVE_ID MINUTES PLANS MISSIONS\nagency-revoke GRANT_ID\nagency OBJECTIVE_ID\nagency-show GRANT_ID [before]\nopportunities GRANT_ID"
                     return reply
-                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show"):
+                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show","opportunities"):
                     reply=run()
                 else:
                     reply=self.control.admit(generation,run)

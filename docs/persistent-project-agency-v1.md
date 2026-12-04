@@ -441,6 +441,48 @@ attention; NA-09.6c must bind debit, task fingerprint and MissionStore
 grant atomically and enforce parent expiry/revocation at native checkpoints
 before any autonomous execution. No continuous execution is enabled yet.
 
+## NA-09.6b — Deterministic Opportunity Discovery
+
+Existing `PROJECT_AGENCY=on` enables owner-readable
+`/project@BOT opportunities GRANT_ID` and an internal read-only discovery
+API. No automatic tick, reservation, model call, mission dispatch or
+ledger mutation in this slice. Every candidate has a stable opportunity
+SHA-256 and separate exact planning-context digest. Future admission must
+recompute the candidate in the same immediate transaction as the debit
+and operation. Preview is never authority.
+
+Planning identity includes latest explicit owner graph patch, steering
+revision, intent count/watermark and recent interpretations, included
+knowledge/results and linked terminal mission observations. It excludes
+wall time, budget, grant ID, model graph revisions and transient intent
+attempt states, so a model patch alone does not recursively trigger
+planning. Initial state eligible once; new external signals produce new
+identities. This is bounded snapshot detection, not a lossless event
+stream: changes can coalesce. Manual planning has separate authority.
+
+Eligible new planning signals precede mission candidates. Pending
+planning for the objective blocks both. Mission candidates require ready
+tasks, native budget/time, no stored active native mission and no
+unresolved project intent (unclassified, unclear, or actionable owner
+classification without explicit application). Conservative project-wide
+intent fence may require owner clarification/application; no semantic
+scope inference. Intent applied elsewhere is treated as scoped there.
+Holds/dependencies are enforced separately. Task/dependency fingerprint
+and stable key define mission identity; unrelated graph edits preserve
+it. Prior agency debits or exact manual bindings suppress repeats across
+grants. Changed fingerprint permits a new candidate, not automatic retry
+of the same contract. Actual native slot refresh and WorkState availability
+remain future admission checks.
+
+Discovery orders candidates by least recent debit sequence then grant
+creation, up to four. Ordering is not runtime fairness. Existing 100 KB
+context cap applies. No semantic guarantee of usefulness or safe task
+scope. O01–O09 cover stable preview, no self-trigger, intent/knowledge,
+priority/fingerprint, unresolved intent and holds, terminal mission
+signal, dedup, pause/scope/expiry, ordering/restart and Host no-effect.
+NA-09.6c must connect candidates to atomic admission and enforce parent
+grant at every native checkpoint before dispatch.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before
