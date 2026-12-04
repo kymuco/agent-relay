@@ -1070,6 +1070,37 @@ stale policy, dangling index, existing mission, failed journal access,
 blocked reporting and independent work. Publication uncertainty and
 expired commitments are separate recovery concerns.
 
+## NA-09.7e2 — Communication Recovery
+
+The existing GitHub dynamic outbox now distinguishes a prepared local
+reservation from a submitted (possibly externally visible) attempt.
+Reservation and its unique attempt token are recorded atomically. Only
+the current token may cross the durable submitted boundary, before POST,
+under the existing Host control admission. An observation of a self
+event before that boundary is rejected. After restart the single
+collaboration lane recovers prepared records to the original queue
+(or discards them if the local scope is no longer live), then performs
+the normal fresh scan and publication admission. No new event ID, no
+model call, no additional budget, no retry of an ambiguous POST. Legacy
+claims without a marker and submitted claims remain uncertain even when
+a complete scan does not find the comment. Exact observed receipts still
+reconcile through the original ledger. Other independent objectives
+retain the existing fair attention scheduler.
+
+An interrupted dynamic negotiation may receive at most one new paid
+cognitive attempt for the latest still-relevant original trigger, only
+with an identical current snapshot, no queued/claimed effect, and
+remaining grant budget. This is not replay of an old model response.
+Recovery of a recovery is forbidden. The legacy transport-independent
+negotiation seam retains its previous no-retry behavior. Changed
+contexts need a new legitimate trigger; no timer-generated initiative.
+G07–G12 cover both sides of the POST boundary, stale attempt tokens,
+stale history, generation change, forged early receipt and bounded
+cognition recovery. Direction votes use their separate existing
+outbox and are not migrated here. Irreducibly ambiguous submissions,
+late events after expiry, and expired obligations are not automatically
+resolved. No new wire schema, remote idempotency guarantee or live test.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

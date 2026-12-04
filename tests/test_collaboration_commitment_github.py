@@ -172,3 +172,83 @@ class GitHubNegotiationTests(unittest.TestCase):
         self.assertFalse(self.tick(self.a))
         self.assertEqual(self.remote.posts,[])
         self.assertEqual(self.view(self.a)["commitments"],[])
+
+    def prepare(self):
+        self.tick(self.a,self.offer)
+        return self.a.neg.reserve(self.gen,self.owners,verified={(99,2)},tracked=True)
+
+    def test_g07_pre_send_crash_requeues_exact_event_once(self):
+        p=self.prepare()
+        self.assertIsNotNone(p)
+        self.a=self.node("ragna")
+        self.assertIn("prepared 1",self.a.status(42,self.gen))
+        self.assertTrue(self.tick(self.a))
+        self.assertEqual(len(self.remote.posts),1)
+        self.assertEqual(self.remote.posts[0]["body"],p["body"])
+        self.assertFalse(self.a.neg.begin_dispatch(p,self.gen,self.owners))
+        self.assertFalse(self.tick(self.a))
+        with closing(self.a.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT used FROM dynamic_negotiation").fetchone(),(1,))
+            self.assertEqual(db.execute("SELECT state FROM dynamic_outbox").fetchone(),("sent",))
+
+    def test_g08_submitted_but_absent_is_never_reposted(self):
+        p=self.prepare()
+        self.assertTrue(self.a.neg.begin_dispatch(p,self.gen,self.owners))
+        self.assertFalse(self.a.neg.begin_dispatch(p,self.gen,self.owners))
+        self.a=self.node("ragna")
+        self.assertFalse(self.tick(self.a))
+        self.assertEqual(self.remote.posts,[])
+        self.assertIn("uncertain 1",self.a.status(42,self.gen))
+        with closing(self.a.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT state FROM dynamic_outbox").fetchone(),("claimed",))
+
+    def test_g09_prepared_history_change_and_stale_attempt(self):
+        p=self.prepare()
+        self.assertEqual(self.a.neg.recover_prepared(self.gen,self.owners),1)
+        q=self.a.neg.reserve(self.gen,self.owners,verified={(99,2)},tracked=True)
+        self.assertNotEqual(p["dispatch_id"],q["dispatch_id"])
+        self.assertFalse(self.a.neg.begin_dispatch(p,self.gen,self.owners))
+        self.remote.comments[0]["body"]="Different context"
+        self.a=self.node("ragna")
+        self.assertFalse(self.tick(self.a))
+        self.assertEqual(self.remote.posts,[])
+        with closing(self.a.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT state FROM dynamic_outbox").fetchone(),("discarded",))
+
+    def test_g10_revoked_prepared_and_receipt_before_dispatch(self):
+        p=self.prepare()
+        with self.assertRaisesRegex(ProtocolError,"dynamic_receipt_before_dispatch"):
+            self.a.neg.observe(p["body"],author_id=ACCOUNTS["ragna"],repository=REPO,
+                repository_id=99,number=2,remote_id=999,generation=self.gen,owners=self.owners)
+        self.control.stop()
+        self.control.resume()
+        self.gen=self.control.generation()
+        self.assertFalse(self.tick(self.a))
+        self.assertEqual(self.remote.posts,[])
+        with closing(self.a.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT state FROM dynamic_outbox").fetchone(),("discarded",))
+
+    def test_g11_interrupted_turn_one_new_paid_attempt(self):
+        self.a.scan(self.control,generation=self.gen,owners=self.owners,permitted=lambda:True)
+        q=self.a.neg.claim(self.gen,self.owners)
+        self.assertIsNotNone(q)
+        self.a=self.node("ragna")
+        self.a.scan(self.control,generation=self.gen,owners=self.owners,permitted=lambda:True)
+        retry=self.a.neg.claim(self.gen,self.owners)
+        self.assertEqual(retry["trigger"],"recovery:"+q["id"])
+        self.assertFalse(self.a.neg.finish(q,{"action":"wait"},"late",self.gen,self.owners))
+        self.a=self.node("ragna")
+        self.assertFalse(self.tick(self.a))
+        with closing(self.a.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT used FROM dynamic_negotiation").fetchone(),(2,))
+        self.assertEqual(self.remote.posts,[])
+
+    def test_g12_interrupted_turn_changed_context_is_not_retried(self):
+        self.a.scan(self.control,generation=self.gen,owners=self.owners,permitted=lambda:True)
+        self.assertIsNotNone(self.a.neg.claim(self.gen,self.owners))
+        self.remote.comments[0]["body"]="New information"
+        self.a=self.node("ragna")
+        self.assertFalse(self.tick(self.a))
+        with closing(self.a.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT used FROM dynamic_negotiation").fetchone(),(1,))
+        self.assertEqual(self.remote.posts,[])

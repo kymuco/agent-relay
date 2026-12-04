@@ -63,6 +63,9 @@ class Negotiation:
             db.execute("""CREATE TABLE IF NOT EXISTS dynamic_route_context(
                 repository_id INTEGER,number INTEGER,observed_at INTEGER,body BLOB,
                 PRIMARY KEY(repository_id,number))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS dynamic_dispatch(
+                event_id TEXT PRIMARY KEY,attempt_id TEXT UNIQUE NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('prepared','submitted')))""")
             db.execute("UPDATE dynamic_turns SET state='interrupted' WHERE state='claimed'")
 
     def _scope(self,db,oid,generation,owners):
@@ -219,6 +222,22 @@ class Negotiation:
                 # with the first decision rather than emit a redundant turn.
                 trigger=next((t for t in reversed(triggers) if not db.execute(
                     "SELECT 1 FROM dynamic_turns WHERE objective_id=? AND trigger=?",(oid,t)).fetchone()),None)
+                if not trigger and self.context_required:
+                    # One new, paid cognitive attempt for an interrupted
+                    # original trigger, only on the exact still-current
+                    # context. Never reuse a response or retry a retry.
+                    latest=triggers[-1]
+                    row=db.execute("""SELECT id,snapshot FROM dynamic_turns
+                        WHERE objective_id=? AND trigger=? AND state='interrupted'""",
+                        (oid,latest)).fetchone()
+                    if row:
+                        old=decode(row[1])
+                        retry="recovery:"+row[0]
+                        if (snapshot=={k:v for k,v in old.items() if k!="remaining_turns"}
+                                and not db.execute("SELECT 1 FROM dynamic_outbox WHERE turn_id=?",(row[0],)).fetchone()
+                                and not db.execute("SELECT 1 FROM dynamic_turns WHERE objective_id=? AND trigger=?",
+                                    (oid,retry)).fetchone()):
+                            trigger=retry
                 if not trigger:
                     continue
                 tid=new_id()
@@ -279,7 +298,103 @@ class Negotiation:
             db.execute("UPDATE dynamic_turns SET state='queued',conversation_id=? WHERE id=?",(cid,claim["id"]))
             return True
 
-    def reserve(self,generation,owners,*,verified=None,allow_native_reports=False,allow_chain_acks=False,allow_completion=False):
+    def _reserve_dispatch(self,db,eid,m,number,body,tracked):
+        require(not db.execute("SELECT 1 FROM dynamic_dispatch WHERE event_id=?",(eid,)).fetchone(),
+                "dynamic_dispatch_already_reserved")
+        require(db.execute("UPDATE dynamic_outbox SET state='claimed' WHERE id=? AND state='queued'",
+            (eid,)).rowcount==1,"dynamic_dispatch_claim")
+        result=dict(event_id=eid,repository=m["repository"],repository_id=m["repository_id"],
+                    number=number,body=body)
+        if tracked:
+            attempt=new_id()
+            db.execute("INSERT INTO dynamic_dispatch VALUES (?,?,'prepared')",(eid,attempt))
+            result["dispatch_id"]=attempt
+        return result
+
+    def recover_prepared(self,generation,owners):
+        """Requeue only positively known pre-send reservations.
+
+        Called by the single Host collaboration lane under control admission.
+        No inference from a missing GitHub comment. Legacy or submitted
+        claims remain uncertain; the original event and budget are retained.
+        """
+        with closing(self.ledger.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            rows=db.execute("""SELECT o.id,o.objective_id,d.attempt_id
+                FROM dynamic_outbox o JOIN dynamic_dispatch d ON d.event_id=o.id
+                WHERE o.state='claimed' AND d.state='prepared'""").fetchall()
+            for eid,oid,attempt in rows:
+                require(not db.execute("SELECT 1 FROM dynamic_receipts WHERE event_id=?",(eid,)).fetchone(),
+                        "dynamic_prepared_receipt_conflict")
+                state="queued" if self._scope(db,oid,generation,owners) else "discarded"
+                db.execute("UPDATE dynamic_outbox SET state=? WHERE id=? AND state='claimed'",(state,eid))
+                db.execute("DELETE FROM dynamic_dispatch WHERE event_id=? AND attempt_id=? AND state='prepared'",
+                    (eid,attempt))
+            return len(rows)
+
+    def begin_dispatch(self,p,generation,owners):
+        """Commit the irreversible uncertainty boundary BEFORE external POST."""
+        with closing(self.ledger.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("""SELECT o.objective_id,o.number,o.body,o.state,d.attempt_id,d.state
+                FROM dynamic_outbox o JOIN dynamic_dispatch d ON d.event_id=o.id WHERE o.id=?""",
+                (p["event_id"],)).fetchone()
+            if not row or row[1:]!=(p["number"],p["body"],"claimed",p.get("dispatch_id"),"prepared"):
+                return False
+            scope=self._scope(db,row[0],generation,owners)
+            if not scope:
+                return False
+            m=scope["manifest"]
+            if (m["repository"],m["repository_id"])!=(p["repository"],p["repository_id"]):
+                return False
+            # Re-run the existing reservation gates on this exact effect
+            # within the same control admission as the dispatch marker.
+            # A separate model turn or a new event is never generated.
+            if self.context_required:
+                current=self._snapshot(db,m["id"],scope)
+                if p["number"] not in current["routes"]:
+                    return False
+                e=read_message(p["body"])
+                from collaboration_dynamic_completion import is_vote,reservation
+                from collaboration_dynamic_reporting import is_report,valid_reservation
+                from collaboration_dynamic_chain import is_ack,valid_ack_reservation
+                eid=p["event_id"]
+                if is_vote(db,eid):
+                    if not reservation(db,self,scope,eid,p["number"],p["body"],{(m["repository_id"],p["number"])}):
+                        return False
+                elif is_report(db,eid):
+                    if not valid_reservation(db,self,scope,eid,p["number"],p["body"]):
+                        return False
+                elif is_ack(db,eid):
+                    if not valid_ack_reservation(db,self,scope,eid,p["number"],p["body"]):
+                        return False
+                else:
+                    saved=db.execute("""SELECT t.snapshot FROM dynamic_turns t JOIN dynamic_outbox o
+                        ON o.turn_id=t.id WHERE o.id=?""",(eid,)).fetchone()
+                    if not saved:
+                        return False
+                    prior=decode(saved[0])
+                    if current["context"].get(str(p["number"]))!=prior["context"].get(str(p["number"])):
+                        return False
+                    if e["kind"] in ("offer","accept"):
+                        activity=current.get("project_activity")
+                        if activity!=prior.get("project_activity"):
+                            return False
+                        offer=e["payload"] if e["kind"]=="offer" else next(
+                            (c["offer"] for c in current["graph"] if c["id"]==e["commitment_id"]),None)
+                        if not offer or not activity_effect(activity,e["kind"],offer,self.ledger.agent):
+                            return False
+                if uncertain_route(db,m["repository"],m["repository_id"],p["number"],exclude=eid):
+                    return False
+                if not is_vote(db,eid):
+                    try:
+                        self._preview(db,e,scope,generation,owners)
+                    except ProtocolError:
+                        return False
+            return db.execute("UPDATE dynamic_dispatch SET state='submitted' WHERE event_id=? AND attempt_id=? AND state='prepared'",
+                (p["event_id"],p["dispatch_id"])).rowcount==1
+
+    def reserve(self,generation,owners,*,verified=None,allow_native_reports=False,allow_chain_acks=False,allow_completion=False,tracked=False):
         """Returns one immutable publication request, once, before adapter I/O."""
         with closing(self.ledger.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
@@ -300,8 +415,7 @@ class Negotiation:
                         continue
                     if uncertain_route(db,m["repository"],m["repository_id"],number,exclude=eid):
                         continue
-                    db.execute("UPDATE dynamic_outbox SET state='claimed' WHERE id=?",(eid,))
-                    return dict(event_id=eid,repository=m["repository"],repository_id=m["repository_id"],number=number,body=body)
+                    return self._reserve_dispatch(db,eid,m,number,body,tracked)
                 if frozen(db,oid):
                     continue
                 from collaboration_dynamic_reporting import is_report,valid_reservation
@@ -356,9 +470,7 @@ class Negotiation:
                 except ProtocolError:
                     db.execute("UPDATE dynamic_outbox SET state='discarded' WHERE id=?",(eid,))
                     continue
-                db.execute("UPDATE dynamic_outbox SET state='claimed' WHERE id=?",(eid,))
-                m=scope["manifest"]
-                return dict(event_id=eid,repository=m["repository"],repository_id=m["repository_id"],number=number,body=body)
+                return self._reserve_dispatch(db,eid,m,number,body,tracked)
         return None
 
     def observe(self,body,*,author_id,repository,repository_id,number,remote_id,generation,owners):
@@ -379,6 +491,9 @@ class Negotiation:
             require(scope is not None and number in scope["routes"],"negotiation_route")
             m=scope["manifest"]
             require(repository==m["repository"] and repository_id==m["repository_id"],"negotiation_repository")
+            if e.get("actor")==self.ledger.agent:
+                phase=db.execute("SELECT state FROM dynamic_dispatch WHERE event_id=?",(e.get("event_id"),)).fetchone()
+                require(phase is None or phase==("submitted",),"dynamic_receipt_before_dispatch")
             from collaboration_dynamic_completion import PROTOCOL,observe,initialize
             if e.get("protocol")==PROTOCOL:
                 initialize(db)

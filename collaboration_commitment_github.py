@@ -84,8 +84,11 @@ class GitHubNegotiation:
                     continue
                 v=self.neg.ledger.view(oid,owner=owner,generation=generation)
                 counts=dict(db.execute("SELECT state,count(*) FROM dynamic_outbox WHERE objective_id=? GROUP BY state",(oid,)))
+                prepared=db.execute("""SELECT count(*) FROM dynamic_outbox o JOIN dynamic_dispatch d ON d.event_id=o.id
+                    WHERE o.objective_id=? AND o.state='claimed' AND d.state='prepared'""",(oid,)).fetchone()[0]
                 lines.append(f"{oid} · {m['repository']} · routes {decode(routes)} · live={v['authority_live']}"
-                    f" · turns {used}/{limit} · queued {counts.get('queued',0)} · uncertain {counts.get('claimed',0)}")
+                    f" · turns {used}/{limit} · queued {counts.get('queued',0)} · prepared {prepared}"
+                    f" · uncertain {counts.get('claimed',0)-prepared}")
                 attention=db.execute("SELECT last_slot,selected_at,visits FROM dynamic_attention WHERE objective_id=?",(oid,)).fetchone()
                 if attention:
                     lines.append(f"Attention · slot {attention[0]} · selected {attention[2]} times · at {attention[1]}")
@@ -264,7 +267,10 @@ class GitHubNegotiation:
         return verified
 
     def tick(self,control,client,send,*,generation,owners,permitted,forbidden_ids=(),native=None):
-        if not permitted() or not self.scopes(generation,owners):
+        if not permitted():
+            return False
+        control.admit(generation,lambda:self.neg.recover_prepared(generation,owners))
+        if not self.scopes(generation,owners):
             return False
         # A single existing collaboration lane owns this adapter. Throttle
         # scans; cognition and publication need a fresh complete scan.
@@ -295,8 +301,13 @@ class GitHubNegotiation:
         p=control.admit(generation,lambda:self.neg.reserve(generation,owners,verified=verified,
                                                            allow_native_reports=native is not None,
                                                            allow_chain_acks=self.source_review is not None,
-                                                           allow_completion=self.objective_completion is not None))
+                                                           allow_completion=self.objective_completion is not None,
+                                                           tracked=True))
         if p:
+            if not permitted() or not control.admit(generation,lambda:self.neg.begin_dispatch(p,generation,owners)):
+                return True
+            # Beyond this boundary a crash or failure is ambiguous. Do
+            # not retry a POST merely because its receipt is missing.
             if not permitted():
                 return True
             path=f"/repos/{p['repository']}/issues/{p['number']}"
