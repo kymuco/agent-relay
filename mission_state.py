@@ -70,6 +70,7 @@ class MissionPolicy:
     semantic_repair_enabled: bool = False
     dynamic_origins: frozenset[str] = frozenset()
     project_agency_enabled: bool = False
+    agency_evidence_projects: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -244,6 +245,8 @@ class MissionStore:
             reason = "project_scope_changed"
         elif grant.get("agency_origin") and not policy.project_agency_enabled:
             reason = "project_agency_disabled"
+        elif (grant.get("agency_origin") or {}).get("settlement_policy") and grant["project"] not in policy.agency_evidence_projects:
+            reason = "agency_settlement_disabled"
         elif (project_reason := project_mission_reason(db,grant,now)):
             reason = project_reason
         elif grant.get("semantic_repair_policy") and not policy.semantic_repair_enabled:
@@ -292,7 +295,7 @@ class MissionStore:
             raise MissionRejected("agency_transaction_required")
         if _agency_origin is not None:
             if (shared_origin is not None or message_id is not None or not policy.project_agency_enabled
-                    or not autonomous or not integration or auto_completion or auto_evidence
+                    or not autonomous or not integration
                     or request.max_tasks!=1 or request.max_worker_turns!=1 or request.max_decisions!=12):
                 raise MissionRejected("agency_origin_denied")
         if type(auto_evidence) is not bool or (auto_evidence and not auto_completion):
@@ -338,7 +341,8 @@ class MissionStore:
             self._refresh(db, policy, now)
             if _agency_origin is not None:
                 from project_agency_admission import validate_creation
-                message_id=validate_creation(db,_agency_origin,request,owner_user_id,policy,now,self.journal.agent_id)
+                message_id=validate_creation(db,_agency_origin,request,owner_user_id,policy,now,self.journal.agent_id,
+                    auto_completion=auto_completion,auto_evidence=auto_evidence)
             if project_mission_paused(db,owner_user_id,policy.chat_id,request.project,repository):
                 raise MissionRejected("project_mission_paused")
             if shared_origin is not None:
@@ -830,6 +834,26 @@ class MissionStore:
                 from project_task_results import accept_completed
                 accept_completed(db,m,checksum,policy,now)
             return dict(state="completed",reason="host_admitted_completion",completion_sha256=checksum)
+
+    def settle_agency_mission(self,policy,*,idle):
+        """Close only a conclusively stopped agency child; no task acceptance."""
+        if idle is not True:
+            return None
+        from project_agency_settlement import stopped_reason
+        with closing(self.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.journal._check_identity(db)
+            now=int(self.clock())
+            self._refresh(db,policy,now)
+            m=self._with_cognition(db,self._row(db.execute(
+                "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
+            why=stopped_reason(m,policy,now)
+            if why is None:
+                return None
+            if db.execute("""UPDATE missions SET status='invalidated',ended_at=?,end_reason=?
+                WHERE mission_id=? AND status='active'""",(now,why,m["mission_id"])).rowcount!=1:
+                return None
+            return dict(mission_id=m["mission_id"],state="invalidated",reason=why)
 
     def recover_completion(self):
         """A network observation lost to a restart is never replayed automatically."""

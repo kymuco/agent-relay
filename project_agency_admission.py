@@ -49,6 +49,15 @@ def parent_reason(db,grant,now=None):
             or grant["expires_at"]-grant["created_at"]>30*60
             or grant["merge_allowed"] is not False or grant["peer_delegation_allowed"] is not False):
         return "agency_parent_scope"
+    from project_agency_settlement import SETTLEMENT_POLICY
+    from mission_finish import AUTO_COMPLETION
+    from mission_auto_evidence import AUTO_EVIDENCE
+    mode=g.get("settlement_policy")
+    if (mode!=origin.get("settlement_policy") or (mode is not None and mode!=SETTLEMENT_POLICY)
+            or (mode is None and (grant.get("completion_policy") is not None or grant.get("evidence_policy") is not None))
+            or (mode is not None and (grant.get("completion_policy")!=AUTO_COMPLETION
+                or grant.get("evidence_policy")!=AUTO_EVIDENCE))):
+        return "agency_settlement_authority"
     if not exists(db,"project_task_mission_bindings"):
         return "agency_binding_missing"
     b=db.execute("""SELECT objective_id,task_key,fingerprint FROM project_task_mission_bindings
@@ -58,11 +67,17 @@ def parent_reason(db,grant,now=None):
     return None
 
 
-def validate_creation(db,origin,request,owner,policy,now,agent_id):
+def validate_creation(db,origin,request,owner,policy,now,agent_id,*,auto_completion=False,auto_evidence=False):
     """Only the same transaction's exact fresh debit may mint a child."""
     parent=_parent(db,origin)
     require(parent is not None,"agency_parent_missing")
     g,r=parent
+    from project_agency_settlement import SETTLEMENT_POLICY
+    mode=g.get("settlement_policy")
+    require(mode==origin.get("settlement_policy")
+        and (mode is None or mode==SETTLEMENT_POLICY)
+        and auto_completion is (mode is not None) and auto_evidence is (mode is not None)
+        and (mode is None or request.project in policy.agency_evidence_projects),"agency_settlement_authority")
     require(r[1] is None and g["created_at"]<=r[6]<=now<g["expires_at"]
         and now+request.minutes*60<=g["expires_at"] and request.minutes<=MISSION_LIMITS["max_minutes"]
         and g["owner"]==owner and g["chat"]==policy.chat_id and g["generation"]==policy.generation
@@ -118,13 +133,17 @@ class AgencyAdmission:
             origin=dict(grant_id=gid,grant_sha256=digest(g),debit_id=debit["id"],
                 objective_id=oid,task_key=t["key"],fingerprint=c["fingerprint"],
                 graph_revision=rev,opportunity=opportunity,context_sha256=context_sha)
+            auto=g.get("settlement_policy") is not None
+            if auto:
+                origin["settlement_policy"]=g["settlement_policy"]
             # Leave a one-second guard for the next clock read in create.
             minutes=min(MISSION_LIMITS["max_minutes"],(g["expires_at"]-now-1)//60)
             require(minutes>=1,"agency_deadline_too_close")
             request=MissionRequest(g["project"]["alias"],minutes,12,1,1,t["description"],tuple(t["criteria"]))
             m=self.missions.create(request,owner_user_id=owner,message_id=None,policy=policy,
                 arm_cognition=True,admission_preview=True,execution_grant=True,arm_review=True,
-                integration=True,autonomous=True,_agency_db=db,_agency_origin=origin)
+                integration=True,autonomous=True,auto_completion=auto,auto_evidence=auto,
+                _agency_db=db,_agency_origin=origin)
             mid=m["mission_id"]
             db.execute("INSERT INTO project_mission_links VALUES (?,?,?)",(mid,oid,now))
             db.execute("INSERT INTO project_task_mission_bindings VALUES (?,?,?,?,?)",

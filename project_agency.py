@@ -122,6 +122,9 @@ class AgencyStore:
                 limits=dict(plan=plans,mission=missions),
                 per_mission=dict(MISSION_LIMITS),scope="isolated_branches_only",
                 merge_allowed=False,peer_delegation_allowed=False,auto_renew=False)
+            if missions and p["alias"] in policy.agency_evidence_projects:
+                from project_agency_settlement import SETTLEMENT_POLICY
+                g["settlement_policy"]=dict(SETTLEMENT_POLICY)
             db.execute("""INSERT INTO project_agency_grants(id,objective_id,owner,chat,body)
                 VALUES (?,?,?,?,?)""",(gid,oid,owner,policy.chat_id,canonical(g)))
             return gid

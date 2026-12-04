@@ -248,6 +248,7 @@ class Config:
     project_knowledge_enabled: bool = False
     project_consolidation_enabled: bool = False
     project_agency_enabled: bool = False
+    project_agency_settlement_enabled: bool = False
     project_planning_enabled: bool = False
     project_intent_enabled: bool = False
     project_intent_cognition: bool = False
@@ -461,6 +462,7 @@ class Config:
             project_knowledge_enabled=os.getenv('PROJECT_KNOWLEDGE','off').strip().lower()=='on',
             project_consolidation_enabled=os.getenv('PROJECT_CONSOLIDATION','off').strip().lower()=='on',
             project_agency_enabled=os.getenv('PROJECT_AGENCY','off').strip().lower()=='on',
+            project_agency_settlement_enabled=os.getenv('PROJECT_AGENCY_SETTLEMENT','off').strip().lower()=='on',
             project_planning_enabled=os.getenv('PROJECT_PLANNING','off').strip().lower()=='on',
             project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
             project_intent_cognition=os.getenv('PROJECT_INTENT_COGNITION','off').strip().lower()=='on',
@@ -735,6 +737,10 @@ class AgentRelay:
                 and getattr(config,'project_planning_enabled',False)
                 and getattr(config,'project_knowledge_enabled',False)):
             raise ValueError('Project Agency requires Mission Fence, Planning and Knowledge')
+        if getattr(config,'project_agency_settlement_enabled',False) and not (
+                getattr(config,'project_agency_enabled',False) and config.mission_execution_enabled
+                and config.mission_cognition_enabled and config.action_mode=='execute'):
+            raise ValueError('Agency Settlement requires Project Agency and native execution/cognition')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -1981,7 +1987,10 @@ class AgentRelay:
                              shared_revision_enabled=self.config.collaboration_shared_revision is True,
                              semantic_repair_enabled=getattr(self.config,'mission_self_correction',False) is True,
                              dynamic_origins=dynamic_origins,
-                             project_agency_enabled=getattr(self.config,"project_agency_enabled",False) is True)
+                             project_agency_enabled=getattr(self.config,"project_agency_enabled",False) is True,
+                             agency_evidence_projects=self._test_evidence_projects() if (
+                                 getattr(self.config,"project_agency_settlement_enabled",False)
+                                 and getattr(self,"artifact_projects",None)) else frozenset())
 
     def _consume_project_intent(self,update,*,acknowledge=True):
         """Explicit project intent receipt before cursor; never dispatches a model.
@@ -5757,6 +5766,28 @@ class AgentRelay:
         except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
             LOG.warning("Automatic completion deferred (%s)",type(exc).__name__)
 
+    def _tick_agency_settlement(self):
+        if (not getattr(self.config,"project_agency_settlement_enabled",False)
+                or self.missions is None or self.work is None or self._shutdown.is_set()
+                or self.control.paused or (self._mission_thread is not None and self._mission_thread.is_alive())):
+            return
+        if not self._native_worker_lock.acquire(blocking=False):
+            return
+        try:
+            generation=self.control.generation()
+            idle=self.work.admission_snapshot().get("status") not in ("queued","running")
+            if not idle:
+                return
+            result=self.control.admit(generation,lambda:self.missions.settle_agency_mission(
+                self._mission_policy(generation),idle=True))
+            if result:
+                LOG.info("Project mission settled without completion · %s · %s",
+                    result["mission_id"],result["reason"])
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            LOG.warning("Agency settlement deferred (%s)",type(exc).__name__)
+        finally:
+            self._native_worker_lock.release()
+
     def _collect_mission_results(self) -> None:
         if self.missions is None or self.work is None:
             return
@@ -5872,6 +5903,7 @@ class AgentRelay:
                 self._tick_auto_evidence()
                 self._tick_goal_evaluation()
                 self._tick_mission_completion()
+                self._tick_agency_settlement()
                 self._tick_collaboration()
                 self._tick_natural_observation()
                 updates = self.api.call('getUpdates', {

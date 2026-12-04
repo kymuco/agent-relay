@@ -588,6 +588,40 @@ partial rejection, revoke, provenance, dependency readiness, and
 planning feedback. They are not live evidence or an end-to-end
 native completion gate test.
 
+## NA-09.6d2 — Autonomous Mission Settlement
+
+Opt in via `PROJECT_AGENCY_SETTLEMENT=on` in addition to Project Agency
+and native execute/cognition configuration. New mission-bearing allowances
+for aliases in the configured artifact + local unittest workspace set
+record immutable settlement policy. Existing grants are not expanded;
+unsupported aliases retain the prior manual-completion behavior.
+A child with this policy receives existing automatic evidence and
+completion policies, no semantic repair, no additional worker turn,
+and no automatic format recovery. Native evidence uses the existing
+one-shot source/test/scope acquisition gates and current project
+allowlists. Completion uses the existing goal assessment and remote HEAD
+admission, with task projection in the same transaction. Parent and
+child policies must match exactly; removing the settlement configuration
+or evidence project fences a live child. No post-expiry authority.
+
+After existing native ticks, a guarded Host tick checks a free worker
+lock, idle WorkState, no running mission thread, live generation and
+active child in an immediate journal transaction. Only conclusive
+noncompletion conditions (observed initial stop, terminal initial/review
+failure, interrupted dispatch, review stop, exhausted child task/worker
+budget, terminal goal failure or unsatisfied criteria, blocked/interrupted
+completion, exhausted evidence attempt or excessive goal context) settle
+the child as invalidated with a specific agency_settled_* reason.
+No task acceptance or completion record is produced. Existing terminal
+feedback exposes the reason to planning. Pending attempts are not treated
+as terminal. Ambiguous stalls, missing result/lineage and other uncertain
+conditions remain bounded by the original deadline; no general liveness
+guarantee. No cancellation/rollback of already submitted external effects.
+No scheduler admission yet. S01–S08 test policy opt-in/legacy compatibility,
+live fences, idle and claimed guards, actual local settlement and synthetic
+terminal decisions; actual evidence acquisition and successful automatic
+completion still require a live integration trial.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before
