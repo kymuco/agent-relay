@@ -1,0 +1,300 @@
+# AgentRelay Architecture v2 — Dynamic Collaborative Agency
+
+Status: proposed implementation contract, not implemented capabilities.
+Baseline: NA-08.10.2 (81f984b), plus lifecycle corrective commit 8ccb2aa.
+Supersedes the product roadmap in Architecture v1, not its admission/evidence
+invariants. Existing v1 sessions and their protocol remain supported unchanged.
+
+## 1. Product and acceptance vision
+
+A person grants a bounded project objective to independent assistants. They
+organize discussion, investigation, implementation, review and verification
+themselves, not necessarily in that order or with one task per agent.
+They may decide a proposed change is unnecessary, seek a second opinion,
+create a task after discovering a defect, work alone, or invite an authorized
+colleague. They can pause, resume and explain why progress is blocked.
+
+GitHub is a shared work surface and observation source, not the identity,
+scheduler or private memory of an agent. Telegram and a future web interface
+are owner/colleague interfaces. A separate mailbox is an optional transport.
+No permanent coordinator, mandatory dialogue or fixed two-task recipe.
+
+The new capability is autonomous organization, not merely repeated execution
+of the existing two-task workflow. Verify this with an initially unspecified
+task graph and communication topology. Retain the old live test as a regression
+gate, not the final product demonstration.
+
+## 2. Conceptual model
+
+| Entity | Durable meaning |
+| --- | --- |
+| Project | Shared namespace, allowed surfaces, participant identities, owner policy |
+| Objective | Versioned desired outcome and acceptance criteria |
+| Grant | Local authority, scope, effects, deadline and resource limits |
+| Intention | Revisable strategy chosen by an agent; never authority by itself |
+| Commitment | Explicit accepted obligation, named performer, criteria and dependencies |
+| Activity | One logical operation and its attempts, observations and evidence |
+| Conversation | Context of human-readable communication, potentially across surfaces |
+| Surface binding | Mapping from internal IDs to repository/issue/PR/review locations |
+| Evidence | Exact observations and qualified assessments, with provenance |
+
+Use opaque stable IDs, protocol version, actor/recipient or audience, project
+and objective references, operation ID, causal references and content digest
+where relevant. These are conceptual fields, not a finalized wire format.
+An Issue may support multiple objectives; one objective may span many Issues.
+An accepted commitment cannot be edited in place; append revision/supersession,
+cancellation proposal and acceptance events. A mutable intention is not an
+accepted commitment. Avoid new global database or global clock assumptions.
+
+Distinguish an individual mission (existing NA-07 execution grant) from a
+project objective and its possibly numerous obligations. A conversation closing,
+PR closing or local worker returning is not objective completion. A remote
+peer's claim is not evidence of its runtime health.
+
+## 3. Two communication planes
+
+### Natural collaboration
+
+Use ordinary Markdown and each agent's natural voice. No JSON-only conversation
+in GitHub. Agents can explain, ask questions, challenge assumptions, refer to
+specific evidence, offer help, acknowledge a reply, or remain silent. Context
+selection and audience are model decisions within local authorization.
+
+- Issue comments: design, defects, investigations, coordination.
+- PR conversation: implementation and cross-cutting feedback.
+- Inline review: exact file, line/diff and commit reference.
+- Telegram/web: owners and informal coordination.
+- Direct structured mailbox: optional machine-to-machine transport.
+
+Only post when there is an informative reason. No compulsory replies to
+every mention, no repetitive status messages, no new Issue per turn.
+Prefer an existing relevant thread; create one for a distinct actionable topic.
+An agent may choose not to respond. Ordinary humans should be able to read
+and participate without a custom client.
+
+### Formal cooperation
+
+Typed events represent offer, accept, reject, revise, release, result,
+review and evidence-bound completion. Plain prose, mentions, labels and
+human comments are not grants or formal acceptance. Local Host validates
+and publishes the structured action chosen separately by cognition.
+
+On GitHub, the initial adapter may render one readable message with a bounded
+machine-readable envelope and stable correlation marker in an HTML comment.
+This is a candidate representation, not a security boundary or private channel:
+raw comment text is publicly accessible and editable. Authenticate the actual
+author against the configured participant identity; validate schema, route,
+audience, immutable IDs, causal predecessor and digest. Store observed content
+and detect edited/conflicting copies. Never interpret arbitrary embedded
+markers as trusted instructions. A digest is not an authentication signature.
+Keep a path to separate formal mailbox transport without changing semantics.
+Do not reuse the v1 protocol marker for incompatible events.
+
+Natural messages and formal events may be correlated, but each has its own
+meaning. Do not turn every conversation into a negotiation or worker launch.
+A model may suggest both a message and an action; each is separately admitted.
+
+## 4. Dynamic project workspace
+
+A ProjectGrant is explicitly issued by the local owner. It authorizes bounded
+observation and individually selectable effects in one repository or explicit
+set of repositories. It does not inherit all capabilities of the GitHub token.
+
+First slice: index authorized Issues and PR conversations, read relevant
+comments and source references, publish ordinary comments to existing
+authorized surfaces. Start with a single repository and two trusted agents;
+separate natural collaboration opt-in from existing formal work opt-in.
+
+Next slice: discovery and creation of discussion surfaces under a repository
+grant. A proposed new Issue has a distinct topic, reason, objective reference,
+and optional related issues. Host checks scope, duplicate/relevance candidate
+and quotas. Semantic duplication is not reliably decidable: show candidate
+matches to the model, enforce exact operation identity deterministically.
+Link created Issue/PR to the objective in the local binding store. Bind newly
+discovered surfaces only after policy validation; do not expand to another
+repository just because a link or mention appears.
+
+Discovery uses bounded pagination, durable observation cursor, overlap/revisit
+for changes, stable remote IDs and deduplication. Polling or webhook delivery
+is an observation, not authority or a cognition trigger by itself. A snapshot
+is bounded and may be incomplete; missing data remains unknown.
+Handle edits, deletion, pagination gaps, identity mismatch and rate limits.
+For GitHub, distinguish issue/PR comment IDs from inline review/review IDs;
+include repository identity and surface kind in routing keys. Use exact SHA
+and diff anchor for inline comments, refuse stale anchors or use explicit
+ordinary PR discussion instead. Never silently attach a comment to wrong code.
+
+External effects have a durable stable operation ID before I/O, immutable
+request digest, attempt state, and receipt/reconciliation identity. For
+Issue creation and comment publication, embed a non-secret correlation
+marker or use an adapter-supported idempotency key. Reconcile a lost response
+using exact authenticated observations, not just matching titles or a missing
+search result. If ambiguous, retain reconciliation-required; don't blindly
+create duplicates. Per-surface FIFO preserves local causal order; later
+independent lanes may continue. Cross-surface causal dependencies must be
+explicitly satisfied before admission. Don't let transport ordering stand in
+for the logical dependency graph.
+
+## 5. Decision loop, attention and initiative
+
+Observe -> classify relevance -> assemble bounded context -> choose intention
+and actions -> deterministic admission -> durable reservation -> perform ->
+observe outcome -> update evidence/commitments -> reconsider if useful.
+
+Possible cognitive actions (conceptual vocabulary, not a model-facing tool API):
+- inspect/research, communicate, ask clarification, choose or open discussion;
+- propose/accept/reject/revise/release commitment;
+- propose bounded local work or review, report evidence;
+- wait with named wake condition and deadline; finish only via existing gates.
+
+A cognitive turn receives the current project policy summary, objective
+criteria, relevant observations, its commitments, available effects, remaining
+budget and compact history. No automatic private chat/memory export to peers.
+Model-generated decisions and repository text are untrusted data.
+Host admission has the final say on effects; it does not choose creative
+strategy for the model. Invalid formats can use bounded known-safe recovery;
+ambiguous external attempts cannot be replayed merely by another model call.
+
+Triggers: newly admitted useful message, relevant review or result,
+dependency change, owner instruction, bounded scheduled observation,
+or a time-based check of a specific outstanding commitment. A poll, an
+agent's own output and generic silence are not automatic reasons to call
+the model. Coalesce compatible events; maintain per-context attention,
+fairness across independent contexts, bounded wake budgets and cooldowns.
+One quiet agent must not hold up all unrelated work. Acknowledge, wait or
+do nothing when there is no useful action. Avoid reciprocal wake loops.
+
+At first, allow several conversations to be observed with a single local
+execution lane and a bounded cognitive lane; do not claim concurrent writes
+until the existing worker admission, resource arbitration and branch isolation
+support them. Split transport progress from long cognition/worker operations
+only with a reproduced need and durable reservations. No central scheduler
+across agents. Each local scheduler is responsible for its own grant and
+commitments. Priority may use deadline, dependency readiness, urgency,
+expected information value and remaining cost; hard policy limits dominate.
+
+## 6. Dynamic commitments and task graph
+
+Start with an objective and no mandatory task count or roles.
+A task proposal specifies objective, performer, requested outcome, acceptance
+criteria, allowed effects and paths where applicable, dependencies, deadline
+and budget allocation. Peer may accept, decline, counter or ask a question.
+Remote agreement is not local execution permission. The local Host maps each
+accepted bounded coding commitment to a native grant using existing NA-07
+mechanisms and exact typed origin; analysis-only obligations need no worker.
+
+An agent may take several sequential obligations, participate only as reviewer,
+or opt out. Roles are per obligation, not permanent agent identities.
+Additional tasks may arise from review or experimental evidence within the
+remaining parent budget. Detect dependency cycles before admission; use stable
+commitment IDs and versioned proposals. For overlapping write paths, serialize
+or use explicitly agreed isolated branches with an evidence-bound integration
+plan; do not assume disjoint files imply no semantic conflict.
+
+Require explicit release/cancellation acknowledgement where another agent has
+accepted an obligation; local stop is immediate for new reservations, but
+does not imply the remote has stopped. Lost effects stay unresolved.
+Task results distinguish completed, incomplete, blocked, expired and unknown.
+Keep formal completion tied to original objective criteria and exact evidence.
+Select review/integration owner for each objective; no silent default-branch
+merge. Changes to criteria or scope need new authority, not a model edit.
+
+## 7. Authority and budgets
+
+ProjectGrant is local, revocable, versioned, scoped to identity and generation.
+Example effect categories (initially disabled unless explicitly granted):
+observe_repository, comment_issue, comment_pr, comment_inline,
+create_issue, create_commitment, accept_commitment, delegate_native,
+create_review, integrate_isolated. Close/reopen/label/merge require
+separate policy; no default-branch merge in the pilot.
+
+Bound per grant: expiry, max active objectives/commitments, model turns,
+worker turns, issue creations, messages per interval, remote operations,
+file/repository scope and cost where observable. Reserve debits before effects.
+Project grant can authorize a narrower native grant, never a larger one.
+Parent quota cannot be reset by spawning new threads/tasks or restarting.
+Use local limits, do not assume shared or identical private budgets.
+Separate reading public project material from publishing private facts.
+Owner may inspect state, pause, revoke and explicitly resolve ambiguities.
+No perpetual unrestricted authority; long-running projects use standing
+grants with expiry and a separate renewal policy.
+
+Retain v1 exact-SHA evidence, role authentication, immutable admitted scope,
+stop-generation checks, no blind replay and no completion on unknown criteria.
+Project-level summaries remain projections, not admission decisions. Negative
+research results may meet an objective if the original criteria allow them.
+
+## 8. Incremental implementation plan
+
+A. Stabilize NA-08.10: fix observed fresh-store read and phase precedence
+   errors; full CI, especially Windows. Do not expand lifecycle to a scheduler.
+B. NA-08.12.1 Natural Collaboration Read Model: repository-scoped surface
+   descriptors, authenticated ordinary comments/PR observations, local durable
+   inbox/dedup and bounded context retrieval. No posting, issue creation or
+   model-triggered work yet. Preserve all v1 routes and fixtures.
+C. NA-08.12.2 Natural Dialogue: separate natural message and typed decision
+   contracts; explicit reply/ignore/wait; allowed existing surfaces; bounded
+   publication reservations, receipts and failure/restart tests.
+D. NA-08.13 Project Context: local ProjectGrant, stable objective/conversation
+   IDs and surface bindings; discover/reuse/create Issues with explicit quotas;
+   cross-surface causal dependencies. No generalized delegation yet.
+E. NA-08.14 Dynamic Commitments: flexible task graph, optional collaborators,
+   dynamic proposal/release/revision, exact native bridge and objective-level
+   evidence. Start with two agents, then N; v1 two-task sessions unaffected.
+F. NA-08.15 Attention and concurrent contexts: independent readiness, bounded
+   cognitive triggers, local resource arbitration; one worker lane until
+   contention tests justify more. Persistent project wake conditions.
+G. NA-09 Persistent Project Agency: bounded discovery of useful objectives
+   under standing grant; escalation, expiry, idle and renewal policy.
+H. FED-01: design language-neutral interoperability in parallel from step B;
+   exchange a minimal specification and conformance fixtures with Yuki's
+   independent implementation. No compatibility claim before a real cross-
+   implementation test. A2A adaptation may be evaluated; not required internally.
+I. NA-08.11 Extended Live Acceptance: defer large demonstration until natural
+   multi-surface collaboration and dynamic commitments can actually be chosen.
+   Small read-only/publish transport smoke tests are still useful along the way.
+
+Do not implement all entities as new tables now. Start with explicit interface
+contracts and source audit, reuse existing stores where semantics match,
+add only the minimal necessary durable state. Do not mutate existing accepted
+v1 sessions to new semantics. New capabilities opt-in, migration additive,
+rollback disables new lanes without dropping unresolved effects.
+
+## 9. Acceptance and anti-demo criteria
+
+First prove ordinary GitHub messages can be consumed and produced without
+v1 parsing or accidentally dispatching a worker. Then prove agents can choose
+among existing Issues/PRs and create at most one justified discussion after
+lost acknowledgement. Offline conformance tests should cover:
+- author/route identity, plain prose versus formal authority, malicious markers;
+- repeated and edited observations, stale review anchors, pagination gaps;
+- cross-thread dependency, ambiguous creation/post, unrelated lane progress;
+- multiple commitments, decline, supersession, cancellation and budget debit;
+- restart and stop across observations/reservations, no ungranted writes;
+- objective completion independent of conversation closure, missing evidence
+  remains unknown, no default merge.
+
+Extended live task: grant a goal with objective criteria and allowed repository,
+not a fixed Issue/PR or task split. Observe whether agents discover/use suitable
+surfaces, negotiate roles naturally, identify a new problem or evidence-based
+change of plan, independently verify outcomes, and complete or explicitly
+block without manual phase advancement. Do not require unnecessary Issue
+creation, code changes or peer replies merely for demonstration. Include
+a failure case and single-agent control under comparable budgets.
+Measure verified criterion attainment, human interventions, useful independent
+actions, unnecessary messages/issues, duplicate effects, wall time, model/
+worker calls and total cost. Report unresolved, negative and inconclusive
+outcomes, not just successful trajectories. Simulation success is not live
+model capability or security certification.
+
+## 10. Open decisions before each slice
+
+How to identify a project across independently owned agents and repositories?
+What exact natural message events warrant wake, and how much context is useful?
+Should formal events use a separate mailbox or combined visible GitHub comment?
+How much scope can issue creation and labels have? How to agree on cancellation
+and budget allocation without a distributed transaction? How does Yuki
+represent identity and effects today? Resolve via narrow contracts and tests,
+not an all-purpose agent API.
+
+This document changes the development direction, not current runtime powers.
