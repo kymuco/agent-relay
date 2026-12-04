@@ -141,6 +141,52 @@ generation/scope fences, restart, identity, oldest eligible selection
 and Host thread/stop failure.
 
 
+## NA-09.3a — Durable Task Graph & Atomic Plan Revisions
+
+Opt in with `PROJECT_TASK_GRAPH=on` and `PROJECT_KERNEL=on`.
+A task is durable metadata, not a mission or an execution grant. Each
+objective has its own graph revision (initially 0); task identity is
+(objective UUID, stable local key). Maximum 64 retained tasks per
+objective and 12 operations per atomic patch. Keys are never reused.
+Dependencies may reference existing or newly added keys in the same
+objective; the complete candidate graph must be acyclic and closed.
+
+An open task is ready only if every prerequisite is owner-accepted.
+Cancelled prerequisites remain blocking until an explicit dependency
+revision. Terminal accepted/cancelled nodes are immutable. Acceptance
+requires prior ready state and explicit owner reason; it is not a test,
+verified result, or objective completion. The owner can introduce a
+replacement task and rewire open dependants. Independent tasks continue
+to be represented independently. Priority 0–100, then creation revision
+and key, gives a deterministic advisory next candidate. No dispatch.
+
+Each patch includes exact base_revision. The current generation/owner
+and repository scope gate writes through the existing Host command.
+The full patch, new state, history and source receipt commit atomically.
+Replay of the same source returns its original revision; stale patches
+cannot overwrite later changes. This does not yet make Telegram project
+commands durable before cursor advancement (the NA-09.2 guarantee is
+specific to /intent). Read-only queries remain usable while paused.
+
+Bootstrap interface:
+```
+/project@BOT plan OBJECTIVE_ID | {"base_revision":0,"ops":[{"op":"add","key":"research","title":"Research","description":"Compare approaches","criteria":["Record alternatives"],"priority":80,"depends_on":[]}]}
+/project@BOT tasks OBJECTIVE_ID
+/project@BOT task OBJECTIVE_ID research
+/project@BOT plan-history OBJECTIVE_ID
+```
+Patch operations: add/revise (all task fields), accept/cancel (key and
+reason). A revise changes only an open task. `tasks` accepts offset;
+`plan-history` accepts exclusive revision cursor. Snapshot includes all
+bounded graph nodes; the Telegram presentation is paginated. History
+preserves original normalized patches. Existing MissionStore and
+collaboration ledgers are unchanged. No model inference, automatic
+task-to-mission binding, task completion from evidence, or actual
+steering at this stage. NA-09.3b will add bounded planning proposals
+against exact graph snapshots and admission without execution authority.
+G01–G09 cover recovery, readiness, cycles, CAS, replay, acceptance,
+cancellation, scope, bounds, history and Host control.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

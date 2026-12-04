@@ -242,6 +242,7 @@ class Config:
     collaboration_join_max_minutes: int = 120
     collaboration_join_max_turns: int = 12
     project_kernel_enabled: bool = False
+    project_task_graph_enabled: bool = False
     project_intent_enabled: bool = False
     project_intent_cognition: bool = False
     project_intent_cognition_ack: bool = False
@@ -448,6 +449,7 @@ class Config:
             collaboration_dynamic_priority_attention=os.getenv('COLLABORATION_DYNAMIC_PRIORITY_ATTENTION','off').strip().lower()=='on',
             collaboration_cross_lane_attention=os.getenv('COLLABORATION_CROSS_LANE_ATTENTION','off').strip().lower()=='on',
             project_kernel_enabled=os.getenv('PROJECT_KERNEL','off').strip().lower()=='on',
+            project_task_graph_enabled=os.getenv('PROJECT_TASK_GRAPH','off').strip().lower()=='on',
             project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
             project_intent_cognition=os.getenv('PROJECT_INTENT_COGNITION','off').strip().lower()=='on',
             project_intent_cognition_ack=os.getenv('PROJECT_INTENT_READ_ONLY_ACK','off').strip().lower()=='on',
@@ -701,6 +703,8 @@ class AgentRelay:
                 or intent_client is None or any(intent_client is x for x in
                     (client,coordinator_client,developer_client,image_client,mission_client,collaboration_cwa_client))):
             raise ValueError('Intent cognition requires explicit read-only acknowledgement and independent CWA client')
+        if getattr(config,'project_task_graph_enabled',False) and not getattr(config,'project_kernel_enabled',False):
+            raise ValueError('Project Task Graph requires Project Kernel')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -770,6 +774,10 @@ class AgentRelay:
         if getattr(config,'project_kernel_enabled',False):
             from project_kernel import ProjectKernel
             self.project_kernel = ProjectKernel(self.events)
+        self.project_task_graph = None
+        if getattr(config,'project_task_graph_enabled',False):
+            from project_task_graph import TaskGraph
+            self.project_task_graph = TaskGraph(self.project_kernel)
         self.project_intents = None
         if getattr(config,'project_intent_enabled',False):
             from project_intent import IntentInbox
@@ -1994,8 +2002,17 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
-                    return command(kernel,verb,arg,owner=owner,policy=policy,message_id=message["message_id"])
-                if verb in ("help","list","show"):
+                    if verb in ("plan","tasks","task","plan-history"):
+                        graph=getattr(self,"project_task_graph",None)
+                        if graph is None:
+                            return "Project Task Graph отключён."
+                        from project_task_graph import command as graph_command
+                        return graph_command(graph,verb,arg,owner=owner,policy=policy,message_id=message["message_id"])
+                    reply=command(kernel,verb,arg,owner=owner,policy=policy,message_id=message["message_id"])
+                    if verb=="help" and getattr(self,"project_task_graph",None) is not None:
+                        reply+="\nplan OBJECTIVE_ID | JSON\ntasks OBJECTIVE_ID [offset]\ntask OBJECTIVE_ID KEY\nplan-history OBJECTIVE_ID [before]"
+                    return reply
+                if verb in ("help","list","show","tasks","task","plan-history"):
                     reply=run()
                 else:
                     reply=self.control.admit(generation,run)
