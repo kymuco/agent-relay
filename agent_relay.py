@@ -243,6 +243,7 @@ class Config:
     collaboration_join_max_turns: int = 12
     project_kernel_enabled: bool = False
     project_task_graph_enabled: bool = False
+    project_planning_enabled: bool = False
     project_intent_enabled: bool = False
     project_intent_cognition: bool = False
     project_intent_cognition_ack: bool = False
@@ -450,6 +451,7 @@ class Config:
             collaboration_cross_lane_attention=os.getenv('COLLABORATION_CROSS_LANE_ATTENTION','off').strip().lower()=='on',
             project_kernel_enabled=os.getenv('PROJECT_KERNEL','off').strip().lower()=='on',
             project_task_graph_enabled=os.getenv('PROJECT_TASK_GRAPH','off').strip().lower()=='on',
+            project_planning_enabled=os.getenv('PROJECT_PLANNING','off').strip().lower()=='on',
             project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
             project_intent_cognition=os.getenv('PROJECT_INTENT_COGNITION','off').strip().lower()=='on',
             project_intent_cognition_ack=os.getenv('PROJECT_INTENT_READ_ONLY_ACK','off').strip().lower()=='on',
@@ -705,6 +707,8 @@ class AgentRelay:
             raise ValueError('Intent cognition requires explicit read-only acknowledgement and independent CWA client')
         if getattr(config,'project_task_graph_enabled',False) and not getattr(config,'project_kernel_enabled',False):
             raise ValueError('Project Task Graph requires Project Kernel')
+        if getattr(config,'project_planning_enabled',False) and not (getattr(config,'project_task_graph_enabled',False) and getattr(config,'project_intent_cognition',False)):
+            raise ValueError('Project planning requires Task Graph and acknowledged Intent Cognition')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -789,6 +793,12 @@ class AgentRelay:
             from project_intent_cognition import IntentCognition
             self.intent_cognition = IntentCognition(self.project_intents, intent_client, self._cwa_send, registry)
             self.intent_cognition.recover()
+        self.project_planning = None
+        self._planning_thread = None
+        if getattr(config,'project_planning_enabled',False):
+            from project_planning import PlanningLane
+            self.project_planning = PlanningLane(self.project_task_graph,self.project_intents,intent_client,self._cwa_send,registry)
+            self.project_planning.recover()
         self.mission_cognition = (MissionCognition(mission_client, registry, self._cwa_send,
                                                    agent_name=self.agent_name,
                                                     goal_attachment=config.mission_goal_attachment)
@@ -2002,6 +2012,12 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
+                    if verb in ("plan-next","plan-status"):
+                        planner=getattr(self,"project_planning",None)
+                        if planner is None:
+                            return "Project Planning отключён."
+                        from project_planning import command as planning_command
+                        return planning_command(planner,verb,arg,owner=owner,policy=policy,message_id=message["message_id"])
                     if verb in ("plan","tasks","task","plan-history"):
                         graph=getattr(self,"project_task_graph",None)
                         if graph is None:
@@ -2011,8 +2027,10 @@ class AgentRelay:
                     reply=command(kernel,verb,arg,owner=owner,policy=policy,message_id=message["message_id"])
                     if verb=="help" and getattr(self,"project_task_graph",None) is not None:
                         reply+="\nplan OBJECTIVE_ID | JSON\ntasks OBJECTIVE_ID [offset]\ntask OBJECTIVE_ID KEY\nplan-history OBJECTIVE_ID [before]"
+                    if verb=="help" and getattr(self,"project_planning",None) is not None:
+                        reply+="\nplan-next OBJECTIVE_ID\nplan-status REQUEST_ID"
                     return reply
-                if verb in ("help","list","show","tasks","task","plan-history"):
+                if verb in ("help","list","show","tasks","task","plan-history","plan-status"):
                     reply=run()
                 else:
                     reply=self.control.admit(generation,run)
@@ -4334,6 +4352,9 @@ class AgentRelay:
             return
         if self._intent_thread is not None and self._intent_thread.is_alive():
             return
+        planning=getattr(self,"_planning_thread",None)
+        if planning is not None and planning.is_alive():
+            return
         if time.monotonic()<self._intent_next_poll:
             return
         self._intent_next_poll=time.monotonic()+30
@@ -4353,6 +4374,47 @@ class AgentRelay:
                 except (OSError,sqlite3.Error,ValueError):
                     pass
             LOG.warning("Intent cognition deferred (%s); no replay of reserved turn",type(exc).__name__)
+
+    def _run_project_planning(self,claim,generation):
+        lane=self.project_planning
+        decision=cid=None
+        try:
+            if self._run_permitted(generation) and lane.live(claim,self._mission_policy(generation)):
+                decision,cid=lane.turn(claim)
+        except Exception as exc:
+            LOG.warning("Project planning failed (%s)",type(exc).__name__)
+        try:
+            if not self._shutdown.is_set():
+                saved=self.control.admit(generation,lambda:lane.finish(claim,self._mission_policy(generation),
+                    decision=decision,cid=cid))
+                if saved is not None:
+                    return
+            lane.finish(claim,self._mission_policy(),permitted=False)
+        except (OSError,sqlite3.Error,ValueError) as exc:
+            LOG.warning("Planning return not recorded (%s); no replay",type(exc).__name__)
+
+    def _tick_project_planning(self):
+        lane=getattr(self,"project_planning",None)
+        if lane is None or self.control.paused or self._shutdown.is_set():
+            return
+        if any(t is not None and t.is_alive() for t in (self._planning_thread,self._intent_thread)):
+            return
+        generation=self.control.generation()
+        claim=None
+        try:
+            claim=self.control.admit(generation,lambda:lane.claim(self._mission_policy(generation)))
+            if claim is None:
+                return
+            self._planning_thread=threading.Thread(target=self._run_project_planning,args=(claim,generation),
+                name="AgentRelayProjectPlanning",daemon=True)
+            self._start_managed_thread(self._planning_thread)
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            if claim is not None:
+                try:
+                    lane.finish(claim,self._mission_policy(),permitted=False)
+                except (OSError,sqlite3.Error,ValueError):
+                    pass
+            LOG.warning("Project planning interrupted (%s)",type(exc).__name__)
 
     def _tick_mission_cognition(self) -> None:
         if self.mission_cognition is None or self._shutdown.is_set() or self.control.paused:
@@ -5631,6 +5693,7 @@ class AgentRelay:
                     except (OSError, sqlite3.Error, ValueError) as exc:
                         LOG.warning('NA-07.3 refresh deferred (%s)', type(exc).__name__)
                 self._tick_project_intent()
+                self._tick_project_planning()
                 self._tick_mission_cognition()
                 self._tick_mission_admission()
                 self._tick_mission_dispatch()

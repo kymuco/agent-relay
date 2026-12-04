@@ -187,6 +187,39 @@ against exact graph snapshots and admission without execution authority.
 G01–G09 cover recovery, readiness, cycles, CAS, replay, acceptance,
 cancellation, scope, bounds, history and Host control.
 
+## NA-09.3b — Adaptive Planning Cognition
+
+Opt in with `PROJECT_PLANNING=on`, task graph, intent inbox and acknowledged
+intent cognition enabled. `/project@BOT plan-next OBJECTIVE_ID` records one
+owner-authorized metadata planning request; `/project@BOT plan-status REQUEST_ID`
+reads its disposition. At most four pending requests and one per objective.
+The existing dedicated intent client is reused serially, never concurrently;
+human-intent classification has scheduling precedence. A fresh ordinary
+conversation is used and known work/main or previously admitted intent/planning
+conversation IDs are rejected. The read-only acknowledgement is not a provider ACL.
+
+The Host captures exact goal/criteria, repository/direction, full bounded graph,
+latest eight project intents (raw body, owner classification and advisory model
+proposal), and source watermark. Context capped at 100 KB UTF-8, no silent
+truncation of graph. Older intents are counted but not sent; this is not full
+project memory. The digest binds claim and generation. New receipt, manual
+classification, change to included cognition, graph revision or scope fences
+a late result. Owner request grants exactly one add/revise metadata patch
+(max six operations); no cancel/accept, no execution, no objective completion.
+Empty ops records no_change. The exact validated patch and disposition are
+committed with the graph revision in one transaction. Graph history source
+message is the owner planning request, not an owner-authored patch; the
+planning request stores model decision and revision. Structural checks do
+not prove semantic usefulness. New tasks are not dispatched. A request is
+bound to generation, but snapshot is taken at claim, not at receipt.
+Claimed turns after restart are interrupted, never replayed. No implicit
+continuous planning or automatic follow-on calls. Existing /project command
+delivery caveat remains; committed requests survive restart.
+
+P01–P07 cover replay, exact revision admission, human intent fences,
+malformed/terminal/cyclic patches, recovery, no-change, owner/identity and
+Host serialization/stop. NA-09.4 owns live steering and applied direction.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

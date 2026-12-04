@@ -124,40 +124,44 @@ class TaskGraph:
         request=dict(objective_id=oid,patch=patch)
         def apply(db,now):
             self._objective(db,oid,owner,policy,writable=True)
-            rev,tasks=self._load(db,oid)
-            require(rev==patch["base_revision"],"task_stale_revision")
-            newrev=rev+1
-            # Acceptance must refer to a previously existing ready task,
-            # never a newly created or newly unblocked item in this patch.
-            before={k:readiness(t,tasks) for k,t in tasks.items()}
-            for op in patch["ops"]:
-                k,action=op["key"],op["op"]
-                if action=="add":
-                    require(k not in tasks,"task_key_used")
-                    tasks[k]=dict(key=k,state="open",created_revision=newrev,revision=newrev,
-                        reason="",**{f:op[f] for f in ("title","description","criteria","priority","depends_on")})
-                    continue
-                require(k in tasks and tasks[k]["state"]=="open","task_not_open")
-                old=tasks[k]
-                if action=="revise":
-                    tasks[k]={**old,**{f:op[f] for f in ("title","description","criteria","priority","depends_on")},
-                        "revision":newrev}
-                else:
-                    require(action!="accept" or before[k]=="ready","task_not_ready")
-                    tasks[k]={**old,"revision":newrev,"state":"accepted" if action=="accept" else "cancelled",
-                        "reason":op["reason"]}
-            validate_graph(tasks)
-            for op in patch["ops"]:
-                k=op["key"]
-                db.execute("""INSERT INTO project_tasks VALUES (?,?,?)
-                    ON CONFLICT(objective_id,task_key) DO UPDATE SET body=excluded.body""",
-                    (oid,k,canonical(tasks[k])))
-            db.execute("""INSERT INTO project_task_heads VALUES (?,?)
-                ON CONFLICT(objective_id) DO UPDATE SET revision=excluded.revision""",(oid,newrev))
-            db.execute("INSERT INTO project_task_revisions VALUES (?,?,?,?,?,?,?)",
-                (oid,newrev,canonical(patch),owner,policy.chat_id,message_id,now))
-            return str(newrev)
+            return str(self.apply_patch(db,oid,patch,owner,policy.chat_id,message_id,now))
         return int(self.kernel.change(owner,policy,message_id,"task_graph_revised",request,apply))
+
+    def apply_patch(self,db,oid,patch,owner,chat,message_id,now):
+        """Internal mutation; caller must check authority in same transaction."""
+        rev,tasks=self._load(db,oid)
+        require(rev==patch["base_revision"],"task_stale_revision")
+        newrev=rev+1
+        # Acceptance must refer to a previously existing ready task,
+        # never a newly created or newly unblocked item in this patch.
+        before={k:readiness(t,tasks) for k,t in tasks.items()}
+        for op in patch["ops"]:
+            k,action=op["key"],op["op"]
+            if action=="add":
+                require(k not in tasks,"task_key_used")
+                tasks[k]=dict(key=k,state="open",created_revision=newrev,revision=newrev,
+                    reason="",**{f:op[f] for f in ("title","description","criteria","priority","depends_on")})
+                continue
+            require(k in tasks and tasks[k]["state"]=="open","task_not_open")
+            old=tasks[k]
+            if action=="revise":
+                tasks[k]={**old,**{f:op[f] for f in ("title","description","criteria","priority","depends_on")},
+                    "revision":newrev}
+            else:
+                require(action!="accept" or before[k]=="ready","task_not_ready")
+                tasks[k]={**old,"revision":newrev,"state":"accepted" if action=="accept" else "cancelled",
+                    "reason":op["reason"]}
+        validate_graph(tasks)
+        for op in patch["ops"]:
+            k=op["key"]
+            db.execute("""INSERT INTO project_tasks VALUES (?,?,?)
+                ON CONFLICT(objective_id,task_key) DO UPDATE SET body=excluded.body""",
+                (oid,k,canonical(tasks[k])))
+        db.execute("""INSERT INTO project_task_heads VALUES (?,?)
+            ON CONFLICT(objective_id) DO UPDATE SET revision=excluded.revision""",(oid,newrev))
+        db.execute("INSERT INTO project_task_revisions VALUES (?,?,?,?,?,?,?)",
+            (oid,newrev,canonical(patch),owner,chat,message_id,now))
+        return newrev
 
     def snapshot(self,oid,*,owner,policy):
         self.kernel.scope(owner,policy)
