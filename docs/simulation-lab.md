@@ -194,3 +194,31 @@ not a real developer process, remote repository, or semantic certification.
 No patched admission/checkpoint projections in V08–V10; V07 retains the
 older projected-evidence fixture. Production code is unchanged. The full
 threaded Host scheduler and actual model/worker calls remain outside the lab.
+
+## NA-08.10.1 — Unified Lifecycle (read-only projection)
+
+```powershell
+python -m unittest discover -s tests -p "test_agency_lifecycle.py" -v
+```
+
+Owner commands: `/mission@BOT lifecycle [mission_id]` and
+`/colab@BOT lifecycle [shared_id]`. No ID selects the latest owned objective.
+Both commands expose a common versioned local projection, reason, wake
+condition, deadline, original budget, exact recorded HEAD/completion identity,
+and outstanding observations. Shared view includes the local native mission
+only by exact typed origin and owner (including revision origin).
+No state changes, automatic retries, new permissions or remote requests.
+MissionStore.inspect does not refresh expiry/authority or mutate rows.
+A past durable claim is not proof that its process is alive. Native and
+collaboration DB snapshots are separate, not an atomic cross-store view.
+Peer result is a recorded claim, peer runtime is unknown. Thread outbox counts
+can include unrelated activities. Historical recorded completion is not
+revoked by subsequent stop/expiry. Unknown/unmapped states fail closed in the
+projection; readiness is a candidate, not a scheduler guarantee. No code,
+goal text, model response or private worker data is included.
+
+L01–L07 cover negotiation recovery, exact native/evidence chain, semantic repair
+candidate, unresolved launch/delivery, read-only expiry and owner isolation,
+historical joint completion, and blocked joint evaluation. Tests use the real
+simulation stores. Next: verify CI, characterize incomplete/misleading
+readiness projections, and only then consider lifecycle-driven scheduling.

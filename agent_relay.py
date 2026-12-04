@@ -1805,6 +1805,14 @@ class AgentRelay:
         try:
             if store is None:
                 reply="Collaboration отключён."
+            elif verb=="lifecycle":
+                from agency_lifecycle import shared,render
+                dialogues=getattr(self,"dialogues",None)
+                policy=self._mission_policy()
+                projects=self._test_evidence_projects()
+                reply=render(shared(dialogues,policy,owner=sender["id"],identity=arg.strip(),
+                    missions=self.missions,paused=self.control.paused,
+                    artifact_projects=projects,test_projects=projects)) if dialogues else "Shared Mission отключён."
             elif verb in ("shared","shared-manifest","shared-work","shared-status"):
                 from collaboration_shared import command as shared_command
                 dialogues=getattr(self,"dialogues",None)
@@ -2339,6 +2347,13 @@ class AgentRelay:
                 mission = self.missions.latest(self._mission_policy())
                 reply = ('Миссий пока нет.' if mission is None else
                          ledger_status(mission['task_ledger'],int(argument) if argument else 1))
+            elif verb == 'lifecycle':
+                from agency_lifecycle import native,render
+                policy=self._mission_policy()
+                projects=self._test_evidence_projects()
+                snapshot=self.missions.inspect(owner_user_id=sender['id'],mission_id=argument.strip())
+                reply=render(native(snapshot,policy,int(self.missions.clock()),paused=self.control.paused,
+                    artifact_projects=projects,test_projects=projects))
             elif verb == 'status' and not argument:
                 mission = self.missions.latest(self._mission_policy())
                 reply = ('Миссий пока нет.' if mission is None else

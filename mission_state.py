@@ -410,6 +410,27 @@ class MissionStore:
                 "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE chat_id=? AND message_id=?",
                 (chat_id,message_id)).fetchone()))
 
+    def inspect(self, *, owner_user_id, mission_id="", shared_origin=None):
+        """Consistent read snapshot, without _refresh, claims or mutations."""
+        from collaboration_protocol import encode, matches, ID_RE
+        if type(owner_user_id) is not int or (mission_id and not matches(mission_id,ID_RE)):
+            return None
+        if mission_id and shared_origin is not None:
+            return None
+        with closing(self.journal._connect()) as db:
+            db.execute("BEGIN")
+            self.journal._check_identity(db)
+            if shared_origin is not None:
+                row=db.execute("""SELECT m.grant_body,m.status,m.ended_at,m.end_reason
+                    FROM missions m JOIN mission_shared_origins o ON o.mission_id=m.mission_id
+                    WHERE o.origin=?""",(encode(shared_origin).decode("utf-8"),)).fetchone()
+            else:
+                row=db.execute("""SELECT grant_body,status,ended_at,end_reason FROM missions
+                    WHERE (?='' OR mission_id=?) ORDER BY seq DESC""",(mission_id,mission_id))
+                row=next((r for r in row if json.loads(r[0])["owner_user_id"]==owner_user_id),None)
+            m=self._row(row)
+            return self._with_cognition(db,m) if m and m["owner_user_id"]==owner_user_id else None
+
     def latest(self, policy: MissionPolicy) -> dict | None:
         """Refresh expiry/authority against current Host facts; no work binding."""
         with closing(self.journal._connect()) as db, db:
