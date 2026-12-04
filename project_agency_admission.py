@@ -6,7 +6,7 @@ and exact candidate admission are the bootstrap interface.
 import json
 import time
 from project_kernel import ident,require
-from project_agency import HEX64,MISSION_LIMITS
+from project_agency import HEX64,MISSION_LIMITS,RUNTIME_POLICY
 from project_mission_fence import fingerprint,exists
 from project_intent_cognition import digest
 
@@ -52,6 +52,9 @@ def parent_reason(db,grant,now=None):
     from project_agency_settlement import SETTLEMENT_POLICY
     from mission_finish import AUTO_COMPLETION
     from mission_auto_evidence import AUTO_EVIDENCE
+    runtime=g.get("runtime_policy")
+    if runtime!=origin.get("runtime_policy") or runtime not in (None,RUNTIME_POLICY):
+        return "agency_runtime_authority"
     mode=g.get("settlement_policy")
     if (mode!=origin.get("settlement_policy") or (mode is not None and mode!=SETTLEMENT_POLICY)
             or (mode is None and (grant.get("completion_policy") is not None or grant.get("evidence_policy") is not None))
@@ -73,6 +76,9 @@ def validate_creation(db,origin,request,owner,policy,now,agent_id,*,auto_complet
     require(parent is not None,"agency_parent_missing")
     g,r=parent
     from project_agency_settlement import SETTLEMENT_POLICY
+    runtime=g.get("runtime_policy")
+    require(runtime==origin.get("runtime_policy") and runtime in (None,RUNTIME_POLICY)
+        and (runtime is None or policy.agency_runtime_enabled),"agency_runtime_authority")
     mode=g.get("settlement_policy")
     require(mode==origin.get("settlement_policy")
         and (mode is None or mode==SETTLEMENT_POLICY)
@@ -109,7 +115,7 @@ class AgencyAdmission:
         require(missions.journal.path==self.kernel.journal.path
             and missions.journal.agent_id==self.kernel.journal.agent_id,"agency_journal_mismatch")
 
-    def admit(self,gid,opportunity,context_sha,*,owner,policy):
+    def admit(self,gid,opportunity,context_sha,*,owner,policy,automatic=False):
         from mission_state import MissionRequest
         self.kernel.scope(owner,policy)
         require(policy.project_agency_enabled and policy.execution_enabled,"agency_execution_disabled")
@@ -120,7 +126,7 @@ class AgencyAdmission:
             require(row is not None and row[2:4]==(owner,policy.chat_id),"agency_not_found")
             now=int(self.missions.clock())
             self.missions._refresh(db,policy,now)
-            v=self.discovery.evaluate(db,gid,policy,now=now)
+            v=self.discovery.evaluate(db,gid,policy,now=now,automatic=automatic)
             c=v["candidate"]
             require(c is not None and c["kind"]=="mission" and c["opportunity"]==opportunity
                 and c["context_sha256"]==context_sha,"agency_candidate_stale")
@@ -133,6 +139,8 @@ class AgencyAdmission:
             origin=dict(grant_id=gid,grant_sha256=digest(g),debit_id=debit["id"],
                 objective_id=oid,task_key=t["key"],fingerprint=c["fingerprint"],
                 graph_revision=rev,opportunity=opportunity,context_sha256=context_sha)
+            if g.get("runtime_policy") is not None:
+                origin["runtime_policy"]=g["runtime_policy"]
             auto=g.get("settlement_policy") is not None
             if auto:
                 origin["settlement_policy"]=g["settlement_policy"]

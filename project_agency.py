@@ -20,6 +20,7 @@ MAX_LIVE=4
 PAGE=10
 MISSION_LIMITS=dict(max_minutes=30,max_tasks=1,max_worker_turns=1,max_decisions=12)
 KINDS=("plan","mission")
+RUNTIME_POLICY="continuous_activity_v1"
 
 
 class AgencyStore:
@@ -63,6 +64,8 @@ class AgencyStore:
         require(all(n>=0 for n in remaining.values()),"agency_budget_corrupt")
         if revoked is not None:
             state="revoked"
+        elif g.get("runtime_policy") is not None and (g["runtime_policy"]!=RUNTIME_POLICY or not policy.agency_runtime_enabled):
+            state="runtime_disabled"
         elif g["generation"]!=policy.generation:
             state="generation_changed"
         elif owner not in policy.owners or chat!=policy.chat_id:
@@ -86,23 +89,31 @@ class AgencyStore:
         eligible={k:state=="live" and remaining[k]>0
             and (k!="mission" or (policy.execution_enabled and g["expires_at"]-now>=60)) for k in KINDS}
         return dict(grant=g,state=state,used=used,remaining=remaining,eligible=eligible,
-            revoked_at=revoked,revoked_message_id=msg,dispatch_implemented=False)
+            revoked_at=revoked,revoked_message_id=msg,
+            dispatch_implemented=g.get("runtime_policy")==RUNTIME_POLICY and policy.agency_runtime_enabled)
 
     @staticmethod
     def _row(db,gid):
         return db.execute("""SELECT id,objective_id,owner,chat,body,revoked_at,revoked_message_id
             FROM project_agency_grants WHERE id=?""",(gid,)).fetchone()
 
-    def start(self,oid,minutes,plans,missions,*,owner,policy,message_id):
+    def start(self,oid,minutes,plans,missions,*,owner,policy,message_id,automatic=False):
         oid=ident(oid)
         require(type(minutes) is int and 1<=minutes<=MAX_MINUTES
             and type(plans) is int and 0<=plans<=MAX_PLANS
             and type(missions) is int and 0<=missions<=MAX_MISSIONS
             and plans+missions>0,"agency_limits")
+        require(type(automatic) is bool,"agency_runtime_mode")
         request=dict(objective_id=oid,minutes=minutes,plans=plans,missions=missions)
+        if automatic:
+            request["runtime_policy"]=RUNTIME_POLICY
         def apply(db,now):
             p,o=self._objective(db,oid,owner,policy,writable=True)
             require(not missions or policy.execution_enabled,"agency_execution_disabled")
+            if automatic:
+                require(policy.agency_runtime_enabled,"agency_runtime_disabled")
+                require(not missions or p["alias"] in policy.agency_evidence_projects,
+                    "agency_runtime_requires_evidence_project")
             require(not paused(db,owner,policy.chat_id,p["alias"],p["repository"]),"agency_project_paused")
             # No implicit replacement of a live allowance. Retain all expired,
             # exhausted and revoked grants. The cap includes paused grants.
@@ -122,6 +133,8 @@ class AgencyStore:
                 limits=dict(plan=plans,mission=missions),
                 per_mission=dict(MISSION_LIMITS),scope="isolated_branches_only",
                 merge_allowed=False,peer_delegation_allowed=False,auto_renew=False)
+            if automatic:
+                g["runtime_policy"]=RUNTIME_POLICY
             if missions and p["alias"] in policy.agency_evidence_projects:
                 from project_agency_settlement import SETTLEMENT_POLICY
                 g["settlement_policy"]=dict(SETTLEMENT_POLICY)
@@ -203,10 +216,12 @@ class AgencyStore:
 def command(agency,verb,arg,*,owner,policy,message_id):
     args=dict(owner=owner,policy=policy)
     words=arg.split()
-    if verb=="agency-start":
+    if verb in ("agency-start","agency-run"):
         require(len(words)==4,"agency_syntax")
-        gid=agency.start(words[0],*(number(w) for w in words[1:]),message_id=message_id,**args)
-        return "Activity allowance recorded · "+gid+" · automatic dispatch not implemented"
+        auto=verb=="agency-run"
+        gid=agency.start(words[0],*(number(w) for w in words[1:]),message_id=message_id,automatic=auto,**args)
+        return "Activity allowance recorded · "+gid+(" · continuous admission enabled; no execution observed" if auto
+            else " · manual admission only; automatic dispatch not implemented for this allowance")
     if verb=="agency-revoke":
         require(len(words)==1,"agency_syntax")
         agency.revoke(words[0],message_id=message_id,**args)
@@ -218,8 +233,8 @@ def command(agency,verb,arg,*,owner,policy,message_id):
         return canonical(v)
     require(verb=="agency","agency_syntax")
     v=agency.status(words[0],before=before,**args)
-    lines=["Project activity allowances · dispatch not implemented"]
-    lines.extend(f'{r["grant"]["id"]} · {r["state"]} · plans {r["remaining"]["plan"]} · missions {r["remaining"]["mission"]}'
+    lines=["Project activity allowances · continuous or manual admission"]
+    lines.extend(f'{r["grant"]["id"]} · {r["state"]} · '+("continuous" if r["grant"].get("runtime_policy")==RUNTIME_POLICY else "manual")+f' · plans {r["remaining"]["plan"]} · missions {r["remaining"]["mission"]}'
         for r in v["items"])
     if v["next_before"] is not None:
         lines.append("Next before: "+str(v["next_before"]))

@@ -249,6 +249,7 @@ class Config:
     project_consolidation_enabled: bool = False
     project_agency_enabled: bool = False
     project_agency_settlement_enabled: bool = False
+    project_agency_runtime_enabled: bool = False
     project_planning_enabled: bool = False
     project_intent_enabled: bool = False
     project_intent_cognition: bool = False
@@ -463,6 +464,7 @@ class Config:
             project_consolidation_enabled=os.getenv('PROJECT_CONSOLIDATION','off').strip().lower()=='on',
             project_agency_enabled=os.getenv('PROJECT_AGENCY','off').strip().lower()=='on',
             project_agency_settlement_enabled=os.getenv('PROJECT_AGENCY_SETTLEMENT','off').strip().lower()=='on',
+            project_agency_runtime_enabled=os.getenv('PROJECT_AGENCY_RUNTIME','off').strip().lower()=='on',
             project_planning_enabled=os.getenv('PROJECT_PLANNING','off').strip().lower()=='on',
             project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
             project_intent_cognition=os.getenv('PROJECT_INTENT_COGNITION','off').strip().lower()=='on',
@@ -741,6 +743,8 @@ class AgentRelay:
                 getattr(config,'project_agency_enabled',False) and config.mission_execution_enabled
                 and config.mission_cognition_enabled and config.action_mode=='execute'):
             raise ValueError('Agency Settlement requires Project Agency and native execution/cognition')
+        if getattr(config,'project_agency_runtime_enabled',False) and not getattr(config,'project_agency_enabled',False):
+            raise ValueError('Agency Runtime requires Project Agency')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -862,6 +866,10 @@ class AgentRelay:
         if self.project_opportunities is not None:
             from project_agency_admission import AgencyAdmission
             self.project_agency_admission = AgencyAdmission(self.project_opportunities,self.missions)
+        self.project_agency_runtime = None
+        if getattr(config,'project_agency_runtime_enabled',False):
+            from project_agency_runtime import ActivityRuntime
+            self.project_agency_runtime = ActivityRuntime(self.project_opportunities,self.project_agency_admission)
         self.mission_cognition = (MissionCognition(mission_client, registry, self._cwa_send,
                                                    agent_name=self.agent_name,
                                                     goal_attachment=config.mission_goal_attachment)
@@ -1990,7 +1998,8 @@ class AgentRelay:
                              project_agency_enabled=getattr(self.config,"project_agency_enabled",False) is True,
                              agency_evidence_projects=self._test_evidence_projects() if (
                                  getattr(self.config,"project_agency_settlement_enabled",False)
-                                 and getattr(self,"artifact_projects",None)) else frozenset())
+                                 and getattr(self,"artifact_projects",None)) else frozenset(),
+                             agency_runtime_enabled=getattr(self.config,"project_agency_runtime_enabled",False) is True)
 
     def _consume_project_intent(self,update,*,acknowledge=True):
         """Explicit project intent receipt before cursor; never dispatches a model.
@@ -2097,7 +2106,7 @@ class AgentRelay:
                             return "Project Opportunities отключён."
                         from project_opportunities import command as opportunity_command
                         return opportunity_command(discovery,arg,owner=owner,policy=policy)
-                    if verb in ("agency-start","agency-revoke","agency","agency-show"):
+                    if verb in ("agency-start","agency-run","agency-revoke","agency","agency-show"):
                         agency=getattr(self,"project_agency",None)
                         if agency is None:
                             return "Project Agency отключён."
@@ -2154,6 +2163,8 @@ class AgentRelay:
                         reply+="\nconsolidate PROJECT_ID MINUTES COUNT\nconsolidate-stop PROJECT_ID\nconsolidation PROJECT_ID\nconsolidation-show PROJECT_ID ATTEMPT_ID"
                     if verb=="help" and getattr(self,"project_agency",None) is not None:
                         reply+="\nagency-start OBJECTIVE_ID MINUTES PLANS MISSIONS\nagency-revoke GRANT_ID\nagency OBJECTIVE_ID\nagency-show GRANT_ID [before]\nopportunities GRANT_ID\nagency-admit GRANT_ID OPPORTUNITY_SHA CONTEXT_SHA\nagency-plan-admit GRANT_ID OPPORTUNITY_SHA CONTEXT_SHA"
+                    if verb=="help" and getattr(self,"project_agency_runtime",None) is not None:
+                        reply+="\nagency-run OBJECTIVE_ID MINUTES PLANS MISSIONS"
                     return reply
                 if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show","opportunities"):
                     reply=run()
@@ -5766,6 +5777,36 @@ class AgentRelay:
         except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
             LOG.warning("Automatic completion deferred (%s)",type(exc).__name__)
 
+    def _tick_agency_runtime(self):
+        runtime=getattr(self,"project_agency_runtime",None)
+        if runtime is None or self.control.paused or self._shutdown.is_set():
+            return
+        generation=self.control.generation()
+        plan_idle=not any(t is not None and t.is_alive() for t in (
+            getattr(self,"_intent_thread",None),getattr(self,"_planning_thread",None),
+            getattr(self,"_consolidation_thread",None)))
+        # Never reserve a native child while the existing worker slot drains.
+        locked=self._native_worker_lock.acquire(blocking=False)
+        try:
+            mission_idle=(locked and self.work is not None and self.mission_cognition is not None
+                and self.config.action_mode=="execute" and self.config.work_executor=="github"
+                and not (self._mission_thread is not None and self._mission_thread.is_alive())
+                and self.work.admission_snapshot().get("status") not in ("queued","running"))
+            if not plan_idle and not mission_idle:
+                return
+            def step():
+                if self._shutdown.is_set():
+                    return None
+                return runtime.tick(self._mission_policy(generation),plan_idle=plan_idle,mission_idle=mission_idle)
+            out=self.control.admit(generation,step)
+            if out:
+                LOG.info("Continuous agency admitted %s · %s",out["kind"],out["operation_id"])
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            LOG.warning("Continuous agency deferred (%s)",type(exc).__name__)
+        finally:
+            if locked:
+                self._native_worker_lock.release()
+
     def _tick_agency_settlement(self):
         if (not getattr(self.config,"project_agency_settlement_enabled",False)
                 or self.missions is None or self.work is None or self._shutdown.is_set()
@@ -5904,6 +5945,7 @@ class AgentRelay:
                 self._tick_goal_evaluation()
                 self._tick_mission_completion()
                 self._tick_agency_settlement()
+                self._tick_agency_runtime()
                 self._tick_collaboration()
                 self._tick_natural_observation()
                 updates = self.api.call('getUpdates', {

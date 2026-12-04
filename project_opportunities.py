@@ -3,11 +3,12 @@
 Candidates are not reservations. Recompute in the same immediate
 transaction as a future debit and operation.
 """
+import json
 from project_kernel import ident,require
 from project_intent_cognition import digest
 from project_mission_fence import fingerprint
 from project_task_graph import readiness,validate_graph
-from project_agency import MAX_LIVE
+from project_agency import MAX_LIVE,RUNTIME_POLICY
 
 ACTIONABLE=("requirement","direction","prohibition","preference","assignment","unclear")
 
@@ -66,7 +67,7 @@ class OpportunityDiscovery:
             signal["task_results"]=context["task_results"]
         return signal
 
-    def evaluate(self,db,gid,policy,*,now=None):
+    def evaluate(self,db,gid,policy,*,now=None,automatic=False):
         """One read snapshot; never reserve, refresh MissionStore or invoke models."""
         row=self.agency._row(db,ident(gid))
         require(row is not None,"agency_not_found")
@@ -77,6 +78,9 @@ class OpportunityDiscovery:
         result=dict(grant_id=gid,objective_id=oid,state=v["state"],
             remaining=v["remaining"],candidate=None,reason=v["state"],
             pending_intents=None,execution_authorized=False)
+        if automatic and (not policy.agency_runtime_enabled or g.get("runtime_policy")!=RUNTIME_POLICY):
+            result["reason"]="continuous_authority_absent"
+            return result
         if not any(v["eligible"].values()):
             if v["state"]=="live":
                 result["reason"]="no_eligible_budget"
@@ -105,6 +109,19 @@ class OpportunityDiscovery:
         if result["pending_intents"]:
             result["reason"]="human_intent_unresolved"
             return result
+        if automatic:
+            if g.get("settlement_policy") is None or g["project"]["alias"] not in policy.agency_evidence_projects:
+                result["reason"]="continuous_evidence_unavailable"
+                return result
+            # A mixed grant cannot proceed from a failed/stale plan or
+            # bypass an unreviewed new signal by exhausting its plan budget.
+            if g["limits"]["plan"] and not db.execute("""SELECT 1 FROM project_agency_debits d
+                JOIN project_agency_plan_bindings b ON b.debit_id=d.id
+                JOIN project_planning_requests p ON p.id=b.request_id
+                WHERE d.objective_id=? AND d.kind='plan' AND d.opportunity=?
+                AND p.state IN ('applied','no_change')""",(oid,op)).fetchone():
+                result["reason"]="continuous_plan_not_admitted"
+                return result
         # Stored active state can be expired but not refreshed. Read-only
         # discovery conservatively leaves that slot unavailable.
         if db.execute("SELECT 1 FROM missions WHERE status='active'").fetchone():
@@ -128,6 +145,14 @@ class OpportunityDiscovery:
             if db.execute("""SELECT 1 FROM project_task_mission_bindings
                 WHERE objective_id=? AND task_key=? AND fingerprint=?""",(oid,t["key"],fp)).fetchone():
                 continue
+            if automatic and db.execute("""SELECT 1 FROM project_task_mission_bindings b
+                JOIN missions m ON m.mission_id=b.mission_id WHERE b.objective_id=? AND b.task_key=?
+                AND json_extract(m.grant_body,'$.goal')=?
+                AND json(json_extract(m.grant_body,'$.criteria'))=json(?)""",
+                (oid,t["key"],t["description"],json.dumps(t["criteria"],ensure_ascii=False))).fetchone():
+                # Metadata-only revisions do not justify repeating the same
+                # exact goal and criteria. This is not semantic equivalence.
+                continue
             result.update(reason="ready_task",candidate=dict(kind="mission",opportunity=op,
                 task_key=t["key"],fingerprint=fp,graph_revision=rev,context_sha256=context_sha))
             return result
@@ -142,21 +167,24 @@ class OpportunityDiscovery:
             self.agency._objective(db,row[1],owner,policy)
             return self.evaluate(db,gid,policy)
 
-    def discover(self,policy):
+    def discover(self,policy,*,automatic=False):
         """Scheduler-ready snapshot, least recent debit first; no effects."""
         with self.kernel.transaction() as db:
             now=int(self.kernel.clock())
-            rows=db.execute("""SELECT g.id FROM project_agency_grants g
+            rows=db.execute("""SELECT g.id,g.owner FROM project_agency_grants g
                 WHERE g.revoked_at IS NULL AND g.chat=?
                 AND json_extract(g.body,'$.generation')=?
                 AND json_extract(g.body,'$.created_at')<=?
                 AND json_extract(g.body,'$.expires_at')>?
+                AND (?=0 OR json_extract(g.body,'$.runtime_policy')=?)
                 ORDER BY coalesce((SELECT max(d.seq) FROM project_agency_debits d
-                    WHERE d.grant_id=g.id),0),g.seq""",(policy.chat_id,policy.generation,now,now)).fetchall()
+                    WHERE d.grant_id=g.id),0),g.seq""",(policy.chat_id,policy.generation,now,now,int(automatic),RUNTIME_POLICY)).fetchall()
             result=[]
-            for gid, in rows:
-                v=self.evaluate(db,gid,policy,now=now)
+            for gid,owner in rows:
+                v=self.evaluate(db,gid,policy,now=now,automatic=automatic)
                 if v["candidate"] is not None:
+                    if automatic:
+                        v["owner"]=owner
                     result.append(v)
                     if len(result)>=MAX_LIVE:
                         break

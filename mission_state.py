@@ -71,6 +71,7 @@ class MissionPolicy:
     dynamic_origins: frozenset[str] = frozenset()
     project_agency_enabled: bool = False
     agency_evidence_projects: frozenset[str] = frozenset()
+    agency_runtime_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -245,6 +246,8 @@ class MissionStore:
             reason = "project_scope_changed"
         elif grant.get("agency_origin") and not policy.project_agency_enabled:
             reason = "project_agency_disabled"
+        elif (grant.get("agency_origin") or {}).get("runtime_policy") and not policy.agency_runtime_enabled:
+            reason = "agency_runtime_disabled"
         elif (grant.get("agency_origin") or {}).get("settlement_policy") and grant["project"] not in policy.agency_evidence_projects:
             reason = "agency_settlement_disabled"
         elif (project_reason := project_mission_reason(db,grant,now)):

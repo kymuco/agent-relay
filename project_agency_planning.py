@@ -7,7 +7,7 @@ import json
 import uuid
 
 from project_kernel import canonical,ident,require
-from project_agency import HEX64
+from project_agency import HEX64,RUNTIME_POLICY
 from project_agency_admission import _parent
 from project_mission_fence import exists,paused
 from project_intent_cognition import digest
@@ -35,6 +35,10 @@ def live(db,origin,c,policy,now):
         return False
     g,r=parent
     ctx=c["context"]
+    runtime=g.get("runtime_policy")
+    if runtime!=origin.get("runtime_policy") or runtime not in (None,RUNTIME_POLICY) or (
+            runtime is not None and not policy.agency_runtime_enabled):
+        return False
     if (r[1] is not None or not g["created_at"]<=r[6]<=now<g["expires_at"]
             or c["agent_id"]!=g["agent_id"] or c["owner"]!=g["owner"]
             or c["chat"]!=g["chat"] or c["generation"]!=g["generation"]
@@ -66,7 +70,7 @@ def invalidate_plans(db,now,*,grant_id=None,project_id=None):
             JOIN project_objectives o ON o.id=p.objective_id WHERE """+where+")",(now,param))
 
 
-def admit(discovery,gid,opportunity,context_sha,*,owner,policy):
+def admit(discovery,gid,opportunity,context_sha,*,owner,policy,automatic=False):
     agency=discovery.agency
     kernel=agency.kernel
     kernel.scope(owner,policy)
@@ -77,7 +81,7 @@ def admit(discovery,gid,opportunity,context_sha,*,owner,policy):
         row=agency._row(db,ident(gid))
         require(row is not None and row[2:4]==(owner,policy.chat_id),"agency_not_found")
         now=int(kernel.clock())
-        v=discovery.evaluate(db,gid,policy,now=now)
+        v=discovery.evaluate(db,gid,policy,now=now,automatic=automatic)
         c=v["candidate"]
         require(c is not None and c["kind"]=="plan" and c["opportunity"]==opportunity
             and c["context_sha256"]==context_sha,"agency_candidate_stale")
@@ -92,6 +96,8 @@ def admit(discovery,gid,opportunity,context_sha,*,owner,policy):
         oid=v["objective_id"]
         origin=dict(request_id=rid,grant_id=gid,grant_sha256=digest(g),debit_id=d["id"],
             objective_id=oid,opportunity=opportunity,context_sha256=context_sha)
+        if g.get("runtime_policy") is not None:
+            origin["runtime_policy"]=g["runtime_policy"]
         db.execute("""INSERT INTO project_planning_requests
             (id,objective_id,owner,chat,message_id,generation,state,created_at)
             VALUES (?,?,?,?,?,?,'queued',?)""",(rid,oid,owner,policy.chat_id,(3<<61)+seq,policy.generation,now))

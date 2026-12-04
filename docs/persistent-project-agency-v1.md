@@ -622,6 +622,53 @@ live fences, idle and claimed guards, actual local settlement and synthetic
 terminal decisions; actual evidence acquisition and successful automatic
 completion still require a live integration trial.
 
+## NA-09.6e — Continuous Activity Runtime
+
+Opt in with `PROJECT_AGENCY_RUNTIME=on` and existing Project Agency
+configuration. New explicit owner command:
+`/project@BOT agency-run OBJECTIVE_ID MINUTES PLANS MISSIONS`.
+Unlike agency-start, this records immutable continuous admission authority.
+Existing grants remain manual; no implicit migration or renewal.
+Mission-bearing continuous grants require the configured settlement and
+artifact/unittest project policy; plan-only grants need no native executor.
+The parent runtime policy is copied into child origin and verified;
+disabling runtime fences continuous children on existing admission/return
+checks. Global stop invalidates their generation. Existing explicit
+project pause/revoke semantics apply. Manual admission is unchanged and
+remains an explicit owner-controlled override, not a scheduler effect.
+
+After result collection and native settlement, one guarded Host tick
+discovers continuous candidates in least-recent-debit order. It skips busy
+lanes, checks the worker lock and WorkState for native admission, checks
+generation with ControlState.admit, and admits at most one operation.
+The exact candidate is recomputed inside the existing debit + operation
+transaction with automatic-mode checks. No model call or GitHub I/O
+in this scheduler. Existing lanes execute queued planning/native grants
+on subsequent ticks. No useful candidate means no debit or call.
+Persistent budgets, bindings and claims are the recovery state; no
+in-memory replay queue. No additional background scheduler thread.
+Polling cadence is the existing Telegram Host loop (up to the ordinary
+long-poll delay). No guarantee of fairness against legacy/shared lanes.
+
+Mixed allowances require a successful applied/no_change plan for the
+current planning signal before automatic mission admission. A failed,
+stale, absent or unaffordable fresh plan is a blocker, not authority to
+execute the old plan. Mission-only allowances may execute owner-prepared
+ready tasks. Automatic admission also suppresses an already bound task
+with identical goal and criteria, even if priority/title or dependency
+metadata changed. This is exact text comparison, not semantic retry
+detection; changed wording can still allow a new attempt. Existing
+fingerprint and budget dedup remain. No objective-completion certificate,
+automatic new objective, broad intent inference or cross-agent grant.
+Knowledge consolidation retains its separate allowance.
+
+RT01–RT09 cover old grant exclusion, local plan-to-mission admission,
+failure blocking, busy/disabled, restart/expiry, configuration, metadata
+retry, Host generation and cross-objective ordering. Model/evidence
+fixtures are synthetic. No live provider/Developer acceptance yet.
+The existing command cursor limitation remains. NA-09.7 and later live
+acceptance must validate actual distributed cooperation.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before
