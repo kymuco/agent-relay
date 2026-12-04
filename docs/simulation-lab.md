@@ -325,3 +325,35 @@ termination; finite grants and cooldown bound reciprocal exchanges.
 Tests D01–D09 cover trigger filtering, reply/ignore/wait, edits, uncertain
 delivery and independent surface, restart, stop, expiry and action parsing.
 No live GitHub/CWA test in this slice.
+
+## NA-08.13.1 — first project initiative and surface binding
+
+Opt in with `COLLABORATION_PROJECT_INITIATIVE=on` in addition to natural
+observation/dialogue. Owner command:
+`/colab@BOT project-start owner/repo 30 comment | Discuss architecture`.
+Use `create` instead of `comment` to additionally authorize one Issue creation.
+One decision and at most one publication per objective, no automatic renewal.
+`project-status` shows owned objective/effect/binding; `project-end ID` closes
+local initiative without pretending a claimed external effect was cancelled.
+
+A new successful observation after grant start supplies a bounded catalog of
+observed open Issues/PRs (up to twelve with excerpts). Model may comment on a
+candidate, create a distinct Issue (if authorized) or wait. No incoming peer
+comment is required. Host checks exact target revision, identity, pinned
+repository, owner/generation/deadline and immutable reservation; issue title
+duplicate screening uses candidate titles and a fresh bounded list. Semantic
+or global duplicate absence is NOT established. Stable operation marker and
+exact authored body/title/route observation reconcile lost responses; never
+retry a claimed POST. Durable objective-to-surface binding is not evidence
+that the goal was achieved. No work grant, task graph, repeated initiative,
+auto-join, cross-project write, issue close or merge. An Issue body alone
+does not currently wake a peer's natural-dialogue lane. For continued
+conversation each peer needs a separate existing natural grant and a new
+comment. A fresh GitHub read and POST are not atomic.
+
+Project and natural comment publication share a local per-surface uncertain
+effect barrier, including when the project feature is switched off. P01–P09
+cover initiation without inbound message, selection of PR, issue creation
+and receipt reconciliation, wait, missing permission, duplicate title,
+stale target, expiry, stop, interruption, owner scope and the shared barrier.
+Run `python -m unittest discover -s tests -p "test_collaboration_project.py" -v`.

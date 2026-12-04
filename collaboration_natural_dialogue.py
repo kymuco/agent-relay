@@ -70,6 +70,14 @@ def prompt(claim,agent):
         "No other keys. Data JSON:\n"+encode(data).decode("utf-8"))
 
 
+def project_claimed(db,repo,number):
+    # Project initiative is optional and may have been disabled after a
+    # previously reserved effect. Preserve its reconciliation barrier.
+    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_effects'").fetchone()
+        and db.execute("SELECT 1 FROM project_effects WHERE repo=? AND number=? AND state='claimed'",
+                       (repo,number)).fetchone())
+
+
 class NaturalDialogue:
     def __init__(self,store,*,clock=time.time):
         self.store,self.clock=store,clock
@@ -233,7 +241,7 @@ class NaturalDialogue:
             for pid,gid,repo,number,body,rid,rev in rows:
                 if not self._live(db,gid,generation,owners,now):
                     continue
-                if db.execute("SELECT 1 FROM natural_posts WHERE repo=? AND number=? AND state='claimed'",
+                if project_claimed(db,repo,number) or db.execute("SELECT 1 FROM natural_posts WHERE repo=? AND number=? AND state='claimed'",
                               (repo,number)).fetchone():
                     continue
                 pin=db.execute("SELECT remote_id FROM natural_repos WHERE repo=?",(repo,)).fetchone()
@@ -251,7 +259,7 @@ class NaturalDialogue:
             if not latest or latest[0]!=p["revision"] or not self._open(db,p["repo"],p["number"]):
                 db.execute("UPDATE natural_posts SET state='discarded' WHERE id=? AND state='queued'",(p["id"],))
                 return False
-            if db.execute("SELECT 1 FROM natural_posts WHERE repo=? AND number=? AND state='claimed'",
+            if project_claimed(db,p["repo"],p["number"]) or db.execute("SELECT 1 FROM natural_posts WHERE repo=? AND number=? AND state='claimed'",
                           (p["repo"],p["number"])).fetchone():
                 return False
             return db.execute("""UPDATE natural_posts SET state='claimed' WHERE id=? AND grant_id=?
