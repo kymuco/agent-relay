@@ -56,12 +56,15 @@ class OpportunityDiscovery:
         # intent attempt states. Keep a separate exact-context digest.
         intents=[dict(id=i["id"],body=i["body"],interpretation=i["interpretation"],
             model_proposal=i["model_proposal"]) for i in context["recent_intents"]]
-        return dict(schema="project.plan.opportunity.v1",objective_id=oid,
+        signal=dict(schema="project.plan.opportunity.v1",objective_id=oid,
             owner_graph_revision=cls._owner_graph_revision(db,oid),
             steering_revision=context["steering"]["revision"],
             intent_count=context["intent_count"],intent_watermark=context["intent_watermark"],
             recent_intents=intents,knowledge=context.get("knowledge"),
             terminal_missions=cls._terminal_missions(db,oid))
+        if "task_results" in context:
+            signal["task_results"]=context["task_results"]
+        return signal
 
     def evaluate(self,db,gid,policy,*,now=None):
         """One read snapshot; never reserve, refresh MissionStore or invoke models."""

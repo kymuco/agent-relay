@@ -1,7 +1,7 @@
 """NA-09.3a: durable objective-scoped task graph and atomic revision.
 
-Owner edits metadata only. Acceptance is an explicit owner statement,
-not execution evidence or proof of mission/objective completion.
+Owner edits metadata only. Acceptance is either an explicit owner statement
+or an exact Host-admitted agency mission completion (not semantic certification).
 """
 import json
 import re
@@ -160,15 +160,16 @@ class TaskGraph:
             return str(self.apply_patch(db,oid,patch,owner,policy.chat_id,message_id,now))
         return int(self.kernel.change(owner,policy,message_id,"task_graph_revised",request,apply))
 
-    def apply_patch(self,db,oid,patch,owner,chat,message_id,now):
+    @classmethod
+    def apply_patch(cls,db,oid,patch,owner,chat,message_id,now):
         """Internal mutation; caller must check authority in same transaction."""
-        rev,tasks=self._load(db,oid)
+        rev,tasks=cls._load(db,oid)
         require(rev==patch["base_revision"],"task_stale_revision")
         newrev=rev+1
         # Acceptance must refer to a previously existing ready task,
         # never a newly created or newly unblocked item in this patch.
         validate_graph(tasks)
-        holds=self.steering_state(db,oid)["holds"]
+        holds=cls.steering_state(db,oid)["holds"]
         memo={}
         before={k:readiness(t,tasks,holds,memo) for k,t in tasks.items()}
         for op in patch["ops"]:
@@ -187,6 +188,8 @@ class TaskGraph:
                 require(action!="accept" or before[k]=="ready","task_not_ready")
                 tasks[k]={**old,"revision":newrev,"state":"accepted" if action=="accept" else "cancelled",
                     "reason":op["reason"]}
+                if action=="accept" and "result_admission" in patch:
+                    tasks[k]["acceptance"]=patch["result_admission"]
         validate_graph(tasks)
         for op in patch["ops"]:
             k=op["key"]
@@ -249,11 +252,12 @@ def command(graph,verb,arg,*,owner,policy,message_id):
     oid=words[0]
     if verb=="plan-history":
         v=graph.history(oid,before=number(words[1]) if len(words)==2 else None,**args)
-        lines=["Plan history (owner metadata)"]
+        lines=["Plan history (owner / model / Host metadata)"]
         for item in v["items"]:
             p=item["patch"]
             lines.append(f'Revision {item["revision"]} · '+(
-                "steering:"+p["steering_event"] if "steering_event" in p else ", ".join(
+                "steering:"+p["steering_event"] if "steering_event" in p else
+                ("Host completion · " if "result_admission" in p else "")+", ".join(
                 o["op"]+":"+o["key"] for o in p["ops"])))
         if v["next_before"] is not None:
             lines.append("Next before: "+str(v["next_before"]))
@@ -267,7 +271,11 @@ def command(graph,verb,arg,*,owner,policy,message_id):
         return (f'{k} · {t["readiness"]} · priority {t["priority"]} · rev {t["revision"]}\n'
             +t["title"]+"\n"+t["description"]+"\nCriteria: "+"; ".join(t["criteria"])
             +"\nDependencies: "+(", ".join(t["depends_on"]) or "-")
-            +"\nReason: "+(t["reason"] or "-")+"\nOwner acceptance is not verified execution.")
+            +"\nReason: "+(t["reason"] or "-")
+            +("\nHost-admitted mission: "+t["acceptance"]["mission_id"]
+              +"\nCompletion digest: "+t["acceptance"]["completion_sha256"]
+              +"\nNot independent semantic certification." if "acceptance" in t
+              else "\nOwner acceptance is not verified execution."))
     require(verb=="tasks","task_syntax")
     offset=number(words[1]) if len(words)==2 else 0
     rows=v["tasks"]

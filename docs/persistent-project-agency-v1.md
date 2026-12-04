@@ -551,6 +551,43 @@ have atomic parent budget bindings. NA-09.6d must reconcile actual
 mission results to task state and prevent blind repeat; NA-09.6e
 connects admission to continuous scheduling after these checks.
 
+## NA-09.6d1 — Exact Task Result Projection & Historical Feedback
+
+Native `finish_completion` remains the sole completion admission path.
+For an agency-origin child, the same SQLite transaction now also
+accepts the exact bound task, recording a graph revision and immutable
+completion/evaluation provenance. Recheck completed lifecycle, original
+grant digest, live parent/feature/scope/deadline, objective link,
+exact task fingerprint, goal and criteria, and admitted assessment.
+Any projection failure rolls back completion and task acceptance together.
+Only new agency-origin completions are projected; legacy/manual unbound
+missions retain existing behavior. No backfill of historical completions.
+Accepted dependencies become effective through existing readiness rules;
+steering can still place review holds on the accepted result. The
+acceptance represents Host-admitted model assessment, not independent
+semantic certification, merge, or objective completion.
+
+Planning receives up to six recent terminal bound mission observations
+and total count for the objective, with lifecycle, end reason, exact
+fingerprint, completion digest when recorded, and bounded historical
+model criterion statuses/reasons when available. No new remote reads.
+Partial/unknown/negative assessments and absent evidence never accept
+a task. Failed/invalidated tasks remain open; the existing exact
+binding/debit dedup prevents repeat of the same fingerprint. A changed
+fingerprint can still allow another attempt, including metadata-only
+changes; substantive retry policy remains future work. These historical
+observations enter the plan signal and exact context. Upgrading with
+existing terminal results can produce a new planning identity once.
+No automatic completion/evidence policy is enabled by this slice:
+manual native completion still requires existing evidence and goal
+gates. NA-09.6d2 must enable a bounded completion lifecycle and handle
+noncompletion without waiting unnecessarily for expiry before the
+continuous scheduler is enabled. R01–R06 exercise the real completion
+transaction with synthetic admitted checkpoint fixtures, rollback,
+partial rejection, revoke, provenance, dependency readiness, and
+planning feedback. They are not live evidence or an end-to-end
+native completion gate test.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

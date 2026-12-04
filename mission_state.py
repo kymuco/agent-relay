@@ -826,6 +826,9 @@ class MissionStore:
             if db.execute("""UPDATE mission_completion_attempts SET state='completed',ended_at=?,reason='host_admitted_completion'
                 WHERE attempt_id=? AND state='claimed'""",(now,req["attempt_id"])).rowcount!=1:
                 raise ValueError("completion claim changed")
+            if m.get("agency_origin"):
+                from project_task_results import accept_completed
+                accept_completed(db,m,checksum,policy,now)
             return dict(state="completed",reason="host_admitted_completion",completion_sha256=checksum)
 
     def recover_completion(self):
