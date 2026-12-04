@@ -37,6 +37,11 @@ class IntentInbox:
                 intent_id TEXT PRIMARY KEY REFERENCES project_intents(id),
                 source_seq INTEGER NOT NULL UNIQUE REFERENCES project_intent_sources(seq),
                 kind TEXT NOT NULL,summary TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS project_intent_cognition(
+                intent_id TEXT PRIMARY KEY REFERENCES project_intents(id),
+                claim_body TEXT NOT NULL, state TEXT NOT NULL,
+                decision TEXT, conversation_id TEXT UNIQUE,
+                ended_at INTEGER)""")
 
     def _source(self,owner,policy,message_id,update_id,raw,kind,result_id,apply):
         self.kernel.scope(owner,policy)
@@ -95,11 +100,14 @@ class IntentInbox:
             (ident(iid),)).fetchone()
         require(row is not None,"intent_not_found")
         p=self.kernel.project(db,row[0],owner,policy)
+        attempt=db.execute("SELECT state,decision FROM project_intent_cognition WHERE intent_id=?",(iid,)).fetchone()
+        proposal=json.loads(attempt[1]) if attempt and attempt[0]=="observed" else None
         return dict(id=iid,project_id=p["id"],alias=p["alias"],scope_current=p["scope_current"],
             body=row[1],raw=row[2],message_id=row[3],update_id=row[4],received_at=row[5],
-            state="classified" if row[8] is not None else "received",
+            state="classified" if row[8] is not None else "proposed" if proposal else "received",
             interpretation=None if row[8] is None else dict(kind=row[6],summary=row[7],
-                source_seq=row[8],source="owner"),applied=False)
+                source_seq=row[8],source="owner"),
+            model_proposal=proposal,cognition_state=attempt[0] if attempt else "not_claimed",applied=False)
 
     def show(self,iid,*,owner,policy):
         self.kernel.scope(owner,policy)
@@ -144,9 +152,12 @@ def command(inbox,raw,*,owner,policy,message_id,update_id):
         require(len(words)==2,"intent_syntax")
         v=inbox.show(words[1],**args)
         c=v["interpretation"]
+        p=v["model_proposal"]
         return (v["id"]+" · "+v["alias"]+" · "+v["state"]+"\n"
-            +(c["kind"]+" · "+c["summary"]+"\n" if c else "")
-            +"Not applied; no execution\n"+v["body"][:2400])
+            +"Cognition: "+v["cognition_state"]+"\n"
+            +(c["kind"]+" · "+c["summary"]+" (owner)\n" if c else "")
+            +(p["kind"]+" · "+p["summary"]+" (model proposal, advisory)\n" if p else "")
+            +"Not applied; no execution\n"+v["body"][:1600])
     if words and words[0]=="classify" and sep and len(words)==3:
         iid=inbox.classify(words[1],words[2],tail,**source)
         return "Interpretation recorded · "+iid+" · not applied; no execution"

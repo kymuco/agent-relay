@@ -243,6 +243,8 @@ class Config:
     collaboration_join_max_turns: int = 12
     project_kernel_enabled: bool = False
     project_intent_enabled: bool = False
+    project_intent_cognition: bool = False
+    project_intent_cognition_ack: bool = False
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -447,6 +449,8 @@ class Config:
             collaboration_cross_lane_attention=os.getenv('COLLABORATION_CROSS_LANE_ATTENTION','off').strip().lower()=='on',
             project_kernel_enabled=os.getenv('PROJECT_KERNEL','off').strip().lower()=='on',
             project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
+            project_intent_cognition=os.getenv('PROJECT_INTENT_COGNITION','off').strip().lower()=='on',
+            project_intent_cognition_ack=os.getenv('PROJECT_INTENT_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
@@ -642,17 +646,18 @@ class Cursor:
 class AgentRelay:
     def __init__(self, config: Config, api: Any, client: Any,
                  coordinator_client: Any = None, developer_client: Any = None,
-                 image_client: Any = None, mission_client: Any = None, collaboration_cwa_client: Any = None):
+                 image_client: Any = None, mission_client: Any = None, collaboration_cwa_client: Any = None,
+                 intent_client: Any = None):
         config = namespace_config(config)
         self.profile_lease = None
         try:
-            self._initialize(config, api, client, coordinator_client, developer_client, image_client, mission_client, collaboration_cwa_client)
+            self._initialize(config, api, client, coordinator_client, developer_client, image_client, mission_client, collaboration_cwa_client, intent_client)
         except BaseException:
             if self.profile_lease is not None:
                 self.profile_lease.close()
             raise
 
-    def _initialize(self, config, api, client, coordinator_client, developer_client, image_client, mission_client, collaboration_cwa_client=None):
+    def _initialize(self, config, api, client, coordinator_client, developer_client, image_client, mission_client, collaboration_cwa_client=None, intent_client=None):
         self.config = config
         if config.work_local_verify:
             raise ValueError('WORK_LOCAL_VERIFY=on is retired; use WORK_LOCAL_TESTS and Developer verification plans')
@@ -690,6 +695,12 @@ class AgentRelay:
             raise ValueError('Project Kernel requires a named profile and explicit mission owners')
         if getattr(config,'project_intent_enabled',False) and not getattr(config,'project_kernel_enabled',False):
             raise ValueError('Project Intent requires Project Kernel')
+        if getattr(config,'project_intent_cognition',False) and (
+                not getattr(config,'project_intent_enabled',False)
+                or not getattr(config,'project_intent_cognition_ack',False)
+                or intent_client is None or any(intent_client is x for x in
+                    (client,coordinator_client,developer_client,image_client,mission_client,collaboration_cwa_client))):
+            raise ValueError('Intent cognition requires explicit read-only acknowledgement and independent CWA client')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -763,6 +774,13 @@ class AgentRelay:
         if getattr(config,'project_intent_enabled',False):
             from project_intent import IntentInbox
             self.project_intents = IntentInbox(self.project_kernel)
+        self.intent_cognition = None
+        self._intent_thread = None
+        self._intent_next_poll = 0.0
+        if getattr(config,'project_intent_cognition',False):
+            from project_intent_cognition import IntentCognition
+            self.intent_cognition = IntentCognition(self.project_intents, intent_client, self._cwa_send, registry)
+            self.intent_cognition.recover()
         self.mission_cognition = (MissionCognition(mission_client, registry, self._cwa_send,
                                                    agent_name=self.agent_name,
                                                     goal_attachment=config.mission_goal_attachment)
@@ -4272,6 +4290,53 @@ class AgentRelay:
         except (OSError, sqlite3.Error, ValueError) as exc:
             LOG.warning('NA-07.4 cognition result not recorded (%s); no replay', type(exc).__name__)
 
+    def _run_project_intent(self,claim,generation):
+        lane=self.intent_cognition
+        decision=cid=None
+        reason="stale"
+        try:
+            if self._run_permitted(generation) and lane.live(claim,self._mission_policy(generation)):
+                decision,cid=lane.turn(claim)
+                reason="observed"
+        except Exception as exc:
+            reason="turn_failed"
+            LOG.warning("Intent cognition failed (%s)",type(exc).__name__)
+        try:
+            if not self._shutdown.is_set():
+                saved=self.control.admit(generation,lambda:lane.finish(claim,self._mission_policy(generation),
+                    decision=decision,cid=cid,reason=reason))
+                if saved is not None:
+                    return
+            lane.finish(claim,self._mission_policy(),reason="stale",permitted=False)
+        except (OSError,sqlite3.Error,ValueError) as exc:
+            LOG.warning("Intent cognition result not recorded (%s); no replay",type(exc).__name__)
+
+    def _tick_project_intent(self):
+        lane=getattr(self,"intent_cognition",None)
+        if lane is None or self.control.paused or self._shutdown.is_set():
+            return
+        if self._intent_thread is not None and self._intent_thread.is_alive():
+            return
+        if time.monotonic()<self._intent_next_poll:
+            return
+        self._intent_next_poll=time.monotonic()+30
+        generation=self.control.generation()
+        claim=None
+        try:
+            claim=self.control.admit(generation,lambda:lane.claim(self._mission_policy(generation)))
+            if claim is None:
+                return
+            self._intent_thread=threading.Thread(target=self._run_project_intent,
+                args=(claim,generation),name="AgentRelayIntentCognition",daemon=True)
+            self._start_managed_thread(self._intent_thread)
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            if claim is not None:
+                try:
+                    lane.finish(claim,self._mission_policy(),reason="interrupted",permitted=False)
+                except (OSError,sqlite3.Error,ValueError):
+                    pass
+            LOG.warning("Intent cognition deferred (%s); no replay of reserved turn",type(exc).__name__)
+
     def _tick_mission_cognition(self) -> None:
         if self.mission_cognition is None or self._shutdown.is_set() or self.control.paused:
             return
@@ -5548,6 +5613,7 @@ class AgentRelay:
                         self.missions.latest(self._mission_policy())
                     except (OSError, sqlite3.Error, ValueError) as exc:
                         LOG.warning('NA-07.3 refresh deferred (%s)', type(exc).__name__)
+                self._tick_project_intent()
                 self._tick_mission_cognition()
                 self._tick_mission_admission()
                 self._tick_mission_dispatch()
@@ -5654,11 +5720,12 @@ def main() -> None:
             developer_client = BrowserlessHTTPClient(auth_file=config.work_developer_auth_file or config.auth_file)
         mission_client = BrowserlessHTTPClient(auth_file=config.auth_file) if config.mission_cognition_enabled else None
         collaboration_cwa_client = BrowserlessHTTPClient(auth_file=config.auth_file) if config.collaboration_cognition_enabled else None
+        intent_client = BrowserlessHTTPClient(auth_file=config.auth_file) if config.project_intent_cognition else None
         app = AgentRelay(config, api, client,
                          coordinator_client=coordinator_client,
                          developer_client=developer_client,
                          image_client=image_client, mission_client=mission_client,
-                         collaboration_cwa_client=collaboration_cwa_client)
+                         collaboration_cwa_client=collaboration_cwa_client, intent_client=intent_client)
         app.serve()
     except KeyboardInterrupt:
         if app is None:

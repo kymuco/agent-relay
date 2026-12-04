@@ -104,9 +104,42 @@ I01–I11 cover exact replay, scope, interpretation separation, paused
 capture, failure before commit, failure after commit, historical drain,
 sender filtering and pagination.
 
-NA-09.2b will add bounded independent cognition for interpretation and
-explicit admission, with source binding, stale-return protection and
-recovery. NA-09.4 owns actual live steering and application.
+## NA-09.2b — Intent Cognition & Advisory Admission
+
+Opt in with `PROJECT_INTENT_COGNITION=on` and
+`PROJECT_INTENT_READ_ONLY_ACK=on` in addition to the inbox flags.
+Requires a dedicated CWA client, distinct from main, image, mission,
+collaboration and Developer/Coordinator clients. The acknowledgement
+recognizes a read-only model prompt is not a provider-level tool ACL.
+Only explicitly received project intent data is sent; no raw group chat,
+credentials, mission history or peer data. A fresh ordinary conversation
+per turn avoids sharing context between owners or projects. Reject known
+main/registered lane IDs and previously admitted intent conversation IDs.
+This is not global conversation identity verification across every
+external application or peer.
+
+One durable claim per intent, oldest eligible receipt first, at most one
+in-flight intent turn per profile and one scheduler check per 30 seconds.
+Claims contain exact source, immutable project scope, title, direction and
+control generation, bound by SHA-256. The model returns only digest,
+category and summary. Host validates format and current claim, owner,
+scope, generation and absence of owner classification before recording
+an advisory model proposal. No application, permission, task creation,
+mission dispatch or automatic publication. Later owner classification
+wins; the model proposal remains historical. An intervening manual
+classification or stop fences a late return. No automatic retry after
+ambiguous send or restart; interrupted/failed receipts remain readable
+and can be classified explicitly by the owner. No model invocation
+when disabled or paused. Other independent intent records can continue
+on subsequent scheduler turns.
+
+Use existing `/intent@BOT show ID` and `list ALIAS` to inspect proposals
+and status. Ordinary conversation routing and automatic plan revisions
+remain future stages. NA-09.4 owns live steering and application.
+C01–C09 cover source binding, malformed output, owner precedence,
+generation/scope fences, restart, identity, oldest eligible selection
+and Host thread/stop failure.
+
 
 ## Roadmap
 
