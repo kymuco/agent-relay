@@ -62,6 +62,21 @@ class DistributedActivityTests(TestCase):
         self.assertEqual(len(rows),1)
         self.assertEqual(rows[0]["source"],"owner_activity_grant")
 
+    def test_sec01b3_activity_contract_cannot_enlarge_admission_budget(self):
+        import json
+        self.grant()
+        self.enable()
+        self.assertIsNotNone(self.advance())
+        self.assertTrue(allowed(self.host,self.origin,self.p))
+        with self.f.f.k.transaction(write=True) as db:
+            body=json.loads(db.execute("SELECT body FROM project_activity_grants").fetchone()[0])
+            self.assertEqual(body["activity_authority"]["max_admissions"],1)
+            body["limit"]=2
+            db.execute("UPDATE project_activity_grants SET body=?",(json.dumps(body),))
+        self.assertFalse(allowed(self.host,self.origin,self.p))
+        self.assertIsNone(self.claim())
+        self.assertIsNone(self.advance())
+
     def test_da02_revocation_and_disabled_direction_are_fail_closed(self):
         gid=self.grant()
         self.enable()

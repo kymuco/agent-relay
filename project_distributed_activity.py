@@ -15,6 +15,21 @@ from project_commitment_mapping import snapshot,insert_mapping
 from project_mission_fence import exists,paused
 
 
+ACTIVITY_AUTHORITY_SCHEMA="project.distributed_activity_authority.v1"
+
+
+def activity_authority(g):
+    return dict(schema=ACTIVITY_AUTHORITY_SCHEMA,effect="project.admit_observed_development",
+        dynamic_sha256=g["dynamic_sha256"],direction_sha256=g["direction_sha256"],
+        max_admissions=g["limit"],native_grant_required=True,execution_authorized=False)
+
+
+def valid_activity_authority(g):
+    return (type(g.get("limit")) is int and 1<=g["limit"]<=4
+        and ("activity_authority" not in g
+            or canonical(g["activity_authority"])==canonical(activity_authority(g))))
+
+
 def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS project_activity_grants(
         dynamic_id TEXT PRIMARY KEY,grant_id TEXT UNIQUE NOT NULL,
@@ -90,6 +105,7 @@ def grant(direction,pid,direction_sha,dynamic_id,dynamic_sha,minutes,count,*,own
         g=dict(grant_id=gid,project_id=pid,direction_sha256=direction_sha,dynamic_id=dynamic_id,
             dynamic_sha256=dynamic_sha,owner=owner,chat=policy.chat_id,generation=policy.generation,
             created_at=now,expires_at=expires,limit=count,source_message_id=message_id)
+        g["activity_authority"]=activity_authority(g)
         db.execute("INSERT INTO project_activity_grants VALUES (?,?,?,?,?,?,?,0,?)",
             (dynamic_id,gid,pid,owner,policy.chat_id,policy.generation,expires,canonical(g)))
         return gid
@@ -99,7 +115,7 @@ def grant(direction,pid,direction_sha,dynamic_id,dynamic_sha,minutes,count,*,own
 
 
 def _live(g,policy,now):
-    return bool(g and not g["revoked"] and policy.execution_enabled and g["owner"] in policy.owners
+    return bool(g and valid_activity_authority(g) and not g["revoked"] and policy.execution_enabled and g["owner"] in policy.owners
         and g["chat"]==policy.chat_id and g["generation"]==policy.generation
         and g["created_at"]<=now<g["expires_at"])
 
@@ -111,6 +127,10 @@ def permits(db,origin,policy,now):
         return True
     if not (_live(g,policy,now) and origin["manifest_sha256"]==g["dynamic_sha256"]
             and origin["dynamic"]["owner"]==g["owner"] and origin["deadline"]<=g["expires_at"]):
+        return False
+    used=db.execute("SELECT count(*) FROM project_activity_admissions WHERE dynamic_id=?",
+        (g["dynamic_id"],)).fetchone()[0]
+    if used>g["limit"]:
         return False
     row=db.execute("""SELECT a.accept_event_id,m.body,e.body FROM project_activity_admissions a
         JOIN project_commitment_mappings m ON m.objective_id=a.objective_id
@@ -159,6 +179,8 @@ def negotiation_context(journal,direction,scope,policy,now):
             return value
         used=db.execute("SELECT count(*) FROM project_activity_admissions WHERE dynamic_id=?",
             (m["id"],)).fetchone()[0]
+        if used>g["limit"]:
+            return value
         return dict(value,state="current",direction=active["direction"],criteria=active["criteria"],
             remaining_admissions=max(0,g["limit"]-used))
 
@@ -180,13 +202,12 @@ def _advance_one(direction,bridge,policy,dynamic_id):
             scope=bridge.neg._scope(other,dynamic_id,policy.generation,{g["owner"]})
             if not scope or manifest_digest(scope["manifest"])!=g["dynamic_sha256"]:
                 return None
-            limit=other.execute("SELECT launch_limit FROM dynamic_work_grants WHERE objective_id=?",
-                (dynamic_id,)).fetchone()
-            if not limit:
+            limit=bridge.grant_limit(other,scope,policy.generation)
+            if limit is None:
                 return None
             launched={r[0] for r in other.execute(
                 "SELECT commitment_id FROM dynamic_launches WHERE objective_id=?",(dynamic_id,))}
-            if len(launched)>=limit[0]:
+            if len(launched)>=limit:
                 return None
             graph=bridge.neg.ledger._graph(other,dynamic_id)
             candidates=[]

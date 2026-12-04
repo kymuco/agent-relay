@@ -97,6 +97,43 @@ class NativeBridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ProtocolError,"dynamic_work_grant_conflict"):
             self.bridge.enable(self.m["id"],2,owner=42,generation=self.gen)
 
+    def test_sec01b3_native_contract_rejects_changed_launch_ceiling(self):
+        self.setup_bridge()
+        self.accepted()
+        self.enable()
+        with closing(self.bridge.store.connect()) as db,db:
+            raw=db.execute("SELECT authority FROM dynamic_work_grants WHERE objective_id=?",
+                (self.m["id"],)).fetchone()[0]
+            self.assertEqual(decode(raw)["max_launches"],1)
+            db.execute("UPDATE dynamic_work_grants SET launch_limit=2 WHERE objective_id=?",
+                (self.m["id"],))
+        self.assertIsNone(self.bridge.claim(self.gen,self.owners))
+        self.assertEqual(self.rows(),[])
+
+    def test_sec01b3_native_contract_rechecked_after_launch(self):
+        self.setup_bridge()
+        self.accepted()
+        self.enable()
+        self.step()
+        self.assertEqual(self.latest()["status"],"active")
+        with closing(self.bridge.store.connect()) as db,db:
+            db.execute("UPDATE dynamic_work_grants SET authority=? WHERE objective_id=?",
+                (encode(dict(schema="unknown")),self.m["id"]))
+        self.assertEqual(self.bridge.live_origins(self.gen,self.owners),frozenset())
+        self.assertEqual(self.latest()["status"],"invalidated")
+
+    def test_sec01b3_legacy_native_grant_retains_existing_limit(self):
+        self.setup_bridge()
+        self.accepted()
+        self.enable()
+        with closing(self.bridge.store.connect()) as db,db:
+            db.execute("UPDATE dynamic_work_grants SET authority=NULL WHERE objective_id=?",
+                (self.m["id"],))
+        self.step()
+        self.assertEqual(self.latest()["status"],"active")
+        self.assertEqual(len(self.rows()),1)
+        self.assertIsNone(self.bridge.claim(self.gen,self.owners))
+
     def test_b02_lost_cross_database_ack_reconciles_exact_origin(self):
         self.setup_bridge()
         self.accepted()

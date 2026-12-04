@@ -14,6 +14,17 @@ from collaboration_tasks import valid_paths
 DECISIONS=12
 TAIL_SECONDS=120
 MAX_LAUNCHES=4
+WORK_AUTHORITY_SCHEMA="dynamic.native_authority.v1"
+
+
+def work_authority(scope,actor,generation,limit):
+    m=scope["manifest"]
+    return dict(schema=WORK_AUTHORITY_SCHEMA,effect="mission.create_isolated",
+        objective_id=m["id"],manifest_sha256=manifest_digest(m),
+        actor=actor,owner=scope["owner"],generation=generation,
+        repository=m["repository"],repository_id=m["repository_id"],
+        paths=m["paths"],deadline=scope["deadline"],max_launches=limit,
+        max_tasks_per_mission=1,max_worker_turns_per_mission=1,merge_allowed=False)
 
 
 def origin_for(m,c,actor,owner):
@@ -60,7 +71,9 @@ class DynamicNative:
         self.store=github.store
         with closing(self.store.connect()) as db,db:
             db.execute("""CREATE TABLE IF NOT EXISTS dynamic_work_grants(
-                objective_id TEXT PRIMARY KEY,launch_limit INTEGER NOT NULL)""")
+                objective_id TEXT PRIMARY KEY,launch_limit INTEGER NOT NULL,authority BLOB)""")
+            if "authority" not in {r[1] for r in db.execute("PRAGMA table_info(dynamic_work_grants)")}:
+                db.execute("ALTER TABLE dynamic_work_grants ADD COLUMN authority BLOB")
             db.execute("""CREATE TABLE IF NOT EXISTS dynamic_launches(
                 objective_id TEXT,commitment_id TEXT,origin BLOB NOT NULL,
                 state TEXT NOT NULL,mission_id TEXT,result BLOB,
@@ -82,12 +95,27 @@ class DynamicNative:
             scope=self.neg._scope(db,oid,generation,{owner})
             require(scope and scope["manifest"]["repository"] in self.store.repositories
                     and bool(scope["manifest"]["paths"]),"dynamic_work_grant")
-            old=db.execute("SELECT launch_limit FROM dynamic_work_grants WHERE objective_id=?",(oid,)).fetchone()
+            old=db.execute("SELECT launch_limit,authority FROM dynamic_work_grants WHERE objective_id=?",(oid,)).fetchone()
             if old:
-                require(old==(limit,),"dynamic_work_grant_conflict")
+                require(old[0]==limit and self.grant_limit(db,scope,generation)==limit,
+                    "dynamic_work_grant_conflict")
                 return False
-            db.execute("INSERT INTO dynamic_work_grants VALUES (?,?)",(oid,limit))
+            contract=work_authority(scope,self.store.agent,generation,limit)
+            db.execute("INSERT INTO dynamic_work_grants(objective_id,launch_limit,authority) VALUES (?,?,?)",
+                (oid,limit,encode(contract)))
             return True
+
+    def grant_limit(self,db,scope,generation):
+        """Existing local grant only; null means historical pre-contract row."""
+        oid=scope["manifest"]["id"]
+        row=db.execute("SELECT launch_limit,authority FROM dynamic_work_grants WHERE objective_id=?",(oid,)).fetchone()
+        if not row or type(row[0]) is not int or not 1<=row[0]<=MAX_LAUNCHES:
+            return None
+        limit,raw=row
+        if raw is not None and raw!=encode(work_authority(scope,self.store.agent,generation,limit)):
+            return None
+        used=db.execute("SELECT count(*) FROM dynamic_launches WHERE objective_id=?",(oid,)).fetchone()[0]
+        return limit if used<=limit else None
 
     def _eligible(self,db,scope,c,graph):
         m=scope["manifest"]
@@ -120,7 +148,8 @@ class DynamicNative:
                 JOIN dynamic_work_grants g ON g.objective_id=l.objective_id
                 WHERE l.state IN ('claimed','launched') AND l.result IS NULL"""):
                 s=self.neg._scope(db,oid,generation,owners)
-                if not s or s["manifest"]["repository"] not in self.store.repositories:
+                if (not s or s["manifest"]["repository"] not in self.store.repositories
+                        or self.grant_limit(db,s,generation) is None):
                     continue
                 graph=self.neg.ledger._graph(db,oid)
                 c=graph.get(cid)
@@ -135,12 +164,13 @@ class DynamicNative:
             # One local native lane, including uncertain launches after crash.
             if db.execute("SELECT 1 FROM dynamic_launches WHERE state IN ('claimed','launched') AND result IS NULL").fetchone():
                 return None
-            for oid,limit in db.execute("SELECT objective_id,launch_limit FROM dynamic_work_grants ORDER BY rowid").fetchall():
+            for (oid,) in db.execute("SELECT objective_id FROM dynamic_work_grants ORDER BY rowid").fetchall():
                 s=self.neg._scope(db,oid,generation,owners)
                 if not s or s["manifest"]["repository"] not in self.store.repositories:
                     continue
                 m=s["manifest"]
-                if db.execute("SELECT count(*) FROM dynamic_launches WHERE objective_id=?",(oid,)).fetchone()[0]>=limit:
+                limit=self.grant_limit(db,s,generation)
+                if limit is None or db.execute("SELECT count(*) FROM dynamic_launches WHERE objective_id=?",(oid,)).fetchone()[0]>=limit:
                     continue
                 graph=self.neg.ledger._graph(db,oid)
                 for cid,c in sorted(graph.items()):

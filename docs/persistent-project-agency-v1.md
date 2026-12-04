@@ -1171,3 +1171,20 @@ retain their original bounded budget semantics without rewriting their digest.
 This does not attest integrity against malicious database editing or rollback,
 limit the worker's actual connector ACL, or type all other mission and
 federation authority surfaces. Those are separate follow-up work.
+
+
+### SEC-01b3a — typed local distributed execution authority
+
+The existing Dynamic Native launch grant now records a local-only
+`dynamic.native_authority.v1` contract with exact manifest digest, repository,
+repository ID, actor, owner, generation, path ceiling, deadline, launch count,
+and one task/worker turn per mission. Admission and live-origin projection
+recheck the contract and the durable launch count. The nullable migration
+preserves historical grants and never creates one implicitly. The existing
+Project Activity grant records `project.distributed_activity_authority.v1`,
+which permits only admission of observed development commitments and requires
+the independent native grant. Over-budget or contradictory typed grants cannot
+admit or authorize another worker. No wire format change, peer authority
+transfer, new ledger, or new execution lane. Existing route freshness and
+external connector enforcement remain separate concerns; this is not database
+integrity protection. Negotiation grant typing is a separate follow-up.
