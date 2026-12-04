@@ -13,7 +13,7 @@ from mission_state import MissionPolicy,MissionStore
 from project_kernel import ProjectKernel
 from project_task_graph import TaskGraph
 from project_mission_fence import MissionFence
-from project_agency import AgencyStore
+from project_agency import AgencyStore,authority_contract,authority_valid,permits_kind
 
 
 class AgencyTests(TestCase):
@@ -59,6 +59,49 @@ class AgencyTests(TestCase):
             self.start(plans=3)
         with self.assertRaisesRegex(ValueError,"agency_already_live"):
             self.start(msg=4)
+
+    def test_sec01b01_typed_effects_match_owner_budget(self):
+        for plans,missions,effects in ((2,0,["project.plan"]),
+                (0,1,["mission.create_isolated"])):
+            with self.subTest(plans=plans,missions=missions):
+                msg=10+plans
+                gid=self.start(msg=msg,plans=plans,missions=missions)
+                g=self.show(gid)["grant"]
+                self.assertEqual(g["authority_contract"]["effects"],effects)
+                self.assertTrue(authority_valid(g))
+                self.assertEqual(permits_kind(g,"plan"),bool(plans))
+                self.assertEqual(permits_kind(g,"mission"),bool(missions))
+                self.assertFalse(permits_kind(g,"merge"))
+                self.a.revoke(gid,owner=10,policy=self.p,message_id=msg+20)
+
+    def test_sec01b02_invalid_contract_never_reserves(self):
+        import json
+        gid=self.start(plans=1,missions=0)
+        g=self.show(gid)["grant"]
+        for change in ({"authority_contract":None},
+                {"authority_contract":{"schema":"future","effects":["project.plan"]}},
+                {"authority_contract":authority_contract({"plan":1,"mission":1})},
+                {"limits":{"plan":True,"mission":0}},
+                {"merge_allowed":True},{"per_mission":{"max_tasks":9}}):
+            with self.subTest(change=change):
+                with self.k.transaction(write=True) as db:
+                    db.execute("UPDATE project_agency_grants SET body=? WHERE id=?",
+                        (json.dumps({**g,**change}),gid))
+                with self.assertRaisesRegex(ValueError,"agency_authority_contract"):
+                    self.reserve(gid)
+                with self.k.transaction() as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM project_agency_debits").fetchone()[0],0)
+
+    def test_sec01b03_legacy_record_never_gains_effect(self):
+        import json
+        gid=self.start(plans=1,missions=0)
+        g=self.show(gid)["grant"]
+        del g["authority_contract"]
+        with self.k.transaction(write=True) as db:
+            db.execute("UPDATE project_agency_grants SET body=? WHERE id=?",(json.dumps(g),gid))
+        self.assertIsNone(self.reserve(gid,"mission"))
+        self.assertIsNotNone(self.reserve(gid,"plan"))
+        self.assertNotIn("authority_contract",self.show(gid)["grant"])
 
     def test_a02_independent_budgets_duplicate_and_exhaustion(self):
         gid=self.start()

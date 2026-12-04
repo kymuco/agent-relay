@@ -21,6 +21,40 @@ PAGE=10
 MISSION_LIMITS=dict(max_minutes=30,max_tasks=1,max_worker_turns=1,max_decisions=12)
 KINDS=("plan","mission")
 RUNTIME_POLICY="continuous_activity_v1"
+AUTHORITY_SCHEMA="project.standing_authority.v1"
+EFFECTS={"plan":"project.plan","mission":"mission.create_isolated"}
+
+
+def authority_contract(limits):
+    """Derive the exact typed ceiling from the owner's existing budget."""
+    return dict(schema=AUTHORITY_SCHEMA,
+        effects=[EFFECTS[k] for k in KINDS if limits[k]>0])
+
+
+def authority_valid(g):
+    """Legacy grants retain only their original typed budget semantics.
+
+    An explicit unknown/mismatched contract is never interpreted as legacy.
+    This is validation of trusted journal records, not a tamper-proof store.
+    """
+    if not isinstance(g,dict):
+        return False
+    limits=g.get("limits")
+    if (not isinstance(limits,dict) or set(limits)!=set(KINDS)
+            or not all(type(limits[k]) is int and 0<=limits[k]<=maximum
+                for k,maximum in (("plan",MAX_PLANS),("mission",MAX_MISSIONS)))
+            or not any(limits.values())
+            or canonical(g.get("per_mission"))!=canonical(MISSION_LIMITS)
+            or g.get("scope")!="isolated_branches_only"
+            or any(g.get(k) is not False for k in
+                ("merge_allowed","peer_delegation_allowed","auto_renew"))):
+        return False
+    return ("authority_contract" not in g
+        or canonical(g["authority_contract"])==canonical(authority_contract(limits)))
+
+
+def permits_kind(g,kind):
+    return kind in KINDS and authority_valid(g) and g["limits"][kind]>0
 
 
 class AgencyStore:
@@ -59,6 +93,7 @@ class AgencyStore:
         g=json.loads(raw)
         require((gid,oid,owner,chat)==(g["id"],g["objective"]["id"],g["owner"],g["chat"])
             and g["agent_id"]==self.kernel.journal.agent_id,"agency_grant_identity")
+        require(authority_valid(g),"agency_authority_contract")
         used=self._used(db,gid)
         remaining={k:g["limits"][k]-used[k] for k in KINDS}
         require(all(n>=0 for n in remaining.values()),"agency_budget_corrupt")
@@ -86,7 +121,7 @@ class AgencyStore:
                     state="exhausted"
                 elif paused(db,owner,chat,g["project"]["alias"],g["project"]["repository"]):
                     state="paused"
-        eligible={k:state=="live" and remaining[k]>0
+        eligible={k:state=="live" and permits_kind(g,k) and remaining[k]>0
             and (k!="mission" or (policy.execution_enabled and g["expires_at"]-now>=60)) for k in KINDS}
         from project_commitment_mapping import mapped
         if mapped(db,oid):
@@ -138,6 +173,7 @@ class AgencyStore:
                 limits=dict(plan=plans,mission=missions),
                 per_mission=dict(MISSION_LIMITS),scope="isolated_branches_only",
                 merge_allowed=False,peer_delegation_allowed=False,auto_renew=False)
+            g["authority_contract"]=authority_contract(g["limits"])
             if automatic:
                 g["runtime_policy"]=RUNTIME_POLICY
             if missions and p["alias"] in policy.agency_evidence_projects:

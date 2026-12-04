@@ -1154,3 +1154,20 @@ cross-objective ownership recovery. Live interoperability is pending.
 FED-01 heterogeneous federation and NA-08.11 extended live acceptance
 remain separate gates; passing local simulations does not establish live
 distributed compatibility.
+
+
+## SEC-01b1 — Typed project standing authority
+
+New project agency grants record an exact `project.standing_authority.v1`
+contract derived from the existing owner command budgets: `project.plan`
+for positive plan budget and `mission.create_isolated` for positive mission
+budget. No extra authority, no automatic renewal or separate ledger. The
+existing parent digest binds the contract to each child. The same validator
+checks new admissions and parent/debit lookup for both planning and native
+mission children; malformed explicit contracts and over-budget ledgers are
+rejected. Already debited children remain valid when the budget is exhausted,
+subject to all existing lifecycle fences. Legacy grants without the field
+retain their original bounded budget semantics without rewriting their digest.
+This does not attest integrity against malicious database editing or rollback,
+limit the worker's actual connector ACL, or type all other mission and
+federation authority surfaces. Those are separate follow-up work.

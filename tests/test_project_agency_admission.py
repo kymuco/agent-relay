@@ -70,6 +70,27 @@ class AtomicAgencyTests(TestCase):
             self.admit(c)
         self.assertEqual(self.used(),1)
 
+    def test_sec01b04_child_cannot_use_overbudget_parent(self):
+        m=self.admit()
+        with self.k.transaction(write=True) as db:
+            db.execute("""INSERT INTO project_agency_debits
+                (id,grant_id,objective_id,kind,opportunity,created_at)
+                VALUES (?,?,?,?,?,?)""",("b"*32,self.gid,self.oid,"mission","c"*64,self.now))
+        self.assertEqual(self.m.latest(self.p)["end_reason"],"agency_parent_missing")
+        self.assertFalse(self.m.begin_worker_turn(m["mission_id"],1,self.p))
+
+    def test_sec01b05_legacy_parent_digest_remains_valid(self):
+        import json
+        with self.k.transaction(write=True) as db:
+            g=json.loads(db.execute("SELECT body FROM project_agency_grants WHERE id=?",
+                (self.gid,)).fetchone()[0])
+            del g["authority_contract"]
+            db.execute("UPDATE project_agency_grants SET body=? WHERE id=?",
+                (json.dumps(g),self.gid))
+        m=self.admit()
+        self.assertEqual(self.m.latest(self.p)["status"],"active")
+        self.assertEqual(m["agency_origin"]["grant_id"],self.gid)
+
     def test_c02_rollback_on_creation_failure(self):
         c=self.candidate()
         with patch.object(self.m,"create",side_effect=RuntimeError("failure")):

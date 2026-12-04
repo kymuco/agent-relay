@@ -6,7 +6,7 @@ and exact candidate admission are the bootstrap interface.
 import json
 import time
 from project_kernel import ident,require
-from project_agency import HEX64,MISSION_LIMITS,RUNTIME_POLICY
+from project_agency import HEX64,MISSION_LIMITS,RUNTIME_POLICY,permits_kind
 from project_mission_fence import fingerprint,exists
 from project_intent_cognition import digest
 
@@ -15,15 +15,25 @@ def _parent(db,origin,kind='mission'):
     if not exists(db,"project_agency_grants") or not exists(db,"project_agency_debits"):
         return None
     row=db.execute("""SELECT g.body,g.revoked_at,d.seq,d.kind,d.opportunity,d.objective_id,
-        d.created_at FROM project_agency_grants g JOIN project_agency_debits d ON d.grant_id=g.id
+        d.created_at,g.objective_id,g.owner,g.chat
+        FROM project_agency_grants g JOIN project_agency_debits d ON d.grant_id=g.id
         WHERE g.id=? AND d.id=?""",(origin.get("grant_id"),origin.get("debit_id"))).fetchone()
     if not row:
         return None
     g=json.loads(row[0])
-    if (digest(g)!=origin.get("grant_sha256") or g["id"]!=origin.get("grant_id")
+    if (not permits_kind(g,kind)
+            or digest(g)!=origin.get("grant_sha256") or g["id"]!=origin.get("grant_id")
             or row[3]!=kind or row[4]!=origin.get("opportunity")
-            or row[5]!=g["objective"]["id"] or row[5]!=origin.get("objective_id")):
+            or row[5]!=g["objective"]["id"] or row[5]!=origin.get("objective_id")
+            or row[7:]!=(row[5],g["owner"],g["chat"])
+            or not g["created_at"]<=row[6]<g["expires_at"]):
         return None
+    # An exhausted parent may still authorize its already-debited children,
+    # but no child can rely on a ledger that exceeds the original ceiling.
+    for debit_kind,count in db.execute("""SELECT kind,count(*) FROM project_agency_debits
+            WHERE grant_id=? GROUP BY kind""",(g["id"],)):
+        if not permits_kind(g,debit_kind) or count>g["limits"][debit_kind]:
+            return None
     return g,row
 
 
@@ -47,6 +57,8 @@ def parent_reason(db,grant,now=None):
             or grant["message_id"]!=(3<<61)+r[2]
             or grant["max_tasks"]!=1 or grant["max_worker_turns"]!=1 or grant["max_decisions"]!=12
             or grant["expires_at"]-grant["created_at"]>30*60
+            or grant.get("scope")!="isolated_branches_only"
+            or grant.get("execution_grant") is not True
             or grant["merge_allowed"] is not False or grant["peer_delegation_allowed"] is not False):
         return "agency_parent_scope"
     from project_agency_settlement import SETTLEMENT_POLICY
