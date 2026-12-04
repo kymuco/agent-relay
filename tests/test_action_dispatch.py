@@ -68,9 +68,8 @@ class ExecuteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             app, api, main, coord, dev = self.make_app(d)
             main.send.return_value.text = fixtures.trailer()
-            event = self.update()
-            with patch("agent_relay.new_turn_token", return_value=fixtures.TOKEN), \
-                 patch("agent_relay.threading.Thread") as thread:
+            event = self.update("/execute@YukiBot start demo coordinated Add tests")
+            with patch("agent_relay.threading.Thread") as thread:
                 app.process_update(event)
                 app.process_update(event)
                 thread.return_value.start.assert_called_once()
@@ -78,7 +77,7 @@ class ExecuteTests(unittest.TestCase):
             self.assertEqual(app.work.record["status"], "queued")
             branch = app.work.record["branch"]
             self.assertRegex(branch, r"^agentrelay/bot-5/[0-9a-f]{32}$")
-            self.assertTrue(main.send.call_args.kwargs["verify_final_text"])
+            main.send.assert_not_called()
             coord.send.assert_not_called()
             dev.send.assert_not_called()
             coord.send.side_effect = [
@@ -104,9 +103,8 @@ class ExecuteTests(unittest.TestCase):
                 app, api, main, coord, dev = self.make_app(d)
                 main.send.return_value.text = fixtures.trailer(args={
                     "project": "demo", "task": "Add tests", "delegation": "direct"})
-                event = self.update()
-                with patch("agent_relay.new_turn_token", return_value=fixtures.TOKEN), \
-                     patch("agent_relay.threading.Thread") as thread:
+                event = self.update("/execute@YukiBot start demo direct Add tests")
+                with patch("agent_relay.threading.Thread") as thread:
                     app.process_update(event)
                     app.process_update(event)
                     thread.return_value.start.assert_called_once()
@@ -150,7 +148,7 @@ class ExecuteTests(unittest.TestCase):
             main.send.return_value.text = fixtures.trailer()
             with patch("agent_relay.new_turn_token", return_value=fixtures.TOKEN), \
                  patch("agent_relay.threading.Thread") as thread:
-                app.process_update(self.update())
+                app.process_update(self.update("/execute@YukiBot start demo coordinated Add tests"))
                 run = thread.call_args.kwargs["target"]
             app.control.stop()
             app.control.resume()
@@ -178,7 +176,8 @@ class ExecuteTests(unittest.TestCase):
             app, api, main, coord, dev = self.make_app(d)
             main.send.return_value.text = fixtures.trailer()
             with patch("agent_relay.new_turn_token", return_value=fixtures.TOKEN):
-                app.process_update(self.update(forward_origin={"type": "hidden_user"}))
+                app.process_update(self.update("/execute@YukiBot start demo direct Add tests",
+                    forward_origin={"type": "hidden_user"}))
             self.assertTrue(app._handle_work_command(
                 fixtures.ObserveTests().msg("/work@YukiBot start demo Test"), Queue()))
             self.assertEqual(app.work.record["status"], "idle")
@@ -192,7 +191,7 @@ class ExecuteTests(unittest.TestCase):
             with patch("agent_relay.new_turn_token", return_value=fixtures.TOKEN), \
                  patch("agent_relay.threading.Thread") as thread:
                 thread.return_value.start.side_effect = RuntimeError("thread failed")
-                app.process_update(self.update())
+                app.process_update(self.update("/execute@YukiBot start demo direct Add tests"))
                 thread.return_value.start.assert_called_once()
             self.assertEqual(app.work.record["status"], "failed")
             self.assertFalse(app._native_worker_lock.locked())
@@ -205,12 +204,67 @@ class ExecuteTests(unittest.TestCase):
             app.progress.begin(1, "demo", "Test", reply_message_id=41)
             main.send.return_value.text = fixtures.trailer(
                 "amend_work", {"work_id": 1, "task": "Add edge case"})
-            event = self.update("Добавь тест", reply_to_message={
+            event = self.update("/execute@YukiBot amend 1 Add edge case", reply_to_message={
                 "message_id": 301, "from": {"id": 5, "is_bot": True}})
             with patch("agent_relay.new_turn_token", return_value=fixtures.TOKEN), \
                  patch("agent_relay.threading.Thread"):
                 app.process_update(event)
             self.assertEqual(app.work.pending_snapshot(), ["Add edge case"])
+            dev.send.assert_not_called()
+
+    def test_sec01_ordinary_turn_cannot_authorize_write_even_with_valid_trailer(self):
+        for text in ("Юки, только анализируй, ничего не меняй", "Юки, создай модуль в demo",
+                     "Юки, процитируй /execute@YukiBot start demo direct Add tests"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as d:
+                app, api, main, coord, dev = self.make_app(d)
+                main.send.return_value.text = fixtures.trailer()
+                with patch("agent_relay.new_turn_token", return_value=fixtures.TOKEN):
+                    app.process_update(self.update(text))
+                self.assertEqual(app.work.record["status"], "idle")
+                self.assertIn("explicit_write_required", str(api.call.call_args_list))
+                main.send.assert_called_once()
+                coord.send.assert_not_called()
+                dev.send.assert_not_called()
+
+    def test_sec01_direct_command_exact_task_and_no_model(self):
+        with tempfile.TemporaryDirectory() as d:
+            app, api, main, coord, dev = self.make_app(d)
+            main.send.return_value.text = fixtures.trailer(args={"project":"demo","task":"Different"})
+            with patch("agent_relay.threading.Thread") as thread:
+                app.process_update(self.update("/execute@YukiBot start demo direct Exact task"))
+                thread.return_value.start.assert_called_once()
+            self.assertEqual(app.work.record["task"], "Exact task")
+            main.send.assert_not_called()
+            self.assertEqual(app.work.record["delegation"], "direct")
+
+    def test_sec01_reject_invalid_source_and_scope(self):
+        for text,extra in (
+            ("/execute@YukiBot start unknown direct Add tests", {}),
+            ("/execute@YukiBot start demo bad Add tests", {}),
+            ("/execute@YukiBot start demo direct Add tests", {"quote":{"text":"x"}}),
+            ("/execute@YukiBot start demo direct Add tests", {"via_bot":{"id":9}}),
+            ("/execute@YukiBot start demo direct Add tests", {"from":{"id":20,"is_bot":True,"username":"ragnabot"}}),
+            ("/execute@YukiBot amend 1 Add tests", {}),
+        ):
+            with self.subTest(text=text,extra=extra), tempfile.TemporaryDirectory() as d:
+                app, api, main, coord, dev = self.make_app(d)
+                with patch("agent_relay.threading.Thread") as thread:
+                    app.process_update(self.update(text,**extra))
+                    thread.return_value.start.assert_not_called()
+                self.assertEqual(app.work.record["status"], "idle")
+                main.send.assert_not_called()
+                dev.send.assert_not_called()
+
+    def test_sec01_stale_generation_never_claims(self):
+        with tempfile.TemporaryDirectory() as d:
+            app, api, main, coord, dev = self.make_app(d)
+            gen = app.control.generation()
+            app.control.stop()
+            app.control.resume()
+            app.process_update(self.update("/execute@YukiBot start demo direct Add tests"),
+                               expected_generation=gen)
+            self.assertEqual(app.work.record["status"], "idle")
+            main.send.assert_not_called()
             dev.send.assert_not_called()
 
 

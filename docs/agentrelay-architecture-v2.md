@@ -298,3 +298,33 @@ represent identity and effects today? Resolve via narrow contracts and tests,
 not an all-purpose agent API.
 
 This document changes the development direction, not current runtime powers.
+
+
+## SEC-01a — Explicit interactive write intent
+
+AR-02: an authenticated conversation author is not evidence of consent to a
+model-proposed write. In Native Agency execute mode, ordinary conversation
+writes remain proposals. The Host admits interactive start/amend only when
+the current source is a targeted human command with exact matching action
+and arguments. The command path constructs the proposal deterministically,
+without a model call, and uses the existing source digest, policy preview,
+observation journal, generation lock, durable claim, work reservation and
+worker. No confirmation button and no legacy bypass in this mode.
+
+Commands (substitute actual bot and configured alias):
+
+- `/execute@BotUsername start demo direct Add tests`
+- `/execute@BotUsername start demo coordinated Implement feature`
+- `/execute@BotUsername amend 1 Add edge case` as an exact task card Reply.
+
+Both modes still require configured auto project, owner allowlist, live
+control generation and all existing admission checks. A quote, forwarded
+message, bot, invalid scope, stale generation or malformed command is not
+an execution source. The command does not grant broader capabilities than
+existing Native dispatch. Ordinary read/status/result proposals are unchanged.
+Previously armed Mission/Project grants and shared commitments retain their
+existing separate admission paths; no command needed for each autonomous
+step. Non-Native legacy WORK modes are unchanged, not hardened by this slice.
+This intentionally changes the interactive execute-mode UX. Prompt-only
+external connector restrictions and semantic task confinement remain SEC-02.
+No claim of sandbox isolation or live acceptance.

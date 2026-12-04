@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -56,6 +57,31 @@ class Decision:
 
 def request_digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def explicit_write(text: str, bot_username: str) -> Observation | None:
+    """Parse a targeted command, not an identity check or execution grant."""
+    if not isinstance(text, str):
+        return None
+    parts = text.split(maxsplit=4)
+    if not parts or parts[0].lower() != ("/execute@" + bot_username).lower():
+        return None
+    if len(parts) == 5 and parts[1] == "start":
+        args = {"project": parts[2], "delegation": parts[3], "task": parts[4]}
+        action = "start_work"
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", parts[2]):
+            return None
+    else:
+        parts = text.split(maxsplit=3)
+        if len(parts) != 4 or parts[1] != "amend" or not re.fullmatch(r"[1-9][0-9]{0,8}", parts[2]):
+            return None
+        action = "amend_work"
+        args = {"work_id": int(parts[2]), "task": parts[3]}
+    if not BY_ACTION[action].valid_arguments(args):
+        return None
+    if any((ord(c) < 32 and c not in "\n\r\t") or ord(c) == 127 for c in args["task"]):
+        return None
+    return Observation("", "proposed", True, action, args)
 
 
 def evaluate(

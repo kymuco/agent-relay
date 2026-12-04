@@ -52,7 +52,7 @@ from github_work import (BackgroundDeveloper, ChatRegistry, parse_repositories,
 from natural_work import route_natural_work
 from action_bridge import (ObservationJournal, action_prompt, new_turn_token,
                            parse_action_response)
-from action_policy import Source, evaluate, request_digest, READ_ACTIONS
+from action_policy import Source, evaluate, request_digest, READ_ACTIONS, explicit_write
 from capability_registry import catalog_snapshot
 from github_ci import observe_ci, ci_label
 from local_workspace import prepare_workspace, verify_prepared_workspace, validate_root, workspace_label
@@ -1418,6 +1418,9 @@ class AgentRelay:
             return
         run_generation = (self.control.generation() if expected_generation is None
                           else expected_generation)
+        if self._is_explicit_action(message):
+            self._handle_explicit_action(update_id, message, run_generation)
+            return
         if not self._run_permitted(run_generation):
             return
         # Observe trusted group text only while running.
@@ -3214,7 +3217,8 @@ class AgentRelay:
         elif verb == 'start':
             if self.action_journal is not None:
                 reply = ('Native Agency: ручной /work start отключён в этом режиме. '
-                         'Дай поручение обычным сообщением. Действие не выполнено.')
+                         'Для исполнения используй /execute@' + self.bot_username +
+                         ' start <проект> <direct|coordinated> <задача>. Действие не выполнено.')
             elif self.control.paused:
                 reply = 'Ассистент приостановлен. Сначала отправь /resume@' + self.bot_username
             elif project not in self.work_projects:
@@ -3450,6 +3454,58 @@ class AgentRelay:
             say('Очередь ассистента заполнена. Вопрос не передан, повтори позже.')
         return True
 
+    def _is_explicit_action(self, message):
+        text = message.get('text')
+        parts = text.split(maxsplit=1) if isinstance(text, str) else []
+        return bool(parts and parts[0].lower() == ('/execute@' + self.bot_username).lower())
+
+    def _handle_explicit_action(self, update_id, message, generation):
+        """Construct exact interactive writes without asking the model."""
+        sender = message.get('from') or {}
+        chat = message.get('chat') or {}
+        if (not trusted_sender(message, self.config.allowed_user_ids,
+                               self.config.peers, self.config.peer_bot_ids, self.bot_id)
+                or sender.get('is_bot') or sender.get('id') not in self.config.work_allowed_user_ids
+                or chat.get('id') != self.config.chat_id or chat.get('type') not in ('group','supergroup')
+                or any(message.get(k) for k in ('forward_origin','external_reply','quote',
+                                              'forward_date','via_bot','sender_chat'))):
+            return
+        observation = explicit_write(message.get('text'), self.bot_username)
+        if self.action_claims is None or self.action_journal is None:
+            reply = 'Host: явное исполнение отключено (ACTION_MODE=execute требуется).'
+        elif not self._run_permitted(generation):
+            reply = 'Host: исполнение приостановлено или поколение изменилось.'
+        elif observation is None:
+            reply = ('Host: /execute@' + self.bot_username +
+                     ' start <проект> <direct|coordinated> <задача> '
+                     'или amend <id> <уточнение> в Reply на карточку.')
+        else:
+            source = Source(self.bot_id, self.config.chat_id, update_id,
+                            message['message_id'], sender['id'], generation,
+                            request_digest(message['text']))
+            projects = {name: repo for name, repo in self.work_repos.items()
+                        if name in self.work_projects}
+            card = (self.progress.card_for_reply(message, bot_id=self.bot_id)
+                    if self.progress is not None else None)
+            decision = self._evaluate_native(observation, source=source, authorized=True,
+                generation_current=self._run_permitted(generation), projects=projects,
+                auto_projects=self.config.action_auto_projects, executor=self.config.work_executor,
+                bound_card=card)
+            try:
+                saved = self.action_journal.record(
+                    bot_id=self.bot_id, chat_id=self.config.chat_id, update_id=update_id,
+                    message_id=source.message_id, user_id=source.user_id,
+                    observation=observation, admission=decision.to_record(),
+                    generation=generation, request_sha256=source.request_sha256)
+            except (OSError, ValueError):
+                saved = False
+            if not saved:
+                return
+            reply = self._dispatch_native_action(observation, decision, source, message, projects)
+        self.api.call('sendMessage', {'chat_id': self.config.chat_id, 'text': reply,
+            'reply_parameters': {'message_id': message['message_id'],
+                                 'allow_sending_without_reply': True}})
+
     def _evaluate_native(self, observation, *, source, authorized, generation_current,
                          projects, auto_projects, executor, bound_card):
         runtime_ready = self.work is not None and self._background is not None
@@ -3509,6 +3565,15 @@ class AgentRelay:
             return render_read(item, include_result=observation.action == 'get_work_result')
         if observation.action not in ('start_work', 'amend_work'):
             return 'Host: неизвестное действие.'
+        # A model proposal is not execution intent. Check the actual current
+        # human command, independently of the proposal token.
+        explicit = explicit_write(message['text'], self.bot_username)
+        if (explicit is None or explicit.action != observation.action
+                or explicit.arguments != observation.arguments):
+            return ('Host: действие не запущено (explicit_write_required). '
+                    'Используй /execute@' + self.bot_username +
+                    ' start <проект> <direct|coordinated> <задача> '
+                    'или /execute@' + self.bot_username + ' amend <id> <уточнение> в Reply на карточку.')
         starting = observation.action == 'start_work'
         task = observation.arguments['task']
         branch = 'agentrelay/bot-' + str(self.bot_id) + '/' + uuid.uuid4().hex
@@ -6097,6 +6162,8 @@ class AgentRelay:
                         pass  # Owner-only grant control, even while paused.
                     elif self._handle_project_command(message):
                         pass  # Owner-scoped project metadata, never execution.
+                    elif self._is_explicit_action(message):
+                        self.process_update(item, preadvanced=True)
                     elif self._handle_work_command(message, work_queue):
                         pass  # Explicit work control bypasses CWA worker.
                     elif self._handle_task_reply(message, work_queue, update=item):
