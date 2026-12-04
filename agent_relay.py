@@ -247,6 +247,7 @@ class Config:
     project_mission_fence_enabled: bool = False
     project_knowledge_enabled: bool = False
     project_consolidation_enabled: bool = False
+    project_agency_enabled: bool = False
     project_planning_enabled: bool = False
     project_intent_enabled: bool = False
     project_intent_cognition: bool = False
@@ -459,6 +460,7 @@ class Config:
             project_mission_fence_enabled=os.getenv('PROJECT_MISSION_FENCE','off').strip().lower()=='on',
             project_knowledge_enabled=os.getenv('PROJECT_KNOWLEDGE','off').strip().lower()=='on',
             project_consolidation_enabled=os.getenv('PROJECT_CONSOLIDATION','off').strip().lower()=='on',
+            project_agency_enabled=os.getenv('PROJECT_AGENCY','off').strip().lower()=='on',
             project_planning_enabled=os.getenv('PROJECT_PLANNING','off').strip().lower()=='on',
             project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
             project_intent_cognition=os.getenv('PROJECT_INTENT_COGNITION','off').strip().lower()=='on',
@@ -703,8 +705,10 @@ class AgentRelay:
             raise ValueError('Semantic self-correction requires native mission execution')
         if config.mission_goal_attachment and not config.mission_cognition_enabled:
             raise ValueError('Mission goal attachment requires enabled mission cognition')
-        if getattr(config,'project_kernel_enabled',False) and not config.mission_allowed_user_ids:
-            raise ValueError('Project Kernel requires a named profile and explicit mission owners')
+        if getattr(config,'project_kernel_enabled',False) and not (
+                config.agent_profile and config.work_enabled and config.work_executor=='github'
+                and config.mission_allowed_user_ids):
+            raise ValueError('Project Kernel requires a named GitHub work profile and explicit mission owners')
         if getattr(config,'project_intent_enabled',False) and not getattr(config,'project_kernel_enabled',False):
             raise ValueError('Project Intent requires Project Kernel')
         if getattr(config,'project_intent_cognition',False) and (
@@ -726,6 +730,11 @@ class AgentRelay:
             raise ValueError('Project Knowledge requires Project Kernel')
         if getattr(config,'project_consolidation_enabled',False) and not (getattr(config,'project_knowledge_enabled',False) and getattr(config,'project_intent_cognition',False)):
             raise ValueError('Project Consolidation requires Knowledge and acknowledged Intent Cognition')
+        if getattr(config,'project_agency_enabled',False) and not (
+                getattr(config,'project_mission_fence_enabled',False)
+                and getattr(config,'project_planning_enabled',False)
+                and getattr(config,'project_knowledge_enabled',False)):
+            raise ValueError('Project Agency requires Mission Fence, Planning and Knowledge')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -835,6 +844,10 @@ class AgentRelay:
             from project_consolidation import Consolidation
             self.project_consolidation = Consolidation(self.project_knowledge,intent_client,self._cwa_send,registry)
             self.project_consolidation.recover()
+        self.project_agency = None
+        if getattr(config,'project_agency_enabled',False):
+            from project_agency import AgencyStore
+            self.project_agency = AgencyStore(self.project_kernel)
         self.mission_cognition = (MissionCognition(mission_client, registry, self._cwa_send,
                                                    agent_name=self.agent_name,
                                                     goal_attachment=config.mission_goal_attachment)
@@ -2048,6 +2061,12 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
+                    if verb in ("agency-start","agency-revoke","agency","agency-show"):
+                        agency=getattr(self,"project_agency",None)
+                        if agency is None:
+                            return "Project Agency отключён."
+                        from project_agency import command as agency_command
+                        return agency_command(agency,verb,arg,owner=owner,policy=policy,message_id=message["message_id"])
                     if verb in ("consolidate","consolidate-stop","consolidation","consolidation-show"):
                         lane=getattr(self,"project_consolidation",None)
                         if lane is None:
@@ -2097,8 +2116,10 @@ class AgentRelay:
                         reply+="\nremember PROJECT_ID | JSON\nforget-note PROJECT_ID REV NOTE_ID | reason\nknowledge PROJECT_ID [before]\nknowledge-show PROJECT_ID NOTE_ID\nknowledge-evidence PROJECT_ID [offset]"
                     if verb=="help" and getattr(self,"project_consolidation",None) is not None:
                         reply+="\nconsolidate PROJECT_ID MINUTES COUNT\nconsolidate-stop PROJECT_ID\nconsolidation PROJECT_ID\nconsolidation-show PROJECT_ID ATTEMPT_ID"
+                    if verb=="help" and getattr(self,"project_agency",None) is not None:
+                        reply+="\nagency-start OBJECTIVE_ID MINUTES PLANS MISSIONS\nagency-revoke GRANT_ID\nagency OBJECTIVE_ID\nagency-show GRANT_ID [before]"
                     return reply
-                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show"):
+                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show"):
                     reply=run()
                 else:
                     reply=self.control.admit(generation,run)

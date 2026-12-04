@@ -1,0 +1,219 @@
+"""NA-09.6a: durable owner-scoped project activity allowances.
+
+The grant ledger bounds future project planning/mission admission. No
+scheduler or MissionStore dispatch consumes it in this slice. A reservation
+is not a mission, model call, or proof of execution.
+"""
+import json
+import re
+import uuid
+
+from project_kernel import canonical,ident,require
+from project_mission_fence import paused
+from project_knowledge import number
+
+HEX64=re.compile(r"[0-9a-f]{64}")
+MAX_MINUTES=1440
+MAX_PLANS=24
+MAX_MISSIONS=12
+MAX_LIVE=4
+PAGE=10
+MISSION_LIMITS=dict(max_minutes=30,max_tasks=1,max_worker_turns=1,max_decisions=12)
+KINDS=("plan","mission")
+
+
+class AgencyStore:
+    def __init__(self,kernel):
+        self.kernel=kernel
+        with kernel.transaction(write=True) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS project_agency_grants(
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,
+                objective_id TEXT NOT NULL REFERENCES project_objectives(id),
+                owner INTEGER NOT NULL,chat INTEGER NOT NULL,
+                body TEXT NOT NULL,revoked_at INTEGER,revoked_message_id INTEGER)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS project_agency_debits(
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,
+                grant_id TEXT NOT NULL REFERENCES project_agency_grants(id),
+                objective_id TEXT NOT NULL REFERENCES project_objectives(id),
+                kind TEXT NOT NULL CHECK(kind IN ('plan','mission')),
+                opportunity TEXT NOT NULL,created_at INTEGER NOT NULL,
+                UNIQUE(objective_id,kind,opportunity))""")
+
+    def _objective(self,db,oid,owner,policy,*,writable=False):
+        row=db.execute("SELECT project_id,goal,criteria FROM project_objectives WHERE id=?",
+            (ident(oid),)).fetchone()
+        require(row is not None,"agency_objective")
+        p=self.kernel.project(db,row[0],owner,policy,writable=writable)
+        return p,dict(id=oid,goal=row[1],criteria=json.loads(row[2]))
+
+    @staticmethod
+    def _used(db,gid):
+        used=dict.fromkeys(KINDS,0)
+        used.update(db.execute("SELECT kind,count(*) FROM project_agency_debits WHERE grant_id=? GROUP BY kind",
+            (gid,)))
+        return used
+
+    def _view(self,db,row,policy,now):
+        gid,oid,owner,chat,raw,revoked,msg=row
+        g=json.loads(raw)
+        require((gid,oid,owner,chat)==(g["id"],g["objective"]["id"],g["owner"],g["chat"])
+            and g["agent_id"]==self.kernel.journal.agent_id,"agency_grant_identity")
+        used=self._used(db,gid)
+        remaining={k:g["limits"][k]-used[k] for k in KINDS}
+        require(all(n>=0 for n in remaining.values()),"agency_budget_corrupt")
+        if revoked is not None:
+            state="revoked"
+        elif g["generation"]!=policy.generation:
+            state="generation_changed"
+        elif owner not in policy.owners or chat!=policy.chat_id:
+            state="scope_changed"
+        elif not g["created_at"]<=now<g["expires_at"]:
+            state="expired" if now>=g["expires_at"] else "clock_invalid"
+        else:
+            try:
+                p,o=self._objective(db,oid,owner,policy,writable=True)
+                state="live" if (o==g["objective"] and
+                    all(p[k]==v for k,v in g["project"].items())) else "scope_changed"
+            except ValueError as exc:
+                if str(exc) not in ("agency_objective","project_not_found","project_scope_changed"):
+                    raise
+                state="scope_changed"
+            if state=="live":
+                if not any(remaining.values()):
+                    state="exhausted"
+                elif paused(db,owner,chat,g["project"]["alias"],g["project"]["repository"]):
+                    state="paused"
+        eligible={k:state=="live" and remaining[k]>0
+            and (k!="mission" or (policy.execution_enabled and g["expires_at"]-now>=60)) for k in KINDS}
+        return dict(grant=g,state=state,used=used,remaining=remaining,eligible=eligible,
+            revoked_at=revoked,revoked_message_id=msg,dispatch_implemented=False)
+
+    @staticmethod
+    def _row(db,gid):
+        return db.execute("""SELECT id,objective_id,owner,chat,body,revoked_at,revoked_message_id
+            FROM project_agency_grants WHERE id=?""",(gid,)).fetchone()
+
+    def start(self,oid,minutes,plans,missions,*,owner,policy,message_id):
+        oid=ident(oid)
+        require(type(minutes) is int and 1<=minutes<=MAX_MINUTES
+            and type(plans) is int and 0<=plans<=MAX_PLANS
+            and type(missions) is int and 0<=missions<=MAX_MISSIONS
+            and plans+missions>0,"agency_limits")
+        request=dict(objective_id=oid,minutes=minutes,plans=plans,missions=missions)
+        def apply(db,now):
+            p,o=self._objective(db,oid,owner,policy,writable=True)
+            require(not missions or policy.execution_enabled,"agency_execution_disabled")
+            require(not paused(db,owner,policy.chat_id,p["alias"],p["repository"]),"agency_project_paused")
+            # No implicit replacement of a live allowance. Retain all expired,
+            # exhausted and revoked grants. The cap includes paused grants.
+            count=0
+            for row in db.execute("""SELECT id,objective_id,owner,chat,body,revoked_at,revoked_message_id
+                FROM project_agency_grants WHERE revoked_at IS NULL"""):
+                v=self._view(db,row,policy,now)
+                if v["state"] in ("live","paused"):
+                    count+=1
+                    require(row[1]!=oid,"agency_already_live")
+            require(count<MAX_LIVE,"agency_capacity")
+            gid=uuid.uuid4().hex
+            g=dict(id=gid,agent_id=self.kernel.journal.agent_id,owner=owner,chat=policy.chat_id,
+                generation=policy.generation,source_message_id=message_id,
+                project={k:p[k] for k in ("id","alias","repository")},
+                objective=o,created_at=now,expires_at=now+minutes*60,
+                limits=dict(plan=plans,mission=missions),
+                per_mission=dict(MISSION_LIMITS),scope="isolated_branches_only",
+                merge_allowed=False,peer_delegation_allowed=False,auto_renew=False)
+            db.execute("""INSERT INTO project_agency_grants(id,objective_id,owner,chat,body)
+                VALUES (?,?,?,?,?)""",(gid,oid,owner,policy.chat_id,canonical(g)))
+            return gid
+        return self.kernel.change(owner,policy,message_id,"agency_started",request,apply)
+
+    def revoke(self,gid,*,owner,policy,message_id):
+        gid=ident(gid)
+        def apply(db,now):
+            row=self._row(db,gid)
+            require(row is not None and row[2:4]==(owner,policy.chat_id),"agency_not_found")
+            # Revocation remains possible after repository reconfiguration.
+            self._objective(db,row[1],owner,policy)
+            db.execute("""UPDATE project_agency_grants SET revoked_at=?,revoked_message_id=?
+                WHERE id=? AND revoked_at IS NULL""",(now,message_id,gid))
+            return gid
+        return self.kernel.change(owner,policy,message_id,"agency_revoked",dict(grant_id=gid),apply)
+
+    def reserve(self,db,gid,kind,opportunity,policy,*,now=None):
+        """Internal debit primitive. Caller owns BEGIN IMMEDIATE and must
+        atomically bind the admitted operation in this same transaction.
+        None means denied or already used, never permission to retry.
+        Not connected to a scheduler in NA-09.6a.
+        """
+        require(db.in_transaction,"agency_transaction_required")
+        gid=ident(gid)
+        require(kind in KINDS and isinstance(opportunity,str) and HEX64.fullmatch(opportunity),
+            "agency_opportunity")
+        now=int(self.kernel.clock()) if now is None else now
+        row=self._row(db,gid)
+        if row is None:
+            return None
+        v=self._view(db,row,policy,now)
+        if not v["eligible"][kind]:
+            return None
+        if db.execute("""SELECT 1 FROM project_agency_debits
+            WHERE objective_id=? AND kind=? AND opportunity=?""",(row[1],kind,opportunity)).fetchone():
+            return None
+        did=uuid.uuid4().hex
+        db.execute("""INSERT INTO project_agency_debits(id,grant_id,objective_id,kind,opportunity,created_at)
+            VALUES (?,?,?,?,?,?)""",(did,gid,row[1],kind,opportunity,now))
+        return dict(id=did,grant_id=gid,objective_id=row[1],kind=kind,opportunity=opportunity,
+            reserved_at=now,deadline=v["grant"]["expires_at"],execution_dispatched=False)
+
+    def status(self,oid,*,owner,policy,before=None):
+        self.kernel.scope(owner,policy)
+        require(before is None or type(before) is int and 0<before<1<<62,"agency_cursor")
+        with self.kernel.transaction() as db:
+            self._objective(db,oid,owner,policy)
+            rows=db.execute("""SELECT seq,id,objective_id,owner,chat,body,revoked_at,revoked_message_id
+                FROM project_agency_grants WHERE objective_id=? AND (? IS NULL OR seq<?)
+                ORDER BY seq DESC LIMIT ?""",(oid,before,before,PAGE+1)).fetchall()
+            now=int(self.kernel.clock())
+            return dict(items=[self._view(db,r[1:],policy,now) for r in rows[:PAGE]],
+                next_before=rows[PAGE-1][0] if len(rows)>PAGE else None)
+
+    def show(self,gid,*,owner,policy,before=None):
+        self.kernel.scope(owner,policy)
+        require(before is None or type(before) is int and 0<before<1<<62,"agency_cursor")
+        with self.kernel.transaction() as db:
+            row=self._row(db,ident(gid))
+            require(row is not None and row[2:4]==(owner,policy.chat_id),"agency_not_found")
+            self._objective(db,row[1],owner,policy)
+            v=self._view(db,row,policy,int(self.kernel.clock()))
+            rows=db.execute("""SELECT seq,id,kind,opportunity,created_at FROM project_agency_debits
+                WHERE grant_id=? AND (? IS NULL OR seq<?) ORDER BY seq DESC LIMIT ?""",
+                (gid,before,before,PAGE+1)).fetchall()
+            v.update(debits=[dict(zip(("seq","id","kind","opportunity","created_at"),r)) for r in rows[:PAGE]],
+                next_before=rows[PAGE-1][0] if len(rows)>PAGE else None)
+            return v
+
+
+def command(agency,verb,arg,*,owner,policy,message_id):
+    args=dict(owner=owner,policy=policy)
+    words=arg.split()
+    if verb=="agency-start":
+        require(len(words)==4,"agency_syntax")
+        gid=agency.start(words[0],*(number(w) for w in words[1:]),message_id=message_id,**args)
+        return "Activity allowance recorded · "+gid+" · automatic dispatch not implemented"
+    if verb=="agency-revoke":
+        require(len(words)==1,"agency_syntax")
+        agency.revoke(words[0],message_id=message_id,**args)
+        return "Activity allowance revoked · no further budget reservations"
+    require(len(words) in (1,2),"agency_syntax")
+    before=number(words[1]) if len(words)==2 else None
+    if verb=="agency-show":
+        v=agency.show(words[0],before=before,**args)
+        return canonical(v)
+    require(verb=="agency","agency_syntax")
+    v=agency.status(words[0],before=before,**args)
+    lines=["Project activity allowances · dispatch not implemented"]
+    lines.extend(f'{r["grant"]["id"]} · {r["state"]} · plans {r["remaining"]["plan"]} · missions {r["remaining"]["mission"]}'
+        for r in v["items"])
+    if v["next_before"] is not None:
+        lines.append("Next before: "+str(v["next_before"]))
+    return "\n".join(lines)

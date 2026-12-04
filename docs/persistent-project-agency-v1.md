@@ -390,6 +390,57 @@ replay, revocation, expiry, restart, owner revision, schema/identity,
 planning context and Host serialization/stop. Live provider behavior
 remains to be verified.
 
+## NA-09.6a — Continuous Agency Allowance Ledger
+
+Opt in with `PROJECT_AGENCY=on`, Mission Fence, Planning and Knowledge.
+Project Kernel now explicitly requires a named GitHub work profile and
+mission owners. This slice records bounded owner authority and supplies a
+transaction-local debit primitive; no scheduler consumes it, no model
+call or mission is automatically launched. Existing manual lanes are
+unchanged, with their own independent authority and budgets.
+
+```
+/project@BOT agency-start OBJECTIVE_ID MINUTES PLANS MISSIONS
+/project@BOT agency OBJECTIVE_ID
+/project@BOT agency-show GRANT_ID
+/project@BOT agency-revoke GRANT_ID
+```
+
+Immutable local grant binds original objective and criteria, owner, agent,
+chat, repository, generation, source message and time window. Limits:
+1–1440 minutes, 0–24 future plan attempts, 0–12 future missions, at
+least one nonzero budget; four live/paused grants per profile and one
+per objective. A mission budget requires native execution enabled.
+Future missions are restricted to one task, one worker turn, at most
+12 mission decisions, 30 minutes and remaining parent deadline;
+isolated branches only, no merge/peer delegation/auto-renewal.
+These limits are recorded, not yet connected to mission creation.
+Separate existing consolidation/intent budgets are not included.
+No token/currency accounting is claimed.
+
+Grant creation/revocation uses existing atomic project change receipts.
+Replays cannot mint fresh authority. Explicit revocation preserves
+history; no implicit replacement while live. Eligibility is checked at
+each reservation against generation, owner/scope, original objective,
+wall time, budget and local project mission pause. Pause suspends unused
+allowances; unpause can restore eligibility before expiry (unlike
+invalidated missions). Global stop invalidates eligibility via generation.
+At least 60 seconds remaining required for a mission debit.
+The internal debit primitive rejects a repeated exact opportunity digest
+across allowances of the same objective and kind. It must run in the
+same immediate transaction as the future operation reservation; rollback
+undoes both. A committed debit is never automatically refunded/replayed.
+Debits are audit records, not execution evidence. No public debit command.
+Reads show stored allowance, calculated state, remaining independent
+budgets and paginated history. Existing /project cursor caveat remains.
+
+A01–A09 cover replay, immutable limits, budget separation, atomic rollback,
+expiry, scope, revocation, project pause, Host no-dispatch and capacity.
+NA-09.6b will define deterministic opportunity identities and bounded
+attention; NA-09.6c must bind debit, task fingerprint and MissionStore
+grant atomically and enforce parent expiry/revocation at native checkpoints
+before any autonomous execution. No continuous execution is enabled yet.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before
