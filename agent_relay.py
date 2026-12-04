@@ -244,6 +244,7 @@ class Config:
     project_kernel_enabled: bool = False
     project_task_graph_enabled: bool = False
     project_steering_enabled: bool = False
+    project_mission_fence_enabled: bool = False
     project_planning_enabled: bool = False
     project_intent_enabled: bool = False
     project_intent_cognition: bool = False
@@ -453,6 +454,7 @@ class Config:
             project_kernel_enabled=os.getenv('PROJECT_KERNEL','off').strip().lower()=='on',
             project_task_graph_enabled=os.getenv('PROJECT_TASK_GRAPH','off').strip().lower()=='on',
             project_steering_enabled=os.getenv('PROJECT_STEERING','off').strip().lower()=='on',
+            project_mission_fence_enabled=os.getenv('PROJECT_MISSION_FENCE','off').strip().lower()=='on',
             project_planning_enabled=os.getenv('PROJECT_PLANNING','off').strip().lower()=='on',
             project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
             project_intent_cognition=os.getenv('PROJECT_INTENT_COGNITION','off').strip().lower()=='on',
@@ -714,6 +716,8 @@ class AgentRelay:
         if getattr(config,'project_steering_enabled',False) and not (
                 getattr(config,'project_task_graph_enabled',False) and getattr(config,'project_intent_enabled',False)):
             raise ValueError('Project Steering requires Task Graph and Intent Inbox')
+        if getattr(config,'project_mission_fence_enabled',False) and not getattr(config,'project_steering_enabled',False):
+            raise ValueError('Project Mission Fence requires Project Steering')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -795,6 +799,10 @@ class AgentRelay:
         if getattr(config,'project_steering_enabled',False):
             from project_steering import Steering
             self.project_steering = Steering(self.project_task_graph,self.project_intents)
+        self.project_mission_fence = None
+        if getattr(config,'project_mission_fence_enabled',False):
+            from project_mission_fence import MissionFence
+            self.project_mission_fence = MissionFence(self.project_task_graph)
         self.intent_cognition = None
         self._intent_thread = None
         self._intent_next_poll = 0.0
@@ -2021,6 +2029,12 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
+                    if verb in ("bind-task","mission-pause","mission-resume","mission-fence"):
+                        fence=getattr(self,"project_mission_fence",None)
+                        if fence is None:
+                            return "Project Mission Fence отключён."
+                        from project_mission_fence import command as fence_command
+                        return fence_command(fence,verb,arg,owner=owner,policy=policy,message_id=message["message_id"])
                     if verb in ("steer","review-task","steering"):
                         steering=getattr(self,"project_steering",None)
                         if steering is None:
@@ -2046,8 +2060,10 @@ class AgentRelay:
                         reply+="\nplan-next OBJECTIVE_ID\nplan-status REQUEST_ID"
                     if verb=="help" and getattr(self,"project_steering",None) is not None:
                         reply+="\nsteer OBJECTIVE_ID INTENT_ID GRAPH_REV STEER_REV | KEY,KEY or *\nreview-task OBJECTIVE_ID KEY GRAPH_REV STEER_REV | reason\nsteering OBJECTIVE_ID"
+                    if verb=="help" and getattr(self,"project_mission_fence",None) is not None:
+                        reply+="\nbind-task OBJECTIVE_ID KEY MISSION_ID GRAPH_REV\nmission-pause PROJECT_ID\nmission-resume PROJECT_ID\nmission-fence PROJECT_ID"
                     return reply
-                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering"):
+                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence"):
                     reply=run()
                 else:
                     reply=self.control.admit(generation,run)

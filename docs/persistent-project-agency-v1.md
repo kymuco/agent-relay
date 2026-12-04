@@ -261,6 +261,45 @@ The existing /project cursor caveat remains. S01–S07 cover selective holds,
 restart, transitive readiness, replan/acceptance, scope, stale planning,
 classification, all-target mode and Host control.
 
+## NA-09.4b — Exact Task Mission Binding & Native Execution Fence
+
+Opt in with `PROJECT_MISSION_FENCE=on` and steering enabled.
+`/project@BOT bind-task OBJECTIVE_ID KEY MISSION_ID GRAPH_REV`
+binds an existing active, not-yet-dispatched local non-shared mission to
+one ready task. Exact owner, chat, agent, repo, alias, generation,
+goal (task description), criteria and graph revision must match.
+No grant widening or implicit task matching; existing objective link
+is reused or recorded atomically. Mission creation and binding are
+still separate operations; a mission may dispatch before manual binding,
+in which case binding is rejected. Atomic task-to-mission creation is
+a prerequisite for continuous agency, not supplied by this slice.
+
+The fingerprint covers the task and its dependency closure, not the
+whole graph. Graph edits and steering changes atomically invalidate an
+active bound mission if its contract changes or readiness is lost.
+MissionStore refresh checks the same fence, including at worker admission
+and existing permitted checkpoints. Accepted history and immutable
+mission grants are retained. Unrelated graph changes do not invalidate
+a bound mission. Already submitted external actions may still occur;
+no claim of remote cancellation, rollback or verification of late effects.
+A replacement mission requires a new grant, not a renewed stale contract.
+
+`/project@BOT mission-pause PROJECT_ID` invalidates the active native
+mission matching this local owner/chat/alias/repository and blocks new
+native mission grants in that scope, including shared-origin local grants.
+`mission-resume PROJECT_ID` removes the fence but does not revive old
+grants. `mission-fence PROJECT_ID` shows persisted pause and recent bindings.
+Other owner/repo missions are unaffected. These are native mission controls,
+not global pause, not legacy work or cognition pause, and do not amend
+peer commitments. Existing objective-only links do not imply task binding.
+Fences remain enforced even when command feature is disabled. One native
+mission slot remains; an invalidated worker must drain its existing slot.
+Ordinary project command delivery remains subject to the cursor caveat.
+F01–F07 cover exact scope, unrelated revisions, atomic invalidation,
+dependency holds, persistence and owner isolation. Actual live remote
+steering and reconciliation of late external effects require further
+acceptance.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

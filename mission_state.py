@@ -15,6 +15,7 @@ from typing import Mapping
 
 from agent_events import EventJournal
 from mission_admission import AdmissionFacts, evaluate_admission
+from project_mission_fence import reason as project_mission_reason, paused as project_mission_paused
 from mission_results import bind_result
 from mission_cognition import FORMAT_CODES, FAILURE_CODES
 from mission_goal_state import (initialize_goal, read_goal, goal_candidate, initialize_goal_history,
@@ -240,6 +241,8 @@ class MissionStore:
             reason = "owner_or_chat_changed"
         elif policy.projects.get(grant["project"]) != grant["repository"]:
             reason = "project_scope_changed"
+        elif (project_reason := project_mission_reason(db,grant)):
+            reason = project_reason
         elif grant.get("semantic_repair_policy") and not policy.semantic_repair_enabled:
             reason = "semantic_repair_disabled"
         elif (grant.get("shared_origin") or {}).get("revision") and not policy.shared_revision_enabled:
@@ -311,6 +314,8 @@ class MissionStore:
             db.execute("BEGIN IMMEDIATE")
             self.journal._check_identity(db)
             self._refresh(db, policy, now)
+            if project_mission_paused(db,owner_user_id,policy.chat_id,request.project,repository):
+                raise MissionRejected("project_mission_paused")
             if shared_origin is not None:
                 if now+request.minutes*60>shared_origin["deadline"]:
                     raise MissionRejected("shared_deadline")

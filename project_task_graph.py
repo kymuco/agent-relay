@@ -197,6 +197,8 @@ class TaskGraph:
             ON CONFLICT(objective_id) DO UPDATE SET revision=excluded.revision""",(oid,newrev))
         db.execute("INSERT INTO project_task_revisions VALUES (?,?,?,?,?,?,?)",
             (oid,newrev,canonical(patch),owner,chat,message_id,now))
+        from project_mission_fence import invalidate
+        invalidate(db,now)
         return newrev
 
     def snapshot(self,oid,*,owner,policy):

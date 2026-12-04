@@ -38,6 +38,8 @@ class Steering:
         patch=dict(base_revision=graph_rev,ops=[],steering_event=kind,steering_revision=sr)
         db.execute("INSERT INTO project_task_revisions VALUES (?,?,?,?,?,?,?)",
             (oid,gr,canonical(patch),owner,chat,msg,now))
+        from project_mission_fence import invalidate
+        invalidate(db,now)
         return str(sr)
 
     def apply(self,oid,iid,graph_rev,steer_rev,targets,*,owner,policy,message_id):
@@ -110,7 +112,7 @@ def command(steering,verb,arg,*,owner,policy,message_id):
             "Review holds: "+(", ".join(sorted(v["holds"])) or "-"),
             f'Applied requirements: {len(v["requirements"])} (latest 5)']
         lines.extend(f'{x["revision"]} · {x["kind"]} · {x["summary"][:300]}' for x in v["requirements"][-5:])
-        return "\n".join(lines)+"\nNo mission effect"
+        return "\n".join(lines)+"\nApplied holds may invalidate exactly bound missions when enabled."
     head,sep,tail=arg.partition("|")
     words=head.split()
     require(sep and len(words)==4,"steering_syntax")
@@ -122,4 +124,4 @@ def command(steering,verb,arg,*,owner,policy,message_id):
     else:
         require(verb=="review-task","steering_syntax")
         revision=steering.review(oid,ref,number(gr),number(sr),tail,**write)
-    return f"Steering revision {revision} recorded · task metadata only; no mission effect"
+    return f"Steering revision {revision} recorded · task metadata recorded; inspect mission status separately"
