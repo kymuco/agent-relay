@@ -1,0 +1,233 @@
+"""NA-08.14.2b: explicit existing-surface GitHub negotiation pilot.
+
+No creation, merge, code changes, native grants or automatic objective join.
+Bounded complete per-thread scans only; incomplete history blocks new effects.
+"""
+from contextlib import closing
+import hashlib
+import time
+
+from collaboration_commitments import CommitmentLedger,objective,require,positive
+from collaboration_commitment_negotiation import Negotiation,read_message,MARKER,run_turn
+from collaboration_protocol import ProtocolError,decode,encode,matches,ID_RE
+from collaboration_natural import surface,comment,route
+
+PAGE=50
+PAGES=2
+MAX_ROUTES=8
+
+
+class GitHubNegotiation:
+    def __init__(self,store,request,*,clock=time.time,legacy_routes=()):
+        self.store,self.request,self.clock=store,request,clock
+        self.legacy_routes=set(x.casefold() for x in legacy_routes)
+        self.neg=Negotiation(CommitmentLedger(store.path,store.agent,store.accounts,clock=clock),
+                             context_required=True)
+        self.next_poll=0
+
+    def register(self,m,routes,turn_limit,*,owner,generation):
+        objective(m)
+        repo=self.store.allowed(m["repository"])
+        require(isinstance(routes,list) and 1<=len(routes)<=MAX_ROUTES and all(positive(x) for x in routes)
+                and routes==sorted(set(routes)) and type(turn_limit) is int and 1<=turn_limit<=24,
+                "dynamic_routes")
+        # The v1 outbox lives in a different database. Do not mix formal
+        # protocols on a route until a common reservation mechanism exists.
+        require(not any(f"{repo}#{n}" in self.legacy_routes for n in routes),"dynamic_legacy_route")
+        with closing(self.store.connect()) as db:
+            pin=db.execute("SELECT remote_id FROM natural_repos WHERE repo=?",(repo,)).fetchone()
+            require(pin==(m["repository_id"],),"dynamic_repository_not_observed")
+            for (raw,) in db.execute("""SELECT body FROM dynamic_objectives o JOIN dynamic_negotiation n
+                ON n.objective_id=o.id WHERE o.closed=0 AND o.generation=? AND o.deadline>?""",
+                (generation,int(self.clock()))):
+                other=decode(raw)
+                require(other["id"]==m["id"],"dynamic_pilot_busy")
+        self.neg.ledger.register(m,owner=owner,generation=generation,deadline=m["deadline"])
+        self.neg.enable(m["id"],owner=owner,generation=generation,routes=routes,turn_limit=turn_limit)
+        return m["id"]
+
+    def close(self,oid,owner):
+        require(matches(oid,ID_RE),"dynamic_id")
+        return self.neg.ledger.close(oid,owner)
+
+    def status(self,owner,generation):
+        lines=["Dynamic negotiation · no execution"]
+        with closing(self.store.connect()) as db:
+            rows=db.execute("""SELECT o.id,o.body,n.routes,n.used,n.turn_limit FROM dynamic_objectives o
+                JOIN dynamic_negotiation n ON n.objective_id=o.id WHERE o.owner=? ORDER BY o.rowid DESC LIMIT 8""",(owner,)).fetchall()
+            for oid,raw,routes,used,limit in rows:
+                m=decode(raw)
+                if m["repository"] not in self.store.repositories:
+                    continue
+                v=self.neg.ledger.view(oid,owner=owner,generation=generation)
+                counts=dict(db.execute("SELECT state,count(*) FROM dynamic_outbox WHERE objective_id=? GROUP BY state",(oid,)))
+                lines.append(f"{oid} · {m['repository']} · routes {decode(routes)} · live={v['authority_live']}"
+                    f" · turns {used}/{limit} · queued {counts.get('queued',0)} · uncertain {counts.get('claimed',0)}")
+                for c in v["commitments"]:
+                    lines.append(f"{c['id']} · {c['offer']['performer']} · {c['offer']['mode']} · {c['state']}")
+                for number in decode(routes):
+                    r=db.execute("SELECT body FROM dynamic_route_context WHERE repository_id=? AND number=?",
+                                 (m["repository_id"],number)).fetchone()
+                    lines.append(f"#{number} · {decode(r[0])['state'] if r else 'not_observed'}")
+        return "\n".join(lines)[:3700]
+
+    def scopes(self,generation,owners):
+        with closing(self.store.connect()) as db:
+            result=[]
+            for (oid,) in db.execute("SELECT objective_id FROM dynamic_negotiation ORDER BY objective_id"):
+                s=self.neg._scope(db,oid,generation,owners)
+                if s and s["manifest"]["repository"] in self.store.repositories:
+                    result.append(s)
+            return result
+
+    def get(self,path,permitted):
+        require(permitted(),"dynamic_stopped")
+        v,link=self.request(path)
+        require(permitted(),"dynamic_stopped")
+        return v,link
+
+    def identity(self,m,permitted):
+        user,_=self.get("/user",permitted)
+        require(isinstance(user,dict) and positive(user.get("id")) and user["id"]==self.store.accounts[self.store.agent],
+                "dynamic_account")
+        repo=self.store.allowed(m["repository"])
+        meta,_=self.get(f"/repos/{repo}",permitted)
+        require(isinstance(meta,dict) and positive(meta.get("id")) and meta["id"]==m["repository_id"]
+                and route(meta.get("full_name"),repo),"dynamic_repository")
+        return repo
+
+    def record_context(self,m,number,value):
+        with closing(self.store.connect()) as db,db:
+            db.execute("""INSERT INTO dynamic_route_context VALUES (?,?,?,?)
+                ON CONFLICT(repository_id,number) DO UPDATE SET observed_at=excluded.observed_at,body=excluded.body""",
+                (m["repository_id"],number,int(self.clock()),encode(value)))
+
+    def scan_route(self,m,number,repo,control,generation,owners,permitted):
+        path=f"/repos/{repo}/issues/{number}"
+        target=surface(repo,self.get(path,permitted)[0])
+        require(target["number"]==number,"dynamic_surface")
+        rows=[]
+        complete=False
+        for page in range(1,PAGES+1):
+            data,link=self.get(f"{path}/comments?per_page={PAGE}&page={page}",permitted)
+            require(isinstance(data,list) and len(data)<=PAGE and isinstance(link,str),"dynamic_page")
+            rows.extend(data)
+            if 'rel="next"' not in link:
+                complete=True
+                break
+        parsed=[]
+        seen=set()
+        for raw in rows:
+            row=comment(repo,raw,target)
+            require(row["remote_id"] not in seen,"dynamic_unstable_page")
+            seen.add(row["remote_id"])
+            parsed.append((row,raw.get("body")))
+        # Compare historical receipts even if the current comment lost its
+        # marker or disappeared from a bounded scan. No silent rewrite.
+        with closing(self.store.connect()) as db:
+            known=dict(db.execute("""SELECT r.remote_id,r.body FROM dynamic_receipts r
+                JOIN dynamic_events e ON e.event_id=r.event_id
+                WHERE r.repository_id=? AND r.number=? AND e.objective_id=?""",
+                (m["repository_id"],number,m["id"])))
+        actual={row["remote_id"]:body for row,body in parsed}
+        receipt_conflicts=sum(actual.get(rid)!=body for rid,body in known.items())
+        # Use chronological remote IDs to make predecessor admission stable.
+        # Retry rejected causal events on a later complete scan, not POST.
+        failed=receipt_conflicts
+        for row,body in sorted(parsed,key=lambda x:x[0]["remote_id"]):
+            if row["author_id"] not in self.store.accounts.values():
+                continue
+            try:
+                e=read_message(body)
+                if not e or e.get("objective_id")!=m["id"]:
+                    continue
+                if not permitted():
+                    return False
+                control.admit(generation,lambda:self.neg.observe(body,author_id=row["author_id"],
+                    repository=repo,repository_id=m["repository_id"],number=number,remote_id=row["remote_id"],
+                    generation=generation,owners=owners))
+            except (ValueError,TypeError,KeyError,RecursionError,UnicodeError):
+                failed+=1
+        # Closed routes can reconcile already observed effects but cannot
+        # advertise new work. Expose only visible text to the model.
+        by_id={v:k for k,v in self.store.accounts.items()}
+        excerpts=[]
+        for row,body in parsed[-6:]:
+            if isinstance(body,str):
+                if row["body_state"]=="protocol_marker":
+                    body=MARKER.sub("",body) if MARKER.search(body) else None
+                elif row["body_state"]!="natural":
+                    body=None
+            excerpts.append(dict(id=row["remote_id"],actor=by_id.get(row["author_id"]),
+                                 text=body[:1200] if isinstance(body,str) else None))
+        usable=complete and not failed and target["state"]=="open"
+        value=dict(usable=usable,state="ready" if usable else "incomplete" if not complete else
+                   "unresolved_events" if failed else "closed",number=number,kind=target["surface_kind"],
+                   title=target["title"],description=(target.get("text") or "")[:1500],
+                   target_sha256=hashlib.sha256(encode(target)).hexdigest(),comments=excerpts,
+                   # Full bounded history digest catches edits outside excerpts.
+                   history_sha256=hashlib.sha256(encode([r for r,_ in parsed])).hexdigest())
+        if permitted():
+            control.admit(generation,lambda:self.record_context(m,number,value))
+        return usable
+
+    def scan(self,control,*,generation,owners,permitted):
+        verified=set()
+        def invalidate():
+            with closing(self.store.connect()) as db,db:
+                db.execute("UPDATE dynamic_route_context SET body=?",(encode({"usable":False,"state":"not_verified_this_scan"}),))
+        if not permitted():
+            return verified
+        control.admit(generation,invalidate)
+        for s in self.scopes(generation,owners):
+            m=s["manifest"]
+            repo=self.identity(m,permitted)
+            for number in s["routes"]:
+                if f"{repo}#{number}" in self.legacy_routes:
+                    continue
+                # Invalidate before I/O: a failed scan must not leave a
+                # previously ready context eligible for new effects.
+                if not permitted():
+                    return verified
+                control.admit(generation,lambda:self.record_context(m,number,{"usable":False,"state":"scanning"}))
+                try:
+                    ok=self.scan_route(m,number,repo,control,generation,owners,permitted)
+                except (OSError,ValueError,TypeError,KeyError,UnicodeError):
+                    if permitted():
+                        control.admit(generation,lambda:self.record_context(m,number,{"usable":False,"state":"scan_failed"}))
+                    continue
+                if ok:
+                    verified.add((m["repository_id"],number))
+        return verified
+
+    def tick(self,control,client,send,*,generation,owners,permitted,forbidden_ids=()):
+        if not permitted() or not self.scopes(generation,owners):
+            return False
+        # A single existing collaboration lane owns this adapter. Throttle
+        # scans; cognition and publication need a fresh complete scan.
+        now=self.clock()
+        if now<self.next_poll:
+            return False
+        self.next_poll=now+30
+        verified=self.scan(control,generation=generation,owners=owners,permitted=permitted)
+        if not verified or not permitted():
+            return False
+        p=control.admit(generation,lambda:self.neg.reserve(generation,owners,verified=verified))
+        if p:
+            if not permitted():
+                return True
+            path=f"/repos/{p['repository']}/issues/{p['number']}"
+            raw,_=self.request(path+"/comments",{"body":p["body"]})
+            # Receipt must be exact; a lost/malformed response stays claimed.
+            target=surface(p["repository"],self.get(path,permitted)[0])
+            require(target["number"]==p["number"],"dynamic_surface")
+            row=comment(p["repository"],raw,target)
+            require(raw.get("body")==p["body"] and row["author_id"]==self.store.accounts[self.store.agent],
+                    "dynamic_receipt")
+            if permitted():
+                control.admit(generation,lambda:self.neg.observe(p["body"],author_id=row["author_id"],
+                    repository=p["repository"],repository_id=p["repository_id"],number=p["number"],
+                    remote_id=row["remote_id"],generation=generation,owners=owners))
+            return True
+        return run_turn(self.neg,control,client,send,generation=generation,owners=owners,
+                        permitted=permitted,forbidden_ids=forbidden_ids)

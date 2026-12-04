@@ -96,3 +96,40 @@ collaboration claim. Next connect the existing repository observation
 layer to formal envelope reception and exact outgoing receipt verification;
 supply bounded discussion context, owner configuration and contention
 policy before enabling actual model/transport calls in AgentRelay.
+
+## NA-08.14.2b — GitHub negotiation pilot
+
+Opt in with COLLABORATION_DYNAMIC_NEGOTIATION=on and existing natural dialogue
+configuration. Each owner explicitly registers the same immutable manifest
+from section 1, plus local routes and turn_limit:
+`/colab@BOT dynamic-register {"manifest":{...},"routes":[3,4],"turn_limit":8}`.
+The repository numeric identity must already be observed by NaturalStore.
+One active objective per local pilot. Routes must not overlap configured
+legacy v1 threads (different outbox database). Ordinary natural and project
+publication share the uncertain dynamic route barrier in the natural SQLite
+database. No automatic joining, Issue creation or execution.
+`dynamic-status` and `dynamic-end <id>` inspect/close local authority.
+
+The serial collaboration lane runs bounded authenticated per-route scans
+at most every 30 seconds, checks repository and comment identity, admits
+formal events using actual author and comment IDs, and advertises bounded
+visible discussion context to cognition. The v2 marker stays separate from
+v1 and natural triggers. A complete scan (at most 100 comments) is required
+for new actions; incomplete or unresolved routes are not advertised.
+Context and full bounded history digest are rechecked before publication.
+Reservation precedes one POST; lost receipts reconcile through later reads.
+No atomic remote read/POST or guarantee against human edits in that gap.
+Closed, expired or revoked objectives do not admit late receipts.
+Large threads need a future cursor/backfill strategy. Local objective
+registration and enabling are idempotent separate transactions. Neither
+an accepted commitment nor a transport receipt launches work.
+
+G01–G06 exercise actual adapter and two independent local stores with fake
+GET/POST and CWA responses: ordinary PR context, offer/accept, lost response
+and restart, per-surface uncertainty, incomplete history, legacy route
+exclusion, stale context, removed marker and stop. Existing admitted
+receipts are compared to each bounded scan, without treating absent
+comments as proof of deletion. New reservations fail closed on discrepancies.
+Run `python -m unittest discover -s tests -p "test_collaboration_commitment_github.py" -v`.
+No live GitHub or CWA verification yet; current pilot still requires owners
+to register a common objective and a small route set explicitly.

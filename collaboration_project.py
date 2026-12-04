@@ -10,7 +10,7 @@ import time
 
 from collaboration_protocol import ProtocolError, bounded, decode, encode, new_id, matches, ID_RE
 from collaboration_natural import require, positive, surface, comment, route, MARKER
-from collaboration_natural_dialogue import NaturalDialogue, revision, FRESH_SECONDS
+from collaboration_natural_dialogue import NaturalDialogue, revision, FRESH_SECONDS, dynamic_claimed
 
 MAX_SURFACES=12
 
@@ -194,7 +194,7 @@ class ProjectContext:
                     if db.execute("SELECT 1 FROM project_effects WHERE repo=? AND kind='create_issue' AND state='claimed'",
                                   (p["repo"],)).fetchone():
                         continue
-                elif db.execute("""SELECT 1 FROM project_effects WHERE repo=? AND number=? AND state='claimed'
+                elif dynamic_claimed(db,p["repo"],p["number"]) or db.execute("""SELECT 1 FROM project_effects WHERE repo=? AND number=? AND state='claimed'
                     UNION SELECT 1 FROM natural_posts WHERE repo=? AND number=? AND state='claimed'""",
                     (p["repo"],p["number"],p["repo"],p["number"])).fetchone():
                     continue
@@ -228,7 +228,7 @@ class ProjectContext:
                     WHERE repo=? AND kind='create_issue' AND state='claimed'""",(p["repo"],)).fetchone():
                     return False
             else:
-                if db.execute("""SELECT 1 FROM project_effects WHERE repo=? AND number=? AND state='claimed'
+                if dynamic_claimed(db,p["repo"],p["number"]) or db.execute("""SELECT 1 FROM project_effects WHERE repo=? AND number=? AND state='claimed'
                     UNION SELECT 1 FROM natural_posts WHERE repo=? AND number=? AND state='claimed'""",
                     (p["repo"],p["number"],p["repo"],p["number"])).fetchone():
                     return False

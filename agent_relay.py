@@ -224,6 +224,7 @@ class Config:
     collaboration_natural_repositories: tuple[str,...] = ()
     collaboration_natural_dialogue: bool = False
     collaboration_project_initiative: bool = False
+    collaboration_dynamic_negotiation: bool = False
     collaboration_cognition_enabled: bool = False
     collaboration_cognition_ack: bool = False
     collaboration_auto_join: bool = False
@@ -427,6 +428,7 @@ class Config:
             collaboration_natural_repositories=tuple(x.strip() for x in os.getenv('COLLABORATION_NATURAL_REPOSITORIES','').split(',') if x.strip()),
             collaboration_natural_dialogue=os.getenv('COLLABORATION_NATURAL_DIALOGUE','off').strip().lower()=='on',
             collaboration_project_initiative=os.getenv('COLLABORATION_PROJECT_INITIATIVE','off').strip().lower()=='on',
+            collaboration_dynamic_negotiation=os.getenv('COLLABORATION_DYNAMIC_NEGOTIATION','off').strip().lower()=='on',
             collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
@@ -743,6 +745,9 @@ class AgentRelay:
         self._natural_reader = None
         self.natural_dialogue = None
         self.project_context = None
+        self.dynamic_negotiation = None
+        if getattr(config,"collaboration_dynamic_negotiation",False) and not getattr(config,"collaboration_natural_dialogue",False):
+            raise ValueError("Dynamic negotiation requires natural dialogue configuration")
         if getattr(config,"collaboration_project_initiative",False) and not getattr(config,"collaboration_natural_dialogue",False):
             raise ValueError("Project initiative requires explicit natural dialogue configuration")
         self._natural_post_request = None
@@ -804,6 +809,10 @@ class AgentRelay:
                         self.natural_dialogue=NaturalDialogue(self.natural_collaboration)
                         self._natural_post_request=GitHubDiscussion(config.collaboration_token,
                             config.collaboration_id,accounts,config.collaboration_threads).request
+                        if getattr(config,"collaboration_dynamic_negotiation",False):
+                            from collaboration_commitment_github import GitHubNegotiation
+                            self.dynamic_negotiation=GitHubNegotiation(self.natural_collaboration,
+                                self._natural_post_request,legacy_routes=config.collaboration_threads)
                         if getattr(config,"collaboration_project_initiative",False):
                             from collaboration_project import ProjectContext
                             self.project_context=ProjectContext(self.natural_collaboration)
@@ -1842,6 +1851,25 @@ class AgentRelay:
         try:
             if store is None:
                 reply="Collaboration отключён."
+            elif verb in ("dynamic-register","dynamic-status","dynamic-end"):
+                dynamic=getattr(self,"dynamic_negotiation",None)
+                generation=self.control.generation() if expected_generation is None else expected_generation
+                if dynamic is None:
+                    reply="Dynamic negotiation отключено."
+                elif verb=="dynamic-status" and not arg.strip():
+                    reply=dynamic.status(sender["id"],self.control.generation())
+                elif verb=="dynamic-end":
+                    reply="Dynamic objective закрыта." if dynamic.close(arg.strip(),sender["id"]) else "Dynamic objective не найдена."
+                elif verb=="dynamic-register":
+                    from collaboration_protocol import decode
+                    data=decode(arg)
+                    if not isinstance(data,dict) or set(data)!={"manifest","routes","turn_limit"}:
+                        raise ProtocolError("dynamic_register_syntax")
+                    gid=self.control.admit(generation,lambda:dynamic.register(data["manifest"],data["routes"],
+                        data["turn_limit"],owner=sender["id"],generation=generation))
+                    reply=f"Dynamic objective · {gid} · negotiation only" if gid else "Collaboration приостановлен."
+                else:
+                    raise ProtocolError("dynamic_syntax")
             elif verb in ("project-start","project-status","project-end"):
                 project=getattr(self,"project_context",None)
                 generation=self.control.generation() if expected_generation is None else expected_generation
@@ -2176,7 +2204,12 @@ class AgentRelay:
                         forbidden.update(registry.get(lane) for lane in ("mission","coordinator","developer"))
                     project=getattr(self,"project_context",None)
                     progressed=False
-                    if project is not None:
+                    dynamic=getattr(self,"dynamic_negotiation",None)
+                    if dynamic is not None:
+                        progressed=dynamic.tick(self.control,self._collaboration_cwa_client,self._cwa_send,
+                            generation=generation,owners=self.config.mission_allowed_user_ids,
+                            permitted=permitted,forbidden_ids=forbidden)
+                    if not progressed and project is not None:
                         from collaboration_project import publish_once as project_publish,run_once as project_run
                         progressed=project_publish(project,self._natural_post_request,self.control,
                             generation=generation,owners=self.config.mission_allowed_user_ids,permitted=permitted)

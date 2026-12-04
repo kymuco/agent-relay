@@ -1,0 +1,174 @@
+"""Production GitHub adapter with controlled GitHub/CWA observations."""
+from contextlib import closing
+from copy import deepcopy
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+from agent_control import ControlState
+from collaboration_natural import NaturalStore,NaturalReader
+from collaboration_commitments import SCHEMA
+from collaboration_commitment_github import GitHubNegotiation
+from collaboration_natural_dialogue import dynamic_claimed
+from collaboration_protocol import new_id,ProtocolError
+from test_collaboration_natural import issue, message, REPO, ACCOUNTS
+
+
+class Remote:
+    def __init__(self):
+        self.issues=[issue(1),issue(2,True)]
+        self.comments=[message(2,10,"Existing implementation discussion",user=2)]
+        self.posts=[]
+        self.lose=False
+        self.incomplete=False
+
+    def request(self,account,path,body=None):
+        if body is not None:
+            assert path in (f"/repos/{REPO}/issues/1/comments",f"/repos/{REPO}/issues/2/comments")
+            row=message(int(path.split("/")[-2]),1000+len(self.posts),body["body"],user=account)
+            self.posts.append(deepcopy(row))
+            self.comments.append(row)
+            if self.lose:
+                self.lose=False
+                raise OSError("lost response")
+            return deepcopy(row),""
+        if path=="/user":
+            return {"id":account},""
+        if path==f"/repos/{REPO}":
+            return {"id":99,"full_name":REPO},""
+        if path.startswith(f"/repos/{REPO}/issues/comments?"):
+            return deepcopy(self.comments),""
+        if path.startswith(f"/repos/{REPO}/issues?"):
+            return deepcopy(self.issues),""
+        for i in (1,2):
+            root=f"/repos/{REPO}/issues/{i}"
+            if path==root:
+                return deepcopy(self.issues[i-1]),""
+            if path.startswith(root+"/comments?"):
+                if self.incomplete:
+                    return [],'<ignored>; rel="next"'
+                return [deepcopy(x) for x in self.comments if x["issue_url"].endswith(f"/{i}")],""
+        raise AssertionError("unexpected path "+path)
+
+
+class GitHubNegotiationTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        self.remote=Remote()
+        self.now=1000
+        self.control=ControlState(str(self.root/"control.json"))
+        self.gen=self.control.generation()
+        self.owners={42}
+        self.m=dict(schema=SCHEMA,id=new_id(),repository=REPO,repository_id=99,
+            participants=sorted(ACCOUNTS),goal="Improve stability",criteria=["Evidence supports outcome"],
+            paths=["a.py"],created_at=1000,deadline=2000,max_commitments=6,max_events=30)
+        self.a=self.node("ragna")
+        self.b=self.node("silverwolf")
+        self.calls=[]
+        for n in (self.a,self.b):
+            n.register(self.m,[1,2],4,owner=42,generation=self.gen)
+
+    def node(self,actor,legacy=()):
+        store=NaturalStore(self.root/(actor+".sqlite"),actor,ACCOUNTS,[REPO])
+        request=lambda path,body=None:self.remote.request(ACCOUNTS[actor],path,body)
+        NaturalReader(store,request).scan(REPO,now=self.now)
+        return GitHubNegotiation(store,request,clock=lambda:self.now,legacy_routes=legacy)
+
+    def tick(self,n,decision=None):
+        self.now+=31
+        def send(prompt,**kwargs):
+            self.calls.append(prompt)
+            if decision is None:
+                raise AssertionError("unexpected model")
+            data=json.loads(prompt.split("Data JSON:\n",1)[1])
+            value=decision(data) if callable(decision) else decision
+            return SimpleNamespace(text=json.dumps(value),
+                conversation=SimpleNamespace(conversation_id=f"fixture-{len(self.calls)}"))
+        return n.tick(self.control,object(),send,generation=self.gen,owners=self.owners,
+                      permitted=lambda:self.control.permits(self.gen))
+
+    def offer(self,data):
+        self.assertEqual(data["context"]["2"]["kind"],"pr")
+        self.assertIn("Existing implementation discussion",str(data["context"]["2"]["comments"]))
+        return dict(action="offer",number=2,text="Could you inspect the implementation?",
+            offer=dict(performer="silverwolf",mode="review",goal="Review boundary behavior",
+                       criteria=["Report limitations"],paths=[],dependencies=[],deadline=1900,supersedes=None))
+
+    def accept(self,data):
+        a=data["actions"][0]
+        return dict(action="accept",number=a["number"],text="I can review this PR.",
+                    commitment_id=a["commitment_id"],payload={})
+
+    def view(self,n):
+        return n.neg.ledger.view(self.m["id"],owner=42,generation=self.gen)
+
+    def test_g01_production_adapter_two_independent_replicas(self):
+        self.assertTrue(self.tick(self.a,self.offer))
+        self.assertEqual(self.view(self.a)["commitments"],[])
+        self.assertTrue(self.tick(self.a))
+        self.assertEqual(len(self.remote.posts),1)
+        self.assertTrue(self.tick(self.b,self.accept))
+        self.assertTrue(self.tick(self.b))
+        self.assertTrue(self.tick(self.a,{"action":"wait"}))
+        self.assertEqual(self.view(self.a),self.view(self.b))
+        self.assertEqual(self.view(self.a)["commitments"][0]["state"],"accepted")
+        self.assertFalse(self.view(self.a)["execution_authorized"])
+        self.assertEqual(len(self.remote.posts),2)
+        self.assertTrue(all(x["issue_url"].endswith("/2") for x in self.remote.posts))
+        self.assertFalse(self.tick(self.a))
+
+    def test_g02_lost_response_restart_exact_receipt_and_barrier(self):
+        self.tick(self.a,self.offer)
+        self.remote.lose=True
+        with self.assertRaises(OSError):
+            self.tick(self.a)
+        with closing(self.a.store.connect()) as db:
+            self.assertTrue(dynamic_claimed(db,REPO,2))
+            self.assertFalse(dynamic_claimed(db,REPO,1))
+        self.a=self.node("ragna")
+        self.assertFalse(self.tick(self.a))
+        self.assertEqual(len(self.remote.posts),1)
+        self.assertEqual(self.view(self.a)["commitments"][0]["state"],"offered")
+        with closing(self.a.store.connect()) as db:
+            self.assertFalse(dynamic_claimed(db,REPO,2))
+
+    def test_g03_incomplete_route_and_legacy_route_denied(self):
+        self.remote.incomplete=True
+        self.assertFalse(self.tick(self.a))
+        self.assertEqual(self.calls,[])
+        self.assertIn("incomplete",self.a.status(42,self.gen))
+        self.remote.incomplete=False
+        self.assertTrue(self.tick(self.a,self.offer))
+        self.a.legacy_routes={f"{REPO}#2"}
+        self.assertFalse(self.tick(self.a))
+        self.assertEqual(self.remote.posts,[])
+        with self.assertRaisesRegex(ProtocolError,"dynamic_legacy_route"):
+            self.a.register(self.m,[2],4,owner=42,generation=self.gen)
+
+    def test_g04_changed_history_discards_queued_publication(self):
+        self.tick(self.a,self.offer)
+        self.remote.comments[0]["body"]="Edited discussion"
+        self.assertFalse(self.tick(self.a))
+        self.assertEqual(self.remote.posts,[])
+        with closing(self.a.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT state FROM dynamic_outbox").fetchone(),("discarded",))
+
+    def test_g05_edited_formal_receipt_blocks_route_not_rewrites_history(self):
+        self.tick(self.a,self.offer)
+        self.tick(self.a)
+        self.remote.comments[-1]["body"]="Marker removed"
+        self.assertFalse(self.tick(self.a))
+        self.assertEqual(self.view(self.a)["commitments"][0]["state"],"offered")
+        self.assertIn("unresolved_events",self.a.status(42,self.gen))
+        self.assertEqual(len(self.remote.posts),1)
+
+    def test_g06_stop_disallows_reserved_effect_and_new_turn(self):
+        self.tick(self.a,self.offer)
+        self.control.stop()
+        self.assertFalse(self.tick(self.a))
+        self.assertEqual(self.remote.posts,[])
+        self.assertEqual(self.view(self.a)["commitments"],[])

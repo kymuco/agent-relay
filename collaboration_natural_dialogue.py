@@ -126,9 +126,19 @@ def prompt(claim,agent):
         "No other keys. Data JSON:\n"+encode(data).decode("utf-8"))
 
 
+def dynamic_claimed(db,repo,number):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dynamic_outbox'").fetchone():
+        return False
+    return any(decode(raw)["repository"]==repo for (raw,) in db.execute(
+        """SELECT o.body FROM dynamic_outbox x JOIN dynamic_objectives o ON o.id=x.objective_id
+        WHERE x.number=? AND x.state='claimed'""",(number,)))
+
+
 def project_claimed(db,repo,number):
     # Project initiative is optional and may have been disabled after a
     # previously reserved effect. Preserve its reconciliation barrier.
+    if dynamic_claimed(db,repo,number):
+        return True
     return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_effects'").fetchone()
         and db.execute("SELECT 1 FROM project_effects WHERE repo=? AND number=? AND state='claimed'",
                        (repo,number)).fetchone())
