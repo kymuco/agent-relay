@@ -244,7 +244,8 @@ class MissionStore:
             reason = "semantic_repair_disabled"
         elif (grant.get("shared_origin") or {}).get("revision") and not policy.shared_revision_enabled:
             reason = "shared_revision_disabled"
-        elif (grant.get("shared_origin") or {}).get("base") and not policy.shared_integration_enabled:
+        elif (grant.get("shared_origin") or {}).get("base") and not (
+                grant["shared_origin"].get("dynamic") or policy.shared_integration_enabled):
             reason = "shared_integration_disabled"
         elif (grant.get("shared_origin") or {}).get("dynamic") and not dynamic_origin_live(grant["shared_origin"],policy):
             reason = "dynamic_authority_not_live"
@@ -295,7 +296,7 @@ class MissionStore:
                         or request.max_tasks!=1 or request.max_worker_turns!=1 or request.max_decisions!=12))
                     or (not dynamic and not policy.shared_work_enabled)
                     or not autonomous or not auto_evidence
-                    or ("base" in shared_origin and not policy.shared_integration_enabled)
+                    or ("base" in shared_origin and not dynamic and not policy.shared_integration_enabled)
                     or ("revision" in shared_origin and (not policy.shared_revision_enabled or request.max_tasks!=1 or request.max_worker_turns!=1))):
                 raise MissionRejected("shared_origin_denied")
         elif type(message_id) is not int or not 0<message_id<(1<<62):
@@ -2106,6 +2107,9 @@ class MissionStore:
                 return False
             shared_base=(grant.get("shared_origin") or {}).get("base")
             if shared_base is not None and shared_base!={"ref":base_ref,"sha":base_sha}:
+                return False
+            dynamic=(grant.get("shared_origin") or {}).get("dynamic") or {}
+            if "base_tree" in dynamic and dynamic["base_tree"]!=base_tree:
                 return False
             return db.execute("""INSERT OR IGNORE INTO mission_base VALUES (?,?,?,?,?,?)""",
                 (mission_id,work_id,base_ref,base_sha,base_tree,now)).rowcount == 1

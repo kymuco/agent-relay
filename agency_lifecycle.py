@@ -83,7 +83,8 @@ def native(m, policy, now, *, paused=False, artifact_projects=(), test_projects=
             or (m.get("shared_origin") and not (m["shared_origin"].get("dynamic") or policy.shared_work_enabled))
             or ((m.get("shared_origin") or {}).get("dynamic") and not
                 dynamic_origin_live(m["shared_origin"],policy))
-            or ((m.get("shared_origin") or {}).get("base") and not policy.shared_integration_enabled)
+            or ((m.get("shared_origin") or {}).get("base") and not (
+                m["shared_origin"].get("dynamic") or policy.shared_integration_enabled))
             or ((m.get("shared_origin") or {}).get("revision") and not policy.shared_revision_enabled)):
         return result("authority","blocked","current_policy_mismatch","owner_or_policy_change")
     if now>=deadline:

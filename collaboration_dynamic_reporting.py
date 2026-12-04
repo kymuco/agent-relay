@@ -10,7 +10,7 @@ import re
 from collaboration_protocol import encode,decode,manifest_digest,new_id,matches,ID_RE,SHA_RE,DIGEST_RE,ProtocolError
 from collaboration_commitments import event
 from collaboration_commitment_negotiation import render_message,read_message
-from collaboration_dynamic_native import origin_for
+from collaboration_dynamic_native import same_origin_identity
 
 
 def initialize(db):
@@ -70,7 +70,7 @@ def source(db,neg,scope,cid):
     if not row or not row[2] or not matches(row[1],ID_RE):
         return None
     origin,mid,result=decode(row[0]),row[1],decode(row[2])
-    if (origin!=origin_for(m,c,neg.ledger.agent,scope["owner"]) or result.get("mission_id")!=mid
+    if (not same_origin_identity(origin,m,c,neg.ledger.agent,scope["owner"]) or result.get("mission_id")!=mid
             or result.get("semantic_certification") is not False):
         return None
     receipt=db.execute("SELECT number,author_id FROM dynamic_receipts WHERE event_id=?",

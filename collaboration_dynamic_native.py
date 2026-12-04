@@ -22,6 +22,30 @@ def origin_for(m,c,actor,owner):
             accept_event_id=c["last_event_id"],owner=owner))
 
 
+def resolved_origin(db,neg,scope,c,graph):
+    from collaboration_dynamic_chain import dependency_base
+    resolved=dependency_base(db,neg,scope,c,graph)
+    if resolved is None:
+        return None
+    base,tree,dep=resolved
+    origin=origin_for(scope["manifest"],c,neg.ledger.agent,scope["owner"])
+    if base is not None:
+        origin["base"]=base
+        origin["dynamic"]["base_tree"]=tree
+        if dep:
+            origin["dynamic"]["dependency"]=dep
+    return origin
+
+
+def same_origin_identity(origin,m,c,actor,owner):
+    from collaboration_tasks import valid_origin
+    if not valid_origin(origin):
+        return False
+    core={k:v for k,v in origin.items() if k!="base"}
+    core["dynamic"]={k:v for k,v in core["dynamic"].items() if k not in ("base_tree","dependency")}
+    return core==origin_for(m,c,actor,owner)
+
+
 class DynamicNative:
     def __init__(self,github):
         self.github=github
@@ -75,20 +99,7 @@ class DynamicNative:
             if other["id"]!=c["id"] and other["state"] in ("accepted","reported","release_requested"):
                 if any(overlap(a,b) for a in task["paths"] for b in other["offer"]["paths"]):
                     return False
-        for dep in task["dependencies"]:
-            # An acknowledgement is not verified evidence. Only a matching
-            # locally observed native completion is supported by this slice.
-            d=graph[dep]
-            if d["state"]!="acknowledged" or not d["report"]:
-                return False
-            r=db.execute("SELECT result FROM dynamic_launches WHERE objective_id=? AND commitment_id=?",
-                         (m["id"],dep)).fetchone()
-            result=decode(r[0]) if r and r[0] else {}
-            if (result.get("status")!="completed" or not result.get("completion_sha256")
-                    or d["report"]["evidence_sha256"]!=result["completion_sha256"]
-                    or d["report"]["head_sha"]!=result["head_sha"]):
-                return False
-        return True
+        return resolved_origin(db,self.neg,scope,c,graph) is not None
 
     def live_origins(self,generation,owners):
         # Read-only local authorization projection. No remote read, no claim.
@@ -103,7 +114,7 @@ class DynamicNative:
                     continue
                 graph=self.neg.ledger._graph(db,oid)
                 c=graph.get(cid)
-                if c and self._eligible(db,s,c,graph) and decode(raw)==origin_for(s["manifest"],c,self.store.agent,s["owner"]):
+                if c and self._eligible(db,s,c,graph) and decode(raw)==resolved_origin(db,self.neg,s,c,graph):
                     result.add(raw.decode("utf-8") if isinstance(raw,bytes) else raw)
         return frozenset(result)
 
@@ -126,7 +137,17 @@ class DynamicNative:
                     if not self._eligible(db,s,c,graph) or db.execute(
                             "SELECT 1 FROM dynamic_launches WHERE objective_id=? AND commitment_id=?",(oid,cid)).fetchone():
                         continue
-                    origin=origin_for(m,c,self.store.agent,s["owner"])
+                    origin=resolved_origin(db,self.neg,s,c,graph)
+                    if origin is None:
+                        continue
+                    if "dependency" in origin["dynamic"]:
+                        # No new launch from a stale/edited predecessor route.
+                        dep=origin["dynamic"]["dependency"]
+                        route=db.execute("SELECT number FROM dynamic_receipts WHERE event_id=?",(dep["ack_event_id"],)).fetchone()
+                        seen=db.execute("SELECT observed_at,body FROM dynamic_route_context WHERE repository_id=? AND number=?",
+                                        (m["repository_id"],route[0])).fetchone() if route else None
+                        if not seen or not 0<=now-seen[0]<=120 or not decode(seen[1])["usable"]:
+                            continue
                     if origin["deadline"]-now<TAIL_SECONDS+60:
                         continue
                     receipt=db.execute("SELECT number FROM dynamic_receipts WHERE event_id=?",
@@ -180,7 +201,11 @@ class DynamicNative:
                 result=dict(mission_id=m["mission_id"],status=status,head_sha=head,
                             completion_sha256=digest,branch=m.get("integration_branch"),
                             semantic_certification=False)
-                if status=="completed":
+                if status=="completed" and "base" in origin and (
+                        (m.get("integration") or {}).get("initial_base_sha")!=origin["base"]["sha"]
+                        or (m.get("integration") or {}).get("base_tree")!=origin["dynamic"]["base_tree"]):
+                    result["status"]="unknown"
+                if result["status"]=="completed":
                     from collaboration_dynamic_evidence import project
                     descriptor=project(m,origin)
                     if descriptor is not None:

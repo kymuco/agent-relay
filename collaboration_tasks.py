@@ -228,8 +228,10 @@ def valid_origin(origin):
     from collaboration_revision import valid_revision
     if isinstance(origin,dict) and "dynamic" in origin:
         d=origin["dynamic"]
-        return (set(origin)==fields|{"dynamic"}
-                and isinstance(d,dict) and set(d)=={"repository","accept_event_id","owner"}
+        from collaboration_dynamic_chain import valid_bound_origin
+        return (set(origin) in (fields|{"dynamic"},fields|{"dynamic","base"})
+                and isinstance(d,dict) and {"repository","accept_event_id","owner"}<=set(d)
+                and valid_bound_origin(origin)
                 and type(d["owner"]) is int and 0<d["owner"]<=2**63-1
                 and matches(d["repository"],REPO_RE) and matches(d["accept_event_id"],ID_RE)
                 and matches(origin["shared_id"],ID_RE) and matches(origin["plan_id"],ID_RE)

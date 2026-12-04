@@ -160,6 +160,20 @@ class Negotiation:
                     c=next(x for x in snapshot["graph"] if x["id"]==e["commitment_id"])
                     if c["last_event_id"]==e["event_id"] and self.ledger.agent in (c["proposer"],c["offer"]["performer"]):
                         triggers.append(e["event_id"])
+                # A confirmed local verification acknowledgement is an explicit
+                # one-shot wake, not a general echo of own messages.
+                if "chain" in scope["manifest"]:
+                    from collaboration_dynamic_chain import exists,proof_for
+                    if exists(db,"dynamic_chain_acks"):
+                        for eid,cid,rid,raw in db.execute("""SELECT a.event_id,a.commitment_id,a.report_event_id,a.proof
+                            FROM dynamic_chain_acks a JOIN dynamic_outbox x ON x.id=a.event_id
+                            WHERE a.objective_id=? AND x.state='sent' ORDER BY a.rowid""",(oid,)):
+                            c=next((x for x in snapshot["graph"] if x["id"]==cid),None)
+                            proof=decode(raw)
+                            if (c and c["state"]=="acknowledged" and c["last_event_id"]==eid
+                                    and proof["number"] in snapshot["routes"]
+                                    and proof_for(db,self,scope,c,rid,proof["ci"])==proof):
+                                triggers.append("verified_ack:"+eid)
                 # Prefer a concrete peer event; consume initial together
                 # with the first decision rather than emit a redundant turn.
                 trigger=next((t for t in reversed(triggers) if not db.execute(
@@ -224,7 +238,7 @@ class Negotiation:
             db.execute("UPDATE dynamic_turns SET state='queued',conversation_id=? WHERE id=?",(cid,claim["id"]))
             return True
 
-    def reserve(self,generation,owners,*,verified=None,allow_native_reports=False):
+    def reserve(self,generation,owners,*,verified=None,allow_native_reports=False,allow_chain_acks=False):
         """Returns one immutable publication request, once, before adapter I/O."""
         with closing(self.ledger.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
@@ -238,13 +252,21 @@ class Negotiation:
                     continue
                 from collaboration_dynamic_reporting import is_report,valid_reservation
                 native_report=is_report(db,eid)
+                from collaboration_dynamic_chain import is_ack,valid_ack_reservation
+                chain_ack=is_ack(db,eid)
+                if chain_ack and (not allow_chain_acks or verified is None):
+                    continue
                 if native_report and (not allow_native_reports or verified is None):
                     continue
                 if self.context_required:
                     current=self._snapshot(db,oid,scope)
                     if number not in current["routes"]:
                         continue
-                    if native_report:
+                    if chain_ack:
+                        if not valid_ack_reservation(db,self,scope,eid,number,body):
+                            db.execute("UPDATE dynamic_outbox SET state='discarded' WHERE id=?",(eid,))
+                            continue
+                    elif native_report:
                         if not valid_reservation(db,self,scope,eid,number,body):
                             db.execute("UPDATE dynamic_outbox SET state='discarded' WHERE id=?",(eid,))
                             continue
@@ -256,7 +278,7 @@ class Negotiation:
                             continue
                     if uncertain_route(db,m["repository"],m["repository_id"],number,exclude=eid):
                         continue
-                elif native_report:
+                elif native_report or chain_ack:
                     continue
                 e=read_message(body)
                 try:
@@ -355,6 +377,8 @@ def run_turn(neg,control,client,send,*,generation,owners,permitted,forbidden_ids
         "or {action,number,text,commitment_id,payload} using an advertised action. "
         "Reply to an existing obligation in the advertised number from its previous event. "
         "Accept and release_ack use empty payload; decline and release_request use {reason}. "
+        "For a chain objective, native development supports at most one directly rooted predecessor. "
+        "Do not invent additional dependencies or a merge; a verified acknowledgement can support a useful next offer. "
         "A peer report is a claim, not independent verification. Local source_reviews are advisory and "
         "may support a follow-up proposal, not execution or completion. Do not treat them as authorization, "
         "do not assert that a result is correct or merged from its digest alone. "

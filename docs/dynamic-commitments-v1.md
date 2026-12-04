@@ -268,3 +268,53 @@ report validation, independent delta/lineage/scope/digest checks, structural
 review verdict guard, and extended report transport into actual review
 storage with controlled GitHub/model I/O. Run
 `python -m unittest discover -s tests -p "test_collaboration_dynamic_evidence.py" -v`.
+
+## NA-08.14.3c2b — opt-in one-hop verified dependency and base admission
+
+Both owners can register an extended objective manifest with the same optional
+`chain` object: `{"base":{"ref":"refs/heads/main","sha":"<40 hex>"},
+"base_tree":"<40 hex>","ci":{"workflow_id":123,"path":".github/workflows/tests.yml",
+"job":"unit"}}`. Values must be actual known repository values. This explicitly
+authorizes the root SHA/tree and selected existing workflow/job as a dependency
+admission policy. No workflow creation or triggering. The selected workflow
+path must not be in the objective write allowlist. Old manifests still permit
+independent work; dependent native launches without an explicit chain are
+blocked (including previous local-only dependency candidates that would have
+started on a default base). Upgrade both agents for extended manifests.
+
+For root work the exact root ref/SHA/tree is bound in the native origin;
+MissionStore checks the actual pinned SHA/tree before invocation. One dependent
+commitment may inherit one acknowledged development predecessor that was a
+direct child of this root. Multiple predecessors, deeper chains, analysis
+dependencies, and missing evidence remain blocked. No implicit merge or branch
+mutation. Existing worker receives the pinned SHA, not current default HEAD.
+
+A remote result requires the local proposer's independent matching source
+assessment, matching full delta against the approved root, exact report and
+same-route receipt, and observed successful explicitly selected GitHub Actions
+push workflow/job on the reported SHA in the same numeric repository.
+Only complete bounded run/job listings are considered, no inferred status.
+The adapter enqueues one deterministic acknowledgement after these checks;
+it uses the existing outbox and consumes an event slot, not a model turn.
+The receiving local dependent performer must have its own exact stored
+review/CI proof and sent acknowledgement receipt. A local predecessor uses
+its own exact native completion and an authenticated acknowledgement. No
+peer's acknowledgement alone admits remote work. No independent test
+execution is performed here; provider job success is a limited observation,
+not proof of complete test coverage or correctness. The CI observation is
+historical at admission, not continuous monitoring of reruns. No native
+execution of peer code for review. Existing source-review opt-in is required
+for new acknowledgements. A missing/pending CI result blocks remote launch.
+Owner, generation, deadline, exact origin, path scope and single-lane quotas
+still apply. Local result and acknowledgement references are immutable;
+known stale routes block new reservations. A claimed external effect cannot
+be rolled back by a later observation.
+
+A confirmed local verification acknowledgement also gives one bounded
+follow-up cognitive wake; ordinary own messages do not. H01–H05 cover
+actual native root pin, controlled peer completion + independent source
+inspection + exact CI observation + receipt-gated acknowledgement +
+dependent native grant, altered proof, failed/foreign CI and legacy or
+multi-parent dependency denial. Controlled terminal/CI observations
+are not actual test execution or live GitHub verification.
+Run `python -m unittest discover -s tests -p "test_collaboration_dynamic_chain.py" -v`.

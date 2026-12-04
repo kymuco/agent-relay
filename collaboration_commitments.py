@@ -53,7 +53,8 @@ def size(x):
 
 
 def objective(m):
-    require(fields(m,"schema id repository repository_id participants goal criteria paths created_at deadline max_commitments max_events"),
+    keys="schema id repository repository_id participants goal criteria paths created_at deadline max_commitments max_events"
+    require(fields(m,keys) or fields(m,keys+" chain"),
             "dynamic_objective_fields")
     require(m["schema"]==SCHEMA and matches(m["id"],ID_RE)
             and matches(m["repository"],REPO_RE) and m["repository"]==m["repository"].lower()
@@ -68,6 +69,9 @@ def objective(m):
             and type(m["max_commitments"]) is int and 1<=m["max_commitments"]<=MAX_COMMITMENTS
             and type(m["max_events"]) is int and m["max_commitments"]<=m["max_events"]<=MAX_EVENTS,
             "dynamic_limits")
+    if "chain" in m:
+        from collaboration_dynamic_chain import valid_chain
+        require(valid_chain(m["chain"]) and m["chain"]["ci"]["path"] not in m["paths"],"dynamic_chain_policy")
     size(m)
     return m
 

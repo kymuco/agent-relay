@@ -24,6 +24,9 @@ class GitHubNegotiation:
         self.neg=Negotiation(CommitmentLedger(store.path,store.agent,store.accounts,clock=clock),
                              context_required=True)
         self.next_poll=0
+        from collaboration_dynamic_chain import initialize
+        with closing(store.connect()) as db,db:
+            initialize(db)
         self.source_review=None
         if source_review:
             from collaboration_dynamic_review import SourceReview
@@ -74,6 +77,11 @@ class GitHubNegotiation:
                     assessment=review["assessment"] or {}
                     lines.append(f'{review["commitment_id"]} · source review {review["state"]}'
                                  + (f' · {assessment["verdict"]}' if assessment else ""))
+                if "chain" in m:
+                    lines.append("Chain · root "+m["chain"]["base"]["sha"][:12]+" · CI "+str(m["chain"]["ci"]["workflow_id"]))
+                    for cid,state in db.execute("""SELECT a.commitment_id,x.state FROM dynamic_chain_acks a
+                        JOIN dynamic_outbox x ON x.id=a.event_id WHERE a.objective_id=?""",(oid,)):
+                        lines.append(f"{cid} · dependency acknowledgement {state}")
                 for number in decode(routes):
                     r=db.execute("SELECT body FROM dynamic_route_context WHERE repository_id=? AND number=?",
                                  (m["repository_id"],number)).fetchone()
@@ -224,8 +232,12 @@ class GitHubNegotiation:
         if native is not None:
             require(native.github is self,"dynamic_report_bridge")
             control.admit(generation,lambda:native.queue_report(generation,owners,verified))
+        if self.source_review is not None:
+            from collaboration_dynamic_chain import queue_ack
+            queue_ack(self,control,generation=generation,owners=owners,verified=verified,permitted=permitted)
         p=control.admit(generation,lambda:self.neg.reserve(generation,owners,verified=verified,
-                                                           allow_native_reports=native is not None))
+                                                           allow_native_reports=native is not None,
+                                                           allow_chain_acks=self.source_review is not None))
         if p:
             if not permitted():
                 return True
