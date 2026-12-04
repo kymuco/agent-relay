@@ -83,6 +83,8 @@ class SharedDirection:
             initialize(db)
             from project_direction_proposals import initialize as initialize_proposals
             initialize_proposals(db)
+            from project_direction_conflicts import initialize as initialize_conflicts
+            initialize_conflicts(db)
 
     def _route(self,m):
         require(self.store.agent in m["participants"]
@@ -189,6 +191,8 @@ class SharedDirection:
         with self.kernel.transaction() as db:
             base,_,_=self._read(db,pid,owner,policy,writable=True)
             m,_=self._heads(db,base)
+            from project_direction_conflicts import vote_allowed
+            require(vote_allowed(db,self,m),"direction_conflict_vote_blocked")
             return render_message(vote(m,self.store.agent),"Accept shared project direction "+m["id"]+" rev "+str(m["revision"]))
 
     def _observe(self,db,e,body,*,author_id,repository,repository_id,number,remote_id,policy):
@@ -312,7 +316,10 @@ def command(direction,verb,arg,*,owner,policy,message_id):
         operation=direction.prepare if verb=="direction-prepare" else direction.revise
         did=operation(pid.strip(),decode(raw.strip()),message_id=message_id,**args)
         return "Shared direction prepared · "+did+" · awaiting two authenticated observations; no publication"
-    if verb in ("direction-negotiate","direction-negotiate-stop","direction-negotiation"):
+    if verb in ("direction-conflict","direction-resolve"):
+        from project_direction_conflicts import command as conflict_command
+        return conflict_command(direction,verb,arg,owner=owner,policy=policy,message_id=message_id)
+    if verb in ("direction-negotiate","direction-negotiate-counter","direction-negotiate-stop","direction-negotiation"):
         require(direction.cognition is not None,"direction_cognition_disabled")
         from project_direction_cognition import command as cognition_command
         return cognition_command(direction.cognition,verb,arg,owner=owner,policy=policy,message_id=message_id)

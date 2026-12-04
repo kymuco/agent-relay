@@ -2125,7 +2125,7 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
-                    if verb in ("direction-prepare","direction-revise","direction-show","direction-vote","direction-publish","direction-propose","direction-proposals","direction-proposal","direction-adopt","direction-negotiate","direction-negotiate-stop","direction-negotiation"):
+                    if verb in ("direction-prepare","direction-revise","direction-show","direction-vote","direction-publish","direction-propose","direction-proposals","direction-proposal","direction-adopt","direction-negotiate","direction-negotiate-counter","direction-negotiate-stop","direction-negotiation","direction-conflict","direction-resolve"):
                         direction=getattr(self,"project_shared_direction",None)
                         if direction is None:
                             return "Shared Project Direction отключён."
@@ -2209,9 +2209,9 @@ class AgentRelay:
                     if verb=="help" and getattr(self,"project_agency_runtime",None) is not None:
                         reply+="\nagency-run OBJECTIVE_ID MINUTES PLANS MISSIONS"
                     if verb=="help" and getattr(self,"project_shared_direction",None) is not None:
-                        reply+="\ndirection-prepare PROJECT_ID | JSON\ndirection-revise PROJECT_ID | JSON\ndirection-show PROJECT_ID\ndirection-vote PROJECT_ID\ndirection-publish PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-propose PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-proposals PROJECT_ID\ndirection-proposal PROJECT_ID EVENT_ID [criteria]\ndirection-adopt PROJECT_ID EVENT_ID MANIFEST_SHA256 MINUTES\ndirection-negotiate PROJECT_ID MINUTES COUNT | boundaries\ndirection-negotiate-stop GRANT_ID\ndirection-negotiation PROJECT_ID"
+                        reply+="\ndirection-prepare PROJECT_ID | JSON\ndirection-revise PROJECT_ID | JSON\ndirection-show PROJECT_ID\ndirection-vote PROJECT_ID\ndirection-publish PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-propose PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-proposals PROJECT_ID\ndirection-proposal PROJECT_ID EVENT_ID [criteria]\ndirection-adopt PROJECT_ID EVENT_ID MANIFEST_SHA256 MINUTES\ndirection-negotiate PROJECT_ID MINUTES COUNT | boundaries\ndirection-negotiate-stop GRANT_ID\ndirection-negotiation PROJECT_ID\ndirection-negotiate-counter PROJECT_ID MINUTES COUNT | boundaries\ndirection-conflict PROJECT_ID\ndirection-resolve PROJECT_ID LOCAL_SHA PEER_EVENT_ID PEER_SHA MINUTES"
                     return reply
-                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show","opportunities","direction-show","direction-vote","direction-proposals","direction-proposal","direction-negotiation"):
+                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show","opportunities","direction-show","direction-vote","direction-proposals","direction-proposal","direction-negotiation","direction-conflict"):
                     reply=run()
                 else:
                     reply=self.control.admit(generation,run)

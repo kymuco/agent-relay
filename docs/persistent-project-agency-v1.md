@@ -862,6 +862,44 @@ scan/expiry, restart, rollback, conversation and publication fences.
 Synthetic model decisions and peer observations only; live interoperability
 and fair sharing against higher priority cognition lanes remain unverified.
 
+## NA-09.7b2b3 — Counterproposal and Pre-Vote Conflict Selection
+
+New explicit `direction-negotiate-counter PROJECT_ID MINUTES COUNT | boundaries`
+grant mode allows a model to return a structured alternative (direction and
+criteria only), not a vote. Old grants retain local-only counter advice.
+Alternative inherits exact identity and predecessor, must differ from both
+active and peer text, and passes the original manifest validator. Counter
+preparation, proposal outbox, attempt and parent authority are atomic.
+The proposal is public; model is instructed not to disclose local data.
+Semantic boundary/privacy compliance is not formally proven. Both outbox
+kinds check their own parent policy and exact context before claim/send;
+revocation fences queued proposals too. No automatic positive vote for
+a counter, no extra evaluation budget or retries.
+
+For two distinct authenticated next-revision proposals, order by actor
+identifier (lexicographic, not quality). A vote for the nonpreferred
+candidate is blocked; the preferred proposer waits for a matching peer
+vote. A sole observed different proposal also blocks a conflicting vote.
+`direction-conflict PROJECT_ID` displays the deterministic preference and
+blocker. `direction-resolve PROJECT_ID LOCAL_SHA PEER_EVENT_ID PEER_SHA MINUTES`
+is explicit owner consent on the nonpreferred side: requires both exact
+observed proposals, recent complete scan, no observed candidate votes,
+no vote outbox record for this revision, no uncertain send, and current
+scope. Atomically archives the unvoted local candidate, changes only
+the pending candidate slot by exact CAS and queues the selected vote.
+Agreed history is never overwritten; old proposal receipts/outbox remain
+reconciled by archived digest. The preferred side still needs its own
+vote authority. No automatic conflict selection or semantic ranking.
+No retraction of already issued or possibly issued votes, no recovery
+from equivocation, stale manual drafts or out-of-band concurrent sends.
+Existing route scans reject conflicting observed votes; those cases stay
+blocked pending a new negotiated recovery protocol. Tie-break does not
+guarantee agreement; either owner may decline. A counter arriving after
+a prior vote can still deadlock, and prior grants are not rewritten.
+No shared execution authority. CF01–CF07 test new mode, counter parent
+fence, synthetic two-replica convergence, exact archive, blocked votes
+and rollback. Live heterogeneous interoperability remains unverified.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

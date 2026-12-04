@@ -82,10 +82,14 @@ def queue(direction,pid,sha,minutes,*,owner,policy,message_id,kind="vote"):
 def reconcile(db,direction,base,actual,kind="vote"):
     # Preserve exact prior claims. An independently posted, identical
     # vote may satisfy a queued or expired intent; no new POST is needed.
-    rows=db.execute("SELECT event_id,revision,actor,body,state FROM "+table(kind)+
+    rows=db.execute("SELECT event_id,revision,actor,body,state,manifest_sha256 FROM "+table(kind)+
         " WHERE direction_id=?",(base["id"],)).fetchall()
-    for eid,rev,actor,body,state in rows:
+    for eid,rev,actor,body,state,sha in rows:
         m=direction._revision(db,base,rev)
+        if kind=="proposal" and manifest_digest(m)!=sha:
+            from project_direction_conflicts import archived_manifest
+            m=archived_manifest(db,base,rev,sha)
+        require(manifest_digest(m)==sha,"direction_outbox_manifest")
         observed=receipts(db,direction,m,actor,kind)
         if not observed:
             continue
@@ -107,6 +111,9 @@ def claim(db,direction,base,m,owner,policy,kind="vote"):
     db.execute("UPDATE "+tab+" SET state='expired' WHERE direction_id=? AND state='queued' AND expires_at<=?",(did,now))
     db.execute("UPDATE "+tab+" SET state='superseded' WHERE direction_id=? AND state='queued' AND revision!=?",(did,m["revision"]))
     if kind=="vote":
+        from project_direction_conflicts import vote_allowed
+        if not vote_allowed(db,direction,m):
+            return None
         proposal_state=status(db,m,direction.store.agent,"proposal")
         if proposal_state and proposal_state["state"]!="observed":
             return None
@@ -123,7 +130,7 @@ def claim(db,direction,base,m,owner,policy,kind="vote"):
     if not created<=now<expires:
         return None
     from project_direction_cognition import publication_live
-    if kind=="vote" and not publication_live(db,direction,eid,policy,now):
+    if not publication_live(db,direction,eid,policy,now,kind=kind):
         return None
     require(not receipts(db,direction,m,direction.store.agent,kind),"direction_outbox_observed")
     require(db.execute("UPDATE "+tab+" SET state='claimed',claimed_at=? WHERE event_id=? AND state='queued'",
@@ -145,10 +152,12 @@ def live(direction,c,policy):
         r=db.execute("""SELECT state,body,manifest_sha256,owner,chat,generation,created_at,expires_at,claimed_at
             FROM """+table(kind)+" WHERE event_id=?",(c["event_id"],)).fetchone()
         now=int(direction.kernel.clock())
+        from project_direction_conflicts import vote_allowed
         return bool(r and r[:6]==("claimed",c["body"],c["manifest_sha256"],c["owner"],policy.chat_id,policy.generation)
             and r[6]<=now<r[7] and r[8]==c["claimed_at"]
             and m["revision"]==c["revision"] and manifest_digest(m)==c["manifest_sha256"]
             and c["event_id"]==e["event_id"] and c["body"]==expected_body
             and not receipts(db,direction,m,direction.store.agent,kind)
-            and (kind!="vote" or __import__("project_direction_cognition").publication_live(
-                db,direction,c["event_id"],policy,now)))
+            and (kind!="vote" or vote_allowed(db,direction,m))
+            and __import__("project_direction_cognition").publication_live(
+                db,direction,c["event_id"],policy,now,kind=kind))
