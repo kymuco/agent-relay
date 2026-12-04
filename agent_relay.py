@@ -253,6 +253,7 @@ class Config:
     project_shared_direction_enabled: bool = False
     project_shared_direction_observe: bool = False
     project_shared_direction_publish: bool = False
+    project_direction_cognition_enabled: bool = False
     project_planning_enabled: bool = False
     project_intent_enabled: bool = False
     project_intent_cognition: bool = False
@@ -471,6 +472,7 @@ class Config:
             project_shared_direction_enabled=os.getenv('PROJECT_SHARED_DIRECTION','off').strip().lower()=='on',
             project_shared_direction_observe=os.getenv('PROJECT_SHARED_DIRECTION_OBSERVE','off').strip().lower()=='on',
             project_shared_direction_publish=os.getenv('PROJECT_SHARED_DIRECTION_PUBLISH','off').strip().lower()=='on',
+            project_direction_cognition_enabled=os.getenv('PROJECT_DIRECTION_COGNITION','off').strip().lower()=='on',
             project_planning_enabled=os.getenv('PROJECT_PLANNING','off').strip().lower()=='on',
             project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
             project_intent_cognition=os.getenv('PROJECT_INTENT_COGNITION','off').strip().lower()=='on',
@@ -760,6 +762,11 @@ class AgentRelay:
             raise ValueError('Shared Direction observation requires Shared Direction')
         if getattr(config,'project_shared_direction_publish',False) and not getattr(config,'project_shared_direction_observe',False):
             raise ValueError('Shared Direction publication requires observation')
+        if getattr(config,'project_direction_cognition_enabled',False) and not (
+                getattr(config,'project_shared_direction_publish',False)
+                and getattr(config,'project_planning_enabled',False)
+                and getattr(config,'project_intent_cognition_ack',False)):
+            raise ValueError('Direction Cognition requires publication, Planning and read-only cognition acknowledgement')
         me = api.call('getMe')
         if type(me.get('id')) is not int or me['id'] <= 0 or not isinstance(me.get('username'), str) or not me['username']:
             raise ValueError('Telegram getMe returned invalid bot identity')
@@ -1007,6 +1014,13 @@ class AgentRelay:
             self.project_shared_direction = SharedDirection(self.project_kernel,self.natural_collaboration,
                 transport_connected=getattr(config,'project_shared_direction_observe',False),
                 publish_enabled=getattr(config,'project_shared_direction_publish',False))
+        self.project_direction_cognition = None
+        self._direction_cognition_thread = None
+        self._direction_cognition_next_poll = 0.0
+        if getattr(config,'project_direction_cognition_enabled',False):
+            from project_direction_cognition import DirectionCognition
+            self.project_direction_cognition = DirectionCognition(self.project_shared_direction,self.project_planning)
+            self.project_direction_cognition.recover()
         if self.missions is not None:
             self.missions.recover_cognition(enabled=config.mission_cognition_enabled)
             self.missions.recover_dispatch()
@@ -2111,7 +2125,7 @@ class AgentRelay:
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 policy=self._mission_policy(generation)
                 def run():
-                    if verb in ("direction-prepare","direction-revise","direction-show","direction-vote","direction-publish","direction-propose","direction-proposals","direction-proposal","direction-adopt"):
+                    if verb in ("direction-prepare","direction-revise","direction-show","direction-vote","direction-publish","direction-propose","direction-proposals","direction-proposal","direction-adopt","direction-negotiate","direction-negotiate-stop","direction-negotiation"):
                         direction=getattr(self,"project_shared_direction",None)
                         if direction is None:
                             return "Shared Project Direction отключён."
@@ -2195,9 +2209,9 @@ class AgentRelay:
                     if verb=="help" and getattr(self,"project_agency_runtime",None) is not None:
                         reply+="\nagency-run OBJECTIVE_ID MINUTES PLANS MISSIONS"
                     if verb=="help" and getattr(self,"project_shared_direction",None) is not None:
-                        reply+="\ndirection-prepare PROJECT_ID | JSON\ndirection-revise PROJECT_ID | JSON\ndirection-show PROJECT_ID\ndirection-vote PROJECT_ID\ndirection-publish PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-propose PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-proposals PROJECT_ID\ndirection-proposal PROJECT_ID EVENT_ID [criteria]\ndirection-adopt PROJECT_ID EVENT_ID MANIFEST_SHA256 MINUTES"
+                        reply+="\ndirection-prepare PROJECT_ID | JSON\ndirection-revise PROJECT_ID | JSON\ndirection-show PROJECT_ID\ndirection-vote PROJECT_ID\ndirection-publish PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-propose PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-proposals PROJECT_ID\ndirection-proposal PROJECT_ID EVENT_ID [criteria]\ndirection-adopt PROJECT_ID EVENT_ID MANIFEST_SHA256 MINUTES\ndirection-negotiate PROJECT_ID MINUTES COUNT | boundaries\ndirection-negotiate-stop GRANT_ID\ndirection-negotiation PROJECT_ID"
                     return reply
-                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show","opportunities","direction-show","direction-vote","direction-proposals","direction-proposal"):
+                if verb in ("help","list","show","tasks","task","plan-history","plan-status","steering","mission-fence","knowledge","knowledge-show","knowledge-evidence","consolidation","consolidation-show","agency","agency-show","opportunities","direction-show","direction-vote","direction-proposals","direction-proposal","direction-negotiation"):
                     reply=run()
                 else:
                     reply=self.control.admit(generation,run)
@@ -4527,6 +4541,9 @@ class AgentRelay:
             return
         if self._intent_thread is not None and self._intent_thread.is_alive():
             return
+        negotiation=getattr(self,"_direction_cognition_thread",None)
+        if negotiation is not None and negotiation.is_alive():
+            return
         planning=getattr(self,"_planning_thread",None)
         if planning is not None and planning.is_alive():
             return
@@ -4575,7 +4592,7 @@ class AgentRelay:
         lane=getattr(self,"project_planning",None)
         if lane is None or self.control.paused or self._shutdown.is_set():
             return
-        if any(t is not None and t.is_alive() for t in (self._planning_thread,self._intent_thread,getattr(self,"_consolidation_thread",None))):
+        if any(t is not None and t.is_alive() for t in (self._planning_thread,self._intent_thread,getattr(self,"_consolidation_thread",None),getattr(self,"_direction_cognition_thread",None))):
             return
         generation=self.control.generation()
         claim=None
@@ -4616,7 +4633,7 @@ class AgentRelay:
         lane=getattr(self,"project_consolidation",None)
         if lane is None or self.control.paused or self._shutdown.is_set():
             return
-        if any(t is not None and t.is_alive() for t in (self._intent_thread,self._planning_thread,self._consolidation_thread)):
+        if any(t is not None and t.is_alive() for t in (self._intent_thread,self._planning_thread,self._consolidation_thread,getattr(self,"_direction_cognition_thread",None))):
             return
         if time.monotonic()<self._consolidation_next_poll:
             return
@@ -4637,6 +4654,51 @@ class AgentRelay:
                 except (OSError,sqlite3.Error,ValueError):
                     pass
             LOG.warning("Knowledge consolidation interrupted (%s)",type(exc).__name__)
+
+    def _run_direction_cognition(self,claim,generation):
+        lane=self.project_direction_cognition
+        decision=cid=None
+        try:
+            if self._run_permitted(generation) and lane.live(claim,self._mission_policy(generation)):
+                decision,cid=lane.turn(claim)
+        except Exception as exc:
+            LOG.warning("Direction cognition failed (%s)",type(exc).__name__)
+        try:
+            if not self._shutdown.is_set():
+                saved=self.control.admit(generation,lambda:lane.finish(claim,self._mission_policy(generation),
+                    decision=decision,cid=cid))
+                if saved is not None:
+                    return
+            lane.finish(claim,self._mission_policy(),permitted=False)
+        except (OSError,sqlite3.Error,ValueError) as exc:
+            LOG.warning("Direction cognition return not admitted (%s)",type(exc).__name__)
+
+    def _tick_direction_cognition(self):
+        lane=getattr(self,"project_direction_cognition",None)
+        if lane is None or self.control.paused or self._shutdown.is_set():
+            return
+        if any(t is not None and t.is_alive() for t in (
+                self._intent_thread,self._planning_thread,self._consolidation_thread,self._direction_cognition_thread)):
+            return
+        if time.monotonic()<self._direction_cognition_next_poll:
+            return
+        self._direction_cognition_next_poll=time.monotonic()+30
+        generation=self.control.generation()
+        claim=None
+        try:
+            claim=self.control.admit(generation,lambda:lane.claim(self._mission_policy(generation)))
+            if claim is None:
+                return
+            self._direction_cognition_thread=threading.Thread(target=self._run_direction_cognition,
+                args=(claim,generation),name="AgentRelayDirectionCognition",daemon=True)
+            self._start_managed_thread(self._direction_cognition_thread)
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            if claim is not None:
+                try:
+                    lane.finish(claim,self._mission_policy(),permitted=False)
+                except (OSError,sqlite3.Error,ValueError):
+                    pass
+            LOG.warning("Direction cognition interrupted (%s); no replay",type(exc).__name__)
 
     def _tick_mission_cognition(self) -> None:
         if self.mission_cognition is None or self._shutdown.is_set() or self.control.paused:
@@ -5823,7 +5885,7 @@ class AgentRelay:
         generation=self.control.generation()
         plan_idle=not any(t is not None and t.is_alive() for t in (
             getattr(self,"_intent_thread",None),getattr(self,"_planning_thread",None),
-            getattr(self,"_consolidation_thread",None)))
+            getattr(self,"_consolidation_thread",None),getattr(self,"_direction_cognition_thread",None)))
         # Never reserve a native child while the existing worker slot drains.
         locked=self._native_worker_lock.acquire(blocking=False)
         try:
@@ -5969,6 +6031,7 @@ class AgentRelay:
                 self._tick_project_intent()
                 self._tick_project_planning()
                 self._tick_project_consolidation()
+                self._tick_direction_cognition()
                 self._tick_mission_cognition()
                 self._tick_mission_admission()
                 self._tick_mission_dispatch()

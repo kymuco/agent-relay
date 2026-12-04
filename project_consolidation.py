@@ -209,6 +209,8 @@ class Consolidation:
                             if exists(db,table):
                                 require(not db.execute("SELECT 1 FROM "+table+" WHERE conversation_id=?",(cid,)).fetchone(),
                                     "consolidation_identity")
+                        from project_direction_cognition import used_conversation as used_direction_conversation
+                        require(not used_direction_conversation(db,cid),"direction_conversation_identity")
                         body,recorded=canonical(d),cid
                         state="observed" if d["notes"] else "no_change"
                     except (ValueError,TypeError):

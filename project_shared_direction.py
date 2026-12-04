@@ -53,6 +53,7 @@ class SharedDirection:
         self.kernel,self.store=kernel,store
         self.transport_connected=transport_connected
         self.publish_enabled=publish_enabled
+        self.cognition=None
         with kernel.transaction(write=True) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS project_shared_directions(
                 project_id TEXT PRIMARY KEY REFERENCES persistent_projects(id),
@@ -311,6 +312,10 @@ def command(direction,verb,arg,*,owner,policy,message_id):
         operation=direction.prepare if verb=="direction-prepare" else direction.revise
         did=operation(pid.strip(),decode(raw.strip()),message_id=message_id,**args)
         return "Shared direction prepared · "+did+" · awaiting two authenticated observations; no publication"
+    if verb in ("direction-negotiate","direction-negotiate-stop","direction-negotiation"):
+        require(direction.cognition is not None,"direction_cognition_disabled")
+        from project_direction_cognition import command as cognition_command
+        return cognition_command(direction.cognition,verb,arg,owner=owner,policy=policy,message_id=message_id)
     if verb in ("direction-proposals","direction-proposal","direction-adopt"):
         from project_direction_proposals import command as proposal_command
         return proposal_command(direction,verb,arg,owner=owner,policy=policy,message_id=message_id)

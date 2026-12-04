@@ -138,6 +138,8 @@ class IntentCognition:
                         "intent_conversation_identity")
                     from project_consolidation import used_conversation
                     require(not used_conversation(db,cid),"intent_conversation_identity")
+                    from project_direction_cognition import used_conversation as used_direction_conversation
+                    require(not used_direction_conversation(db,cid),"direction_conversation_identity")
                     body=canonical(checked)
                     state="observed"
                 except (ValueError,TypeError):

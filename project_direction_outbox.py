@@ -122,6 +122,9 @@ def claim(db,direction,base,m,owner,policy,kind="vote"):
         and eid==e["event_id"],"direction_outbox_scope")
     if not created<=now<expires:
         return None
+    from project_direction_cognition import publication_live
+    if kind=="vote" and not publication_live(db,direction,eid,policy,now):
+        return None
     require(not receipts(db,direction,m,direction.store.agent,kind),"direction_outbox_observed")
     require(db.execute("UPDATE "+tab+" SET state='claimed',claimed_at=? WHERE event_id=? AND state='queued'",
         (now,eid)).rowcount==1,"direction_outbox_claim")
@@ -146,4 +149,6 @@ def live(direction,c,policy):
             and r[6]<=now<r[7] and r[8]==c["claimed_at"]
             and m["revision"]==c["revision"] and manifest_digest(m)==c["manifest_sha256"]
             and c["event_id"]==e["event_id"] and c["body"]==expected_body
-            and not receipts(db,direction,m,direction.store.agent,kind))
+            and not receipts(db,direction,m,direction.store.agent,kind)
+            and (kind!="vote" or __import__("project_direction_cognition").publication_live(
+                db,direction,c["event_id"],policy,now)))

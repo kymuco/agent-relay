@@ -820,6 +820,48 @@ generation reauthorization or guaranteed recovery from incompatible
 pending candidates. Next: bounded negotiation authority and cognition
 over authenticated proposal records, then explicit fork recovery.
 
+## NA-09.7b2b2 — Bounded Negotiation Cognition (peer adoption)
+
+Opt in via `PROJECT_DIRECTION_COGNITION=on`, Shared Direction publication,
+Planning and existing read-only cognition acknowledgement. Owner command
+`direction-negotiate PROJECT_ID MINUTES COUNT | boundaries` creates an
+explicit grant (1–60 minutes, 1–8 proposal evaluations, max revision
+initial agreed revision + count, capped at 32). It is scoped to the
+project, exact initial agreed head, owner/chat/generation and time.
+No automatic grant renewal, no model-created proposals or execution
+permission. One live grant per project. `direction-negotiate-stop GRANT_ID`
+revokes and fences queued cognitive votes; `direction-negotiation PROJECT_ID`
+shows recent grants and decisions.
+
+Only authenticated, fully observed next-revision peer proposals with a
+fresh successful scan, no pending local candidate and no uncertain local
+send are eligible. One durable attempt per proposal across grants, charged
+before the provider turn; interruption does not refund or replay. Existing
+read-only intent/planning client is shared with mutually exclusive Host
+threads; fresh ordinary conversation, strict response hash, identity and
+cross-lane conversation checks. Local project context includes up to eight
+objectives with existing planning context, recent intents and knowledge,
+bounded to 100 KB; excess context blocks admission rather than truncating
+objectives. Exact context and authority rechecked before call and return.
+The prompt is not a provider ACL and semantic owner-boundary compliance
+is a model assessment, not formally proven.
+
+Accept atomically prepares the exact peer revision, inserts one vote
+outbox record linked to the original grant and attempt, and records the
+decision. Failure rolls back all three; the attempt stays spent. Vote
+publication must still pass existing full-scan and claim/live checks,
+original grant expiry/revocation, exact proposal/active head and local
+context checks. Defer and counter are advisory local decisions only;
+no wire rejection or alternate proposal. No agreement until both
+actual votes observed. Previously sent external operations cannot be
+undone; revoked or expired pending candidates are not reset automatically.
+No changes to independent local missions or peer commitments. No
+automatic outgoing proposal generation, fork recovery or initial discovery.
+NC01–NC10 cover authority, exact acceptance, no-repeat, revoke, context,
+scan/expiry, restart, rollback, conversation and publication fences.
+Synthetic model decisions and peer observations only; live interoperability
+and fair sharing against higher priority cognition lanes remain unverified.
+
 ## Roadmap
 
 - NA-09.2 Durable Human Intent: authorized ingress, durable receipt before

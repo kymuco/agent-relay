@@ -201,6 +201,8 @@ class PlanningLane:
                             "planning_conversation_identity")
                         from project_consolidation import used_conversation
                         require(not used_conversation(db,cid),"planning_conversation_identity")
+                        from project_direction_cognition import used_conversation as used_direction_conversation
+                        require(not used_direction_conversation(db,cid),"direction_conversation_identity")
                         if d["ops"]:
                             patch=dict(base_revision=c["context"]["revision"],ops=d["ops"])
                             revision=self.graph.apply_patch(db,c["context"]["objective_id"],patch,
