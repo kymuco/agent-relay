@@ -179,7 +179,7 @@ class SourceReview:
             if not bounded(cid,200) or any(db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone()
                     and db.execute(f"SELECT 1 FROM {table} WHERE conversation_id=?",(cid,)).fetchone()
-                    for table in ("dynamic_source_reviews","dynamic_turns","natural_turns","project_objectives")):
+                    for table in ("dynamic_source_reviews","dynamic_turns","natural_turns","project_objectives","dynamic_objective_assessments")):
                 db.execute("UPDATE dynamic_source_reviews SET state='identity_failed' WHERE report_event_id=?",
                            (q["report_event_id"],))
                 return False

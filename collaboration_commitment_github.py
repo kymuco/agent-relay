@@ -18,7 +18,7 @@ MAX_ROUTES=8
 
 
 class GitHubNegotiation:
-    def __init__(self,store,request,*,clock=time.time,legacy_routes=(),source_review=False):
+    def __init__(self,store,request,*,clock=time.time,legacy_routes=(),source_review=False,objective_assessment=False):
         self.store,self.request,self.clock=store,request,clock
         self.legacy_routes=set(x.casefold() for x in legacy_routes)
         self.neg=Negotiation(CommitmentLedger(store.path,store.agent,store.accounts,clock=clock),
@@ -27,6 +27,11 @@ class GitHubNegotiation:
         from collaboration_dynamic_chain import initialize
         with closing(store.connect()) as db,db:
             initialize(db)
+        self.objective_assessment=None
+        self.neg.objective_assessment_enabled=objective_assessment
+        if objective_assessment:
+            from collaboration_dynamic_objective import ObjectiveAssessment
+            self.objective_assessment=ObjectiveAssessment(self)
         self.source_review=None
         if source_review:
             from collaboration_dynamic_review import SourceReview
@@ -82,6 +87,11 @@ class GitHubNegotiation:
                     for cid,state in db.execute("""SELECT a.commitment_id,x.state FROM dynamic_chain_acks a
                         JOIN dynamic_outbox x ON x.id=a.event_id WHERE a.objective_id=?""",(oid,)):
                         lines.append(f"{cid} · dependency acknowledgement {state}")
+                from collaboration_dynamic_objective import projection as objective_projection
+                for evaluation in objective_projection(db,oid):
+                    assessment=evaluation["assessment"] or {}
+                    lines.append("Objective assessment "+evaluation["state"]
+                                 + (" · "+assessment["recommendation"] if assessment else ""))
                 for number in decode(routes):
                     r=db.execute("SELECT body FROM dynamic_route_context WHERE repository_id=? AND number=?",
                                  (m["repository_id"],number)).fetchone()
@@ -255,6 +265,10 @@ class GitHubNegotiation:
                     remote_id=row["remote_id"],generation=generation,owners=owners))
             return True
         if self.source_review is not None and self.source_review.tick(control,client,send,
+                generation=generation,owners=owners,permitted=permitted,verified=verified,
+                forbidden_ids=forbidden_ids):
+            return True
+        if self.objective_assessment is not None and self.objective_assessment.tick(control,client,send,
                 generation=generation,owners=owners,permitted=permitted,verified=verified,
                 forbidden_ids=forbidden_ids):
             return True

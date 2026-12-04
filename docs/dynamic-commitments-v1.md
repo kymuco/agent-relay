@@ -318,3 +318,35 @@ dependent native grant, altered proof, failed/foreign CI and legacy or
 multi-parent dependency denial. Controlled terminal/CI observations
 are not actual test execution or live GitHub verification.
 Run `python -m unittest discover -s tests -p "test_collaboration_dynamic_chain.py" -v`.
+
+## NA-08.14.4a — bounded objective-level assessment
+
+Opt in with `COLLABORATION_DYNAMIC_OBJECTIVE_ASSESSMENT=on` and dynamic
+negotiation. After a nonempty graph has no offered/accepted/release-requested
+commitments or outstanding local work/publication/review, evaluate the
+original objective and every original criterion. Require fresh usable
+discussion observations for all current terminal event receipts. The
+checkpoint includes attributed peer reports, local terminal native
+observations, local advisory reviews and any exact validated local
+dependency proof. It explicitly marks integrated result unverified.
+No raw native owner/chat IDs, source or private logs are included. An
+authenticated report is not proof of its claims. Model references must
+name actual checkpoint facts. Positive criteria require some local
+supporting observation; that requirement is not semantic entailment.
+
+One debit from existing negotiation budget per distinct material
+checkpoint, maximum three per objective. No timer retry or interrupted
+assessment replay. Stale state, stop, generation, conversation identity,
+and route freshness are checked before recording. Recommendations:
+continue, wait, stop_unresolved, stop_candidate. The latter requires
+all original criteria supported, exactly one reported HEAD and a local
+native or dependency observation. Multiple reported HEADs are treated
+conservatively even when a linear history may include predecessors.
+There is no proof of full integrated behavior, and no completion or
+execution authority. A current continue recommendation may wake one
+ordinary bounded negotiation turn. Other recommendations are advice
+to avoid unnecessary work, not revocation or global termination.
+Assessment is local and visible via dynamic-status; no new publication,
+Issue, native launch, merge or automatic close. A separate shared
+objective completion contract must verify the selected whole-project
+result and obtain independent agreement.
