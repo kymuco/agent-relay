@@ -225,6 +225,7 @@ class Config:
     collaboration_natural_dialogue: bool = False
     collaboration_project_initiative: bool = False
     collaboration_dynamic_negotiation: bool = False
+    collaboration_dynamic_native: bool = False
     collaboration_cognition_enabled: bool = False
     collaboration_cognition_ack: bool = False
     collaboration_auto_join: bool = False
@@ -429,6 +430,7 @@ class Config:
             collaboration_natural_dialogue=os.getenv('COLLABORATION_NATURAL_DIALOGUE','off').strip().lower()=='on',
             collaboration_project_initiative=os.getenv('COLLABORATION_PROJECT_INITIATIVE','off').strip().lower()=='on',
             collaboration_dynamic_negotiation=os.getenv('COLLABORATION_DYNAMIC_NEGOTIATION','off').strip().lower()=='on',
+            collaboration_dynamic_native=os.getenv('COLLABORATION_DYNAMIC_NATIVE','off').strip().lower()=='on',
             collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
@@ -746,6 +748,10 @@ class AgentRelay:
         self.natural_dialogue = None
         self.project_context = None
         self.dynamic_negotiation = None
+        self.dynamic_native = None
+        if getattr(config,"collaboration_dynamic_native",False) and (not getattr(config,"collaboration_dynamic_negotiation",False)
+                or not config.mission_execution_enabled):
+            raise ValueError("Dynamic native bridge requires explicit negotiation and mission execution")
         if getattr(config,"collaboration_dynamic_negotiation",False) and not getattr(config,"collaboration_natural_dialogue",False):
             raise ValueError("Dynamic negotiation requires natural dialogue configuration")
         if getattr(config,"collaboration_project_initiative",False) and not getattr(config,"collaboration_natural_dialogue",False):
@@ -813,6 +819,9 @@ class AgentRelay:
                             from collaboration_commitment_github import GitHubNegotiation
                             self.dynamic_negotiation=GitHubNegotiation(self.natural_collaboration,
                                 self._natural_post_request,legacy_routes=config.collaboration_threads)
+                            if getattr(config,"collaboration_dynamic_native",False):
+                                from collaboration_dynamic_native import DynamicNative
+                                self.dynamic_native=DynamicNative(self.dynamic_negotiation)
                         if getattr(config,"collaboration_project_initiative",False):
                             from collaboration_project import ProjectContext
                             self.project_context=ProjectContext(self.natural_collaboration)
@@ -1823,13 +1832,17 @@ class AgentRelay:
     def _mission_policy(self, generation: int | None = None) -> MissionPolicy:
         projects = {alias: repo for alias, repo in self.work_repos.items()
                     if alias in self.work_projects and alias in self.config.action_auto_projects}
+        gen=self.control.generation() if generation is None else generation
+        bridge=getattr(self,"dynamic_native",None)
+        dynamic_origins=bridge.live_origins(gen,self.config.mission_allowed_user_ids) if bridge is not None else frozenset()
         return MissionPolicy(self.config.mission_allowed_user_ids, projects,
-                             self.config.chat_id, self.control.generation() if generation is None else generation,
+                             self.config.chat_id, gen,
                              execution_enabled=self.config.mission_execution_enabled is True,
                              shared_work_enabled=self.config.collaboration_shared_work is True and self.config.collaboration_cognition_enabled is True,
                              shared_integration_enabled=self.config.collaboration_shared_integration is True,
                              shared_revision_enabled=self.config.collaboration_shared_revision is True,
-                             semantic_repair_enabled=getattr(self.config,'mission_self_correction',False) is True)
+                             semantic_repair_enabled=getattr(self.config,'mission_self_correction',False) is True,
+                             dynamic_origins=dynamic_origins)
 
     def _handle_collaboration_command(self,message,*,expected_generation=None):
         raw=message.get("text")
@@ -1851,13 +1864,24 @@ class AgentRelay:
         try:
             if store is None:
                 reply="Collaboration отключён."
-            elif verb in ("dynamic-register","dynamic-status","dynamic-end"):
+            elif verb in ("dynamic-register","dynamic-status","dynamic-end","dynamic-work"):
                 dynamic=getattr(self,"dynamic_negotiation",None)
                 generation=self.control.generation() if expected_generation is None else expected_generation
                 if dynamic is None:
                     reply="Dynamic negotiation отключено."
                 elif verb=="dynamic-status" and not arg.strip():
                     reply=dynamic.status(sender["id"],self.control.generation())
+                    bridge=getattr(self,"dynamic_native",None)
+                    if bridge is not None:
+                        reply=(reply+"\n"+bridge.status(sender["id"]))[:3700]
+                elif verb=="dynamic-work":
+                    bridge=getattr(self,"dynamic_native",None)
+                    parts=arg.split()
+                    if bridge is None or len(parts)!=2:
+                        raise ProtocolError("dynamic_work_syntax_or_disabled")
+                    enabled=self.control.admit(generation,lambda:bridge.enable(parts[0],int(parts[1]),
+                        owner=sender["id"],generation=generation))
+                    reply="Dynamic native grant recorded (bounded)." if enabled is True else "Dynamic native grant unchanged or paused."
                 elif verb=="dynamic-end":
                     reply="Dynamic objective закрыта." if dynamic.close(arg.strip(),sender["id"]) else "Dynamic objective не найдена."
                 elif verb=="dynamic-register":
@@ -2209,6 +2233,10 @@ class AgentRelay:
                         progressed=dynamic.tick(self.control,self._collaboration_cwa_client,self._cwa_send,
                             generation=generation,owners=self.config.mission_allowed_user_ids,
                             permitted=permitted,forbidden_ids=forbidden)
+                    bridge=getattr(self,"dynamic_native",None)
+                    if bridge is not None and permitted():
+                        from collaboration_dynamic_native import tick as dynamic_native_tick
+                        dynamic_native_tick(self,bridge,generation)
                     if not progressed and project is not None:
                         from collaboration_project import publish_once as project_publish,run_once as project_run
                         progressed=project_publish(project,self._natural_post_request,self.control,

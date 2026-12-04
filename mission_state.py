@@ -67,6 +67,7 @@ class MissionPolicy:
     shared_integration_enabled: bool = False
     shared_revision_enabled: bool = False
     semantic_repair_enabled: bool = False
+    dynamic_origins: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,11 @@ def parse_request(text: str) -> MissionRequest:
                             parts[1].strip(), tuple(c.strip() for c in parts[2].split(";")))
     result.validate()
     return result
+
+
+def dynamic_origin_live(origin,policy):
+    from collaboration_protocol import encode
+    return encode(origin).decode("utf-8") in policy.dynamic_origins
 
 
 class MissionStore:
@@ -240,7 +246,9 @@ class MissionStore:
             reason = "shared_revision_disabled"
         elif (grant.get("shared_origin") or {}).get("base") and not policy.shared_integration_enabled:
             reason = "shared_integration_disabled"
-        elif grant.get("shared_origin") is not None and not policy.shared_work_enabled:
+        elif (grant.get("shared_origin") or {}).get("dynamic") and not dynamic_origin_live(grant["shared_origin"],policy):
+            reason = "dynamic_authority_not_live"
+        elif grant.get("shared_origin") is not None and not (grant["shared_origin"].get("dynamic") or policy.shared_work_enabled):
             reason = "shared_work_disabled"
         elif grant.get("execution_grant") is True and not policy.execution_enabled:
             reason = "execution_disabled"
@@ -278,7 +286,14 @@ class MissionStore:
             raise MissionRejected("preview_requires_cognition")
         if shared_origin is not None:
             from collaboration_tasks import valid_origin
-            if (not policy.shared_work_enabled or not valid_origin(shared_origin) or message_id is not None
+            from collaboration_protocol import encode
+            dynamic=isinstance(shared_origin,dict) and "dynamic" in shared_origin
+            if (not valid_origin(shared_origin) or message_id is not None
+                    or (dynamic and (encode(shared_origin).decode("utf-8") not in policy.dynamic_origins
+                        or policy.projects.get(request.project)!=shared_origin["dynamic"]["repository"]
+                        or owner_user_id!=shared_origin["dynamic"]["owner"]
+                        or request.max_tasks!=1 or request.max_worker_turns!=1 or request.max_decisions!=12))
+                    or (not dynamic and not policy.shared_work_enabled)
                     or not autonomous or not auto_evidence
                     or ("base" in shared_origin and not policy.shared_integration_enabled)
                     or ("revision" in shared_origin and (not policy.shared_revision_enabled or request.max_tasks!=1 or request.max_worker_turns!=1))):

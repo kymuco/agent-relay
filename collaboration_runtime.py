@@ -68,7 +68,7 @@ def command(store,verb,arg):
                 "shared-manifest <peer> <owner/repo#number> | <JSON> · shared-status · lifecycle [shared_id] · natural-status\n"
             "natural-start <repo> <minutes> <turns> <replies> | <goal> · natural-dialogues · natural-end <id>\n"
             "project-start <repo> <minutes> <comment|create> | <goal> · project-status · project-end <id>\n"
-            "dynamic-register <JSON> · dynamic-status · dynamic-end <id>\n"
+            "dynamic-register <JSON> · dynamic-status · dynamic-end <id> · dynamic-work <id> <launches>\n"
                 "shared-work <peer> <owner/repo#number> | <JSON with work_paths>\n"
                 "start <peer> <owner/repo#number> <minutes> <turns> | <goal>\n"
                 "start-work <peer> <owner/repo#number> <minutes> <turns> <project> <decisions> <tasks> <workers> | <goal> | <criteria>\n"

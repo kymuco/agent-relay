@@ -226,6 +226,16 @@ def valid_origin(origin):
     from collaboration_protocol import valid_base
     fields={"shared_id","manifest_sha256","plan_id","plan_sha256","actor","paths","deadline"}
     from collaboration_revision import valid_revision
+    if isinstance(origin,dict) and "dynamic" in origin:
+        d=origin["dynamic"]
+        return (set(origin)==fields|{"dynamic"}
+                and isinstance(d,dict) and set(d)=={"repository","accept_event_id","owner"}
+                and type(d["owner"]) is int and 0<d["owner"]<=2**63-1
+                and matches(d["repository"],REPO_RE) and matches(d["accept_event_id"],ID_RE)
+                and matches(origin["shared_id"],ID_RE) and matches(origin["plan_id"],ID_RE)
+                and matches(origin["manifest_sha256"],DIGEST_RE) and matches(origin["plan_sha256"],DIGEST_RE)
+                and matches(origin["actor"],AGENT_RE) and valid_paths(origin["paths"],4)
+                and type(origin["deadline"]) is int and origin["deadline"]>0)
     return (isinstance(origin,dict) and set(origin) in (fields,fields|{"base"},fields|{"base","revision"})
             and ("revision" not in origin or (valid_revision(origin["revision"]) and origin["base"]=={
                 "ref":"refs/heads/"+origin["revision"]["previous_branch"],"sha":origin["revision"]["previous_head"]}))

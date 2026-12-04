@@ -133,3 +133,41 @@ comments as proof of deletion. New reservations fail closed on discrepancies.
 Run `python -m unittest discover -s tests -p "test_collaboration_commitment_github.py" -v`.
 No live GitHub or CWA verification yet; current pilot still requires owners
 to register a common objective and a small route set explicitly.
+
+## NA-08.14.3a — local native execution bridge
+
+Explicit opt-in `COLLABORATION_DYNAMIC_NATIVE=on` requires dynamic negotiation
+and native execution. Owner additionally grants `/colab@BOT dynamic-work
+<objective_id> <launches>` (1..4, immutable, no reset). Each reserved launch
+uses existing NA-07 one-task / one-worker / twelve-decision autonomous grant,
+exact paths (at most four), one isolated branch and a two-minute deadline tail.
+No default merge. Local development obligations only; analysis/review execution
+and report transport are not yet enabled. Parent objective budget is independent
+of natural dialogue and negotiation. No remote acceptance automatically grants
+development authority.
+
+Claim requires exact local accepted receipt, fresh usable discussion, current
+local owner/generation/deadline, no overlapping active commitment, local
+development performer and dependency acknowledgement backed by matching local
+native completion. Remote reports alone cannot unblock work. Durable reservation
+precedes crossing databases. No second launch for the same commitment; even an
+interrupted launch without a native record remains uncertain. One local lane,
+including uncertain launch; no automatic resolution of absent records.
+Exact typed origin (objective/offer/accept event/actor/paths/deadline/repo) is
+stored in existing MissionStore origin registry, with distinct dynamic tag.
+MissionPolicy permits only current exact claimed/launched origins, so closing
+objective, changed commitment, conflict, expiry, stop or disabling bridge
+invalidates new native effects at subsequent policy checks. In-flight work
+cannot be recalled. No atomic cross-store or remote state transaction.
+Native terminal results are local observations; completed requires exact
+recorded HEAD and completion digest. Not a shared report or objective completion.
+No automatic integration across commitments. Next: evidence-bound reporting and
+verification, then dependency admission across agents. No live execution in
+this change.
+
+B01–B08 exercise actual MissionStore creation and policy, explicit owner
+authority, exact origin after lost local acknowledgement, unreplayed
+reservation without native record, objective close, expiry, owner/scope
+fencing and unverified remote dependencies (the latter uses a controlled
+ledger fixture). No completed worker execution is asserted by these tests.
+Run `python -m unittest discover -s tests -p "test_collaboration_dynamic_native.py" -v`.

@@ -1,0 +1,231 @@
+"""NA-08.14.3a: bounded local native bridge; no result publication.
+
+The dynamic SQLite journal reserves a single logical launch before crossing
+to MissionStore. A missing acknowledgement is never a reason to retry.
+Only exact typed origin can reconcile. Owner opts into development separately.
+"""
+from contextlib import closing
+
+from collaboration_protocol import encode,decode,manifest_digest,matches,ID_RE,SHA_RE,DIGEST_RE
+from collaboration_commitments import require,positive,overlap
+from collaboration_tasks import valid_paths
+
+DECISIONS=12
+TAIL_SECONDS=120
+MAX_LAUNCHES=4
+
+
+def origin_for(m,c,actor,owner):
+    return dict(shared_id=m["id"],manifest_sha256=manifest_digest(m),plan_id=c["id"],
+        plan_sha256=manifest_digest(c["offer"]),actor=actor,paths=c["offer"]["paths"],
+        deadline=c["offer"]["deadline"],dynamic=dict(repository=m["repository"],
+            accept_event_id=c["last_event_id"],owner=owner))
+
+
+class DynamicNative:
+    def __init__(self,github):
+        self.github=github
+        self.neg=github.neg
+        self.store=github.store
+        with closing(self.store.connect()) as db,db:
+            db.execute("""CREATE TABLE IF NOT EXISTS dynamic_work_grants(
+                objective_id TEXT PRIMARY KEY,launch_limit INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS dynamic_launches(
+                objective_id TEXT,commitment_id TEXT,origin BLOB NOT NULL,
+                state TEXT NOT NULL,mission_id TEXT,result BLOB,
+                PRIMARY KEY(objective_id,commitment_id),UNIQUE(mission_id))""")
+
+    def enable(self,oid,limit,*,owner,generation):
+        require(matches(oid,ID_RE) and type(limit) is int and 1<=limit<=MAX_LAUNCHES,
+                "dynamic_work_limits")
+        with closing(self.store.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            scope=self.neg._scope(db,oid,generation,{owner})
+            require(scope and scope["manifest"]["repository"] in self.store.repositories
+                    and bool(scope["manifest"]["paths"]),"dynamic_work_grant")
+            old=db.execute("SELECT launch_limit FROM dynamic_work_grants WHERE objective_id=?",(oid,)).fetchone()
+            if old:
+                require(old==(limit,),"dynamic_work_grant_conflict")
+                return False
+            db.execute("INSERT INTO dynamic_work_grants VALUES (?,?)",(oid,limit))
+            return True
+
+    def _eligible(self,db,scope,c,graph):
+        m=scope["manifest"]
+        task=c["offer"]
+        if (c["state"]!="accepted" or task["performer"]!=self.store.agent or task["mode"]!="development"
+                or not valid_paths(task["paths"],4) or not set(task["paths"])<=set(m["paths"])
+                or not int(self.github.clock())<task["deadline"]<=scope["deadline"]):
+            return False
+        receipt=db.execute("SELECT number,author_id FROM dynamic_receipts WHERE event_id=?",
+                           (c["last_event_id"],)).fetchone()
+        if not receipt or receipt[0] not in scope["routes"] or receipt[1]!=self.store.accounts[self.store.agent]:
+            return False
+        if f'{m["repository"]}#{receipt[0]}' in self.github.legacy_routes:
+            return False
+        for other in graph.values():
+            if other["id"]!=c["id"] and other["state"] in ("accepted","reported","release_requested"):
+                if any(overlap(a,b) for a in task["paths"] for b in other["offer"]["paths"]):
+                    return False
+        for dep in task["dependencies"]:
+            # An acknowledgement is not verified evidence. Only a matching
+            # locally observed native completion is supported by this slice.
+            d=graph[dep]
+            if d["state"]!="acknowledged" or not d["report"]:
+                return False
+            r=db.execute("SELECT result FROM dynamic_launches WHERE objective_id=? AND commitment_id=?",
+                         (m["id"],dep)).fetchone()
+            result=decode(r[0]) if r and r[0] else {}
+            if (result.get("status")!="completed" or not result.get("completion_sha256")
+                    or d["report"]["evidence_sha256"]!=result["completion_sha256"]
+                    or d["report"]["head_sha"]!=result["head_sha"]):
+                return False
+        return True
+
+    def live_origins(self,generation,owners):
+        # Read-only local authorization projection. No remote read, no claim.
+        result=set()
+        with closing(self.store.connect()) as db:
+            db.execute("BEGIN")
+            for oid,cid,raw in db.execute("""SELECT l.objective_id,l.commitment_id,l.origin FROM dynamic_launches l
+                JOIN dynamic_work_grants g ON g.objective_id=l.objective_id
+                WHERE l.state IN ('claimed','launched') AND l.result IS NULL"""):
+                s=self.neg._scope(db,oid,generation,owners)
+                if not s or s["manifest"]["repository"] not in self.store.repositories:
+                    continue
+                graph=self.neg.ledger._graph(db,oid)
+                c=graph.get(cid)
+                if c and self._eligible(db,s,c,graph) and decode(raw)==origin_for(s["manifest"],c,self.store.agent,s["owner"]):
+                    result.add(raw.decode("utf-8") if isinstance(raw,bytes) else raw)
+        return frozenset(result)
+
+    def claim(self,generation,owners):
+        now=int(self.github.clock())
+        with closing(self.store.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            # One local native lane, including uncertain launches after crash.
+            if db.execute("SELECT 1 FROM dynamic_launches WHERE state IN ('claimed','launched') AND result IS NULL").fetchone():
+                return None
+            for oid,limit in db.execute("SELECT objective_id,launch_limit FROM dynamic_work_grants ORDER BY rowid").fetchall():
+                s=self.neg._scope(db,oid,generation,owners)
+                if not s or s["manifest"]["repository"] not in self.store.repositories:
+                    continue
+                m=s["manifest"]
+                if db.execute("SELECT count(*) FROM dynamic_launches WHERE objective_id=?",(oid,)).fetchone()[0]>=limit:
+                    continue
+                graph=self.neg.ledger._graph(db,oid)
+                for cid,c in sorted(graph.items()):
+                    if not self._eligible(db,s,c,graph) or db.execute(
+                            "SELECT 1 FROM dynamic_launches WHERE objective_id=? AND commitment_id=?",(oid,cid)).fetchone():
+                        continue
+                    origin=origin_for(m,c,self.store.agent,s["owner"])
+                    if origin["deadline"]-now<TAIL_SECONDS+60:
+                        continue
+                    receipt=db.execute("SELECT number FROM dynamic_receipts WHERE event_id=?",
+                                       (c["last_event_id"],)).fetchone()
+                    route=db.execute("SELECT observed_at,body FROM dynamic_route_context WHERE repository_id=? AND number=?",
+                                     (m["repository_id"],receipt[0])).fetchone()
+                    if not route or not 0<=now-route[0]<=120 or not decode(route[1])["usable"]:
+                        continue
+                    db.execute("INSERT INTO dynamic_launches VALUES (?,?,?,'claimed',NULL,NULL)",(oid,cid,encode(origin)))
+                    return dict(objective_id=oid,commitment_id=cid,origin=origin,owner=s["owner"],
+                                repository=m["repository"],number=receipt[0],task=c["offer"])
+        return None
+
+    def launched(self,claim,mid=None,*,blocked=False):
+        require((blocked and mid is None) or (not blocked and matches(mid,ID_RE)),"dynamic_launch_result")
+        with closing(self.store.connect()) as db,db:
+            return db.execute("""UPDATE dynamic_launches SET state=?,mission_id=?
+                WHERE objective_id=? AND commitment_id=? AND origin=? AND state='claimed'""",
+                ("blocked" if blocked else "launched",mid,claim["objective_id"],claim["commitment_id"],
+                 encode(claim["origin"]))).rowcount==1
+
+    def observe(self,lookup):
+        with closing(self.store.connect()) as db:
+            rows=db.execute("""SELECT l.objective_id,l.commitment_id,l.origin,l.mission_id,o.owner,o.body
+                FROM dynamic_launches l JOIN dynamic_objectives o ON o.id=l.objective_id
+                WHERE l.state IN ('claimed','launched') AND l.result IS NULL""").fetchall()
+        for oid,cid,raw,mid,owner,mraw in rows:
+            origin=decode(raw)
+            m=lookup(origin)
+            if (not m or m.get("shared_origin")!=origin or m.get("owner_user_id")!=owner
+                    or m.get("repository")!=decode(mraw)["repository"]
+                    or not matches(m.get("mission_id"),ID_RE) or (mid and mid!=m["mission_id"])):
+                continue
+            status=m.get("status")
+            result=None
+            if status in ("completed","expired","revoked","invalidated"):
+                head=(m.get("integration") or {}).get("head_sha")
+                digest=(m.get("completion") or {}).get("completion_sha256")
+                completion=m.get("completion") or {}
+                from mission_continuation import digest as record_digest
+                if status=="completed" and not (matches(head,SHA_RE) and matches(digest,DIGEST_RE)
+                        and completion.get("mission_id")==m["mission_id"]
+                        and completion.get("repository")==m["repository"]
+                        and completion.get("head_sha")==head
+                        and completion.get("branch")==m.get("integration_branch")
+                        and completion.get("original_goal")==m.get("goal")
+                        and completion.get("original_criteria")==m.get("criteria")
+                        and record_digest({k:v for k,v in completion.items() if k!="completion_sha256"})==digest):
+                    # Inconsistent terminal observation: never certify it.
+                    status="unknown"
+                result=dict(mission_id=m["mission_id"],status=status,head_sha=head,
+                            completion_sha256=digest,branch=m.get("integration_branch"),
+                            semantic_certification=False)
+            with closing(self.store.connect()) as db,db:
+                db.execute("""UPDATE dynamic_launches SET state=?,mission_id=?,result=?
+                    WHERE objective_id=? AND commitment_id=? AND origin=? AND result IS NULL""",
+                    ("observed" if result else "launched",m["mission_id"],encode(result) if result else None,
+                     oid,cid,raw))
+
+    def status(self,owner):
+        lines=[]
+        with closing(self.store.connect()) as db:
+            for oid,limit in db.execute("""SELECT g.objective_id,g.launch_limit FROM dynamic_work_grants g
+                JOIN dynamic_objectives o ON o.id=g.objective_id WHERE o.owner=?""",(owner,)):
+                rows=db.execute("SELECT commitment_id,state,mission_id,result FROM dynamic_launches WHERE objective_id=?",
+                                (oid,)).fetchall()
+                lines.append(f"Native · {oid} · launches {len(rows)}/{limit}")
+                for cid,state,mid,raw in rows:
+                    r=decode(raw) if raw else {}
+                    lines.append(f"{cid} · {state} · mission {mid or '-'} · result {r.get('status','-')}"
+                                 + (f" · HEAD {r['head_sha']}" if r.get("head_sha") else ""))
+        return "\n".join(lines)[:1700]
+
+
+def tick(host,bridge,generation):
+    """Use real NA-07 admission; no network or model calls under control lock."""
+    from mission_state import MissionRequest,MissionRejected
+    if host.missions is None:
+        return
+    def step():
+        policy=host._mission_policy(generation)
+        active=host.missions.latest(policy)
+        bridge.observe(host.missions.by_shared_origin)
+        if not policy.execution_enabled or (active and active["status"]=="active"):
+            return
+        claim=bridge.claim(generation,policy.owners)
+        if not claim:
+            return
+        aliases=[k for k,v in policy.projects.items() if v==claim["repository"]]
+        minutes=(claim["origin"]["deadline"]-int(host.missions.clock())-TAIL_SECONDS)//60
+        task=claim["task"]
+        if len(aliases)!=1 or minutes<1:
+            bridge.launched(claim,blocked=True)
+            return
+        req=MissionRequest(aliases[0],minutes,DECISIONS,1,1,
+            task["goal"]+"\nModify only these exact paths: "+", ".join(task["paths"])+". Do not merge.",
+            tuple(task["criteria"]))
+        try:
+            host._colab_work_policy(req,f'{claim["repository"]}#{claim["number"]}',generation)
+            # Fresh policy after reservation includes only admitted exact origins.
+            mission=host.missions.create(req,owner_user_id=claim["owner"],message_id=None,
+                policy=host._mission_policy(generation),arm_cognition=True,admission_preview=True,
+                execution_grant=True,arm_review=True,integration=True,format_recovery=True,
+                autonomous=True,auto_completion=True,auto_evidence=True,shared_origin=claim["origin"])
+        except (MissionRejected,ValueError):
+            bridge.launched(claim,blocked=True)
+            return
+        # SQLite/I/O failures propagate, leaving claimed for reconciliation.
+        bridge.launched(claim,mission["mission_id"])
+    host.control.admit(generation,step)
