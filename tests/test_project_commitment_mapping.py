@@ -34,8 +34,7 @@ class CommitmentMappingTests(TestCase):
             participants=["ragna","yuki"],goal="Develop interface",criteria=["Interface passes"],
             paths=["api.py"],created_at=900,deadline=1500,max_commitments=4,max_events=16)
         self.ledger.register(self.m,owner=10,generation=0,deadline=1500)
-        with closing(self.ledger.connect()) as db,db:
-            db.execute("INSERT INTO dynamic_negotiation VALUES (?,?,?,0)",(self.m["id"],b"[8]",8))
+        self.neg.enable(self.m["id"],owner=10,generation=0,routes=[8],turn_limit=8)
         self.cid="c"*32
         self.of=event(self.m,self.cid,"yuki","offer",payload=dict(performer="ragna",mode="development",
             goal="Implement API",criteria=["Tests pass"],paths=["api.py"],dependencies=[],
