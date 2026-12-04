@@ -421,6 +421,10 @@ class MissionStore:
             db.execute("BEGIN")
             self.journal._check_identity(db)
             if shared_origin is not None:
+                # The origin table is created lazily with the first shared
+                # grant. A fresh store has no matching grant, not a read error.
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mission_shared_origins'").fetchone():
+                    return None
                 row=db.execute("""SELECT m.grant_body,m.status,m.ended_at,m.end_reason
                     FROM missions m JOIN mission_shared_origins o ON o.mission_id=m.mission_id
                     WHERE o.origin=?""",(encode(shared_origin).decode("utf-8"),)).fetchone()

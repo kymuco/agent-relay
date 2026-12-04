@@ -117,7 +117,23 @@ def native(m, policy, now, *, paused=False, artifact_projects=(), test_projects=
         if budget["decisions"]["remaining"]==0:
             return result("goal_evaluation","blocked","decision_budget_exhausted","owner_or_deadline",deadline)
         return result("goal_evaluation","ready","assessment_armed","fresh_admission_or_deadline",deadline)
-    if review.get("state")=="ready":
+    # Review may be armed at grant creation, before any worker result.
+    # Initial cognition takes precedence until a task actually exists.
+    cognition=m.get("cognition") or {}
+    if not m.get("used_tasks"):
+        if cognition.get("state")=="ready":
+            if budget["decisions"]["remaining"]==0:
+                return result("cognition","blocked","decision_budget_exhausted","owner_or_deadline",deadline)
+            return result("cognition","ready","initial_cognition_armed","fresh_admission_or_deadline",deadline)
+        if cognition.get("state")=="observed" and (cognition.get("decision") or {}).get("action")=="propose_task":
+            from mission_admission import AdmissionFacts,evaluate_admission
+            candidate=evaluate_admission(m,cognition["decision"],AdmissionFacts(True,False,{"status":"idle"}))
+            if candidate and candidate["outcome"]=="eligible_preview" and m.get("execution_grant"):
+                return result("dispatch","ready","initial_candidate_executor_unverified","fresh_admission_or_deadline",deadline)
+        if cognition.get("state") in ("failed","discarded"):
+            return result("cognition","blocked","initial_decision_not_observed","recovery_or_owner_or_deadline",deadline)
+        return result("local","waiting","no_initial_action_established","owner_or_scheduler_or_deadline",deadline)
+    if review.get("state")=="ready" and last.get("state")=="returned" and last.get("result"):
         if budget["decisions"]["remaining"]==0:
             return result("review","blocked","decision_budget_exhausted","owner_or_deadline",deadline)
         return result("review","ready","review_armed","fresh_admission_or_deadline",deadline)

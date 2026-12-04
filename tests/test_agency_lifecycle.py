@@ -45,6 +45,7 @@ class LifecycleTests(unittest.TestCase):
         lab.agree()
         a.tick()
         self.assertEqual(self.view(a)["native"]["phase"],"cognition")
+        self.assertEqual(self.view(a)["native"]["reason"],"initial_cognition_armed")
         mid,d,wid=a.dispatch()
         self.assertEqual(self.native(a)["state"],"running")
         a.finish_worker(mid,d,wid,verified=True)
@@ -212,3 +213,16 @@ class LifecycleTests(unittest.TestCase):
         self.assertIsNotNone(claim)
         self.assertEqual(self.view(a)["reason"],"revision_origin_unconfirmed")
         self.assertIn(dict(lane="revision_launch",state="claimed"),self.view(a)["outstanding"])
+
+    def test_l12_fresh_store_origin_lookup_does_not_create_table(self):
+        lab,a,b=self.lab()
+        lab.agree()
+        with closing(a.journal._connect()) as db:
+            before=list(db.iterdump())
+        self.assertIsNone(a.missions.inspect(owner_user_id=a.node.owner,shared_origin=a.origin()))
+        self.assertEqual(self.view(a)["native_lookup"],"not_observed")
+        with closing(a.journal._connect()) as db:
+            self.assertEqual(before,list(db.iterdump()))
+        a.tick()
+        self.assertEqual(a.missions.inspect(owner_user_id=a.node.owner,
+            shared_origin=a.origin())["mission_id"],a.latest()["mission_id"])
