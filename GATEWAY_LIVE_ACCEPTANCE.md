@@ -47,8 +47,10 @@ add(-2, 2) == 0 and add(0, 0) == 0. The pinned workflow runs the tests
 on pushes to the isolated mission branches; confirm the baseline test
 fails for the expected assertion. Do not let the agent edit the test,
 workflow or other files. Record exact repository numeric ID, base SHA,
-base tree and verification-file blob SHAs, and one new open Issue number.
-Use a fresh Issue with no legacy thread routing. Record the two actual
+base tree and verification-file blob SHAs, and two new open Issue numbers.
+One Issue is an idle legacy allowlist route required at Host startup; the
+other is the fresh dynamic protocol route. Never register the legacy Issue
+as a dynamic route. Record the two actual
 GitHub user IDs and logical participant IDs. Never invent identities.
 
 ## 3. Configuration
@@ -115,8 +117,9 @@ AgentRelay checkout. Use a dedicated WORK_PROJECTS demo path and matching
 WORK_REPOS demo repository. Configure COLLABORATION_REPOSITORIES and
 COLLABORATION_NATURAL_REPOSITORIES with that exact repository,
 COLLABORATION_AGENT_ID, COLLABORATION_PEERS, COLLABORATION_GITHUB_ACCOUNTS
-and COLLABORATION_TOKEN. Do not list the dynamic Issue as a legacy
-COLLABORATION_GITHUB_THREADS route. Set AGENT_PROFILE, AGENT_NAME and
+and COLLABORATION_TOKEN. Set COLLABORATION_GITHUB_THREADS to the separate
+idle legacy Issue (owner/repo#number); a nonempty allowlist is mandatory.
+Do not list the dynamic Issue there. Set AGENT_PROFILE, AGENT_NAME and
 ALLOWED_USER_IDS / WORK_ALLOWED_USER_IDS / MISSION_ALLOWED_USER_IDS
 explicitly. The peer must support the dynamic commitment wire contract
 and observe/offer/accept correctly; use a second disposable Gateway
