@@ -71,6 +71,8 @@ def next_lane(m,policy,now,*,artifact_projects,test_projects):
     if (not enabled(m) or m["status"]!="active" or not m["created_at"]<=now<m["expires_at"]
             or m.get("goal_evaluation") or m["used_decisions"]>=m["max_decisions"]):
         return None,"grant_or_budget_not_live"
+    if m.get("remote_evidence") or m.get("remote_goal"):
+        return None,"remote_evidence_separate_route"
     if not source_candidate(m,policy,m["owner_user_id"]):
         return None,"stopping_checkpoint_not_ready"
     project=m["project"]
