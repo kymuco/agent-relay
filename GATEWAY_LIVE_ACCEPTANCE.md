@@ -53,6 +53,16 @@ other is the fresh dynamic protocol route. Never register the legacy Issue
 as a dynamic route. Record the two actual
 GitHub user IDs and logical participant IDs. Never invent identities.
 
+### Prepared fixture (2026-12-05)
+
+- Repository: `kymuco/agentrelay-gateway-sandbox`, numeric ID `1484487726`.
+- Baseline commit: `eeb77722571d1c0c60eb30370749ab5666bc8644`.
+- Baseline tree: `9e17d2c0d4257c87cbb7d430b9f2202ceccb30c4`.
+- Test blob: `4d7483c0c847e45231ec1818afdbeb0bd7f7d292`.
+- Workflow blob: `407cbb8a6df374538da6d4f187c8e289f3d1e8f9`.
+- Legacy route #1; dynamic route #2. Account map: `ragna=137753702,silverwolf=364354386`.
+- [Baseline CI](https://github.com/kymuco/agentrelay-gateway-sandbox/actions/runs/47502056187): three tests executed, two intended assertion failures and one pass. No mission executed yet.
+
 ## 3. Configuration
 
 Start from .env.example and the already working named-profile configuration
@@ -77,6 +87,7 @@ WORK_CODEX_DIAGNOSTICS=
 WORK_FEEDBACK_PROJECTS=
 WORK_ARTIFACT_PROJECTS=demo
 ACTION_MODE=execute
+ACTION_OBSERVE_READ_ONLY_ACK=on
 ACTION_EXECUTE_ACK=on
 ACTION_AUTO_PROJECTS=demo
 MISSION_COGNITION=on
