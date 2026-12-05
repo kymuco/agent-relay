@@ -449,3 +449,25 @@ A caller-supplied policy snapshot is not a live cross-database fence.
 No actual AgentRelay routing, model proposal loop, credential provisioning,
 independent result integration or post-restart resumption is enabled here.
 Those require follow-up integration and bypass-prevention testing.
+
+
+### SEC-02d2 — bounded proposal-only developer loop
+
+DeveloperLoop consumes one loop per existing mission binding and durably
+debits at most ten model proposals before invoking an injected proposer.
+The proposer receives only the admitted goal, criteria, task, path ceiling,
+base SHA and bounded in-memory source observations. The original proposal
+digest is checked against the saved mission dispatch. Only read_file,
+commit_files and stop proposals are accepted; Host creates request IDs,
+scope and pinned SHA, and derives replacement blob SHA from a verified
+read. A create proposal means expected absence, not a model claim of absence.
+No retries of malformed proposals or interrupted loops. Host creates the
+branch only after a valid edit proposal, then attempts one direct-child
+commit; a matching response is not semantic verification or CI evidence.
+The existing ledger's submission gate now checks the pinned base tree for
+branch creation and the observed repository/ref identities for commits.
+Source text and model output are not stored in the new loop table.
+The injected proposer is a test seam, not a proven tool-free transport.
+Fresh caller policy snapshots are used between stages, not a complete
+cross-database fence. Actual runtime routing, transport isolation, result
+integration and independent reconciliation remain disabled/pending.

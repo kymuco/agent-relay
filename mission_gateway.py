@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 import json
 
 from capability_gateway import Grant,Facts,parse_request,RequestRejected
-from collaboration_protocol import encode,manifest_digest,matches,ID_RE,SHA_RE
+from collaboration_protocol import decode,encode,manifest_digest,matches,ID_RE,SHA_RE
 from collaboration_tasks import valid_origin
 from gateway_ledger import GatewayRunner
 from mission_authority import permits_worker
@@ -120,7 +120,6 @@ class MissionGateway:
         for op,_,raw in history:
             if not raw:
                 return None
-            from collaboration_protocol import decode
             v=decode(raw)
             if op=="create_branch":
                 if created is not None or committed is not None or v.get("commit_sha")!=grant.base_sha or v.get("tree_sha")!=binding.base_tree:
@@ -141,6 +140,21 @@ class MissionGateway:
         return Facts(True,grant.generation,grant.owner,grant.chat,grant.agent_id,
             int(self.store.clock()),grant.repository_id,False,None,0)
 
+    def _submission_guard(self,db,binding,s):
+        if s.operation=="create_branch":
+            return s.expected_tree==binding.base_tree
+        if s.operation!="commit_files":
+            return False
+        row=db.execute("""SELECT submission,result FROM gateway_operations
+            WHERE authority_id=? AND operation='create_branch' AND state='observed'""",
+            (binding.grant.authority_id,)).fetchall()
+        if len(row)!=1 or not all(row[0]):
+            return False
+        original,result=map(decode,row[0])
+        return (s.repository_node_id==original["repository_node_id"]
+            and s.ref_node_id==result["ref_node_id"]
+            and s.expected_head==binding.grant.base_sha)
+
     def run(self,binding,raw,policy,adapter,*,enabled=False):
         """One Host-selected operation. Never falls back to legacy Developer.
 
@@ -155,4 +169,5 @@ class MissionGateway:
             return None
         def facts(db,grant):
             return self._facts(db,binding,grant,policy,req)
-        return GatewayRunner(self.ledger,adapter,facts).run(binding.grant,raw)
+        return GatewayRunner(self.ledger,adapter,facts,
+            submission_guard=lambda db,s:self._submission_guard(db,binding,s)).run(binding.grant,raw)

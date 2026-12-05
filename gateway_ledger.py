@@ -140,7 +140,7 @@ class GatewayLedger:
         return self._write(grant.generation,lambda db:self._live(
             db,ticket,grant,raw,facts_reader,("reserved","submitted"))) is True
 
-    def begin_submission(self,ticket,grant,raw,submission,*,facts_reader):
+    def begin_submission(self,ticket,grant,raw,submission,*,facts_reader,submission_guard=None):
         req=parse_request(raw)
         s=submission
         if (type(s) is not Submission or req.operation not in MUTATIONS
@@ -154,6 +154,8 @@ class GatewayLedger:
             return False
         def begin(db):
             if not self._live(db,ticket,grant,raw,facts_reader,("reserved",)):
+                return False
+            if submission_guard is not None and submission_guard(db,s) is not True:
                 return False
             return db.execute("""UPDATE gateway_operations SET state='submitted',submission=?
                 WHERE request_id=? AND attempt_id=? AND state='reserved'""",
@@ -229,8 +231,9 @@ class GatewayLedger:
 
 class GatewayRunner:
     """Trusted Host seam, not a public/model endpoint or autonomous scheduler."""
-    def __init__(self,ledger,adapter,facts_reader):
+    def __init__(self,ledger,adapter,facts_reader,*,submission_guard=None):
         self.ledger,self.adapter,self.facts_reader=ledger,adapter,facts_reader
+        self.submission_guard=submission_guard
 
     def run(self,grant,raw):
         ticket=self.ledger.reserve(grant,raw,facts_reader=self.facts_reader)
@@ -240,7 +243,8 @@ class GatewayRunner:
         def permitted():
             return self.ledger.permitted(ticket,grant,raw,facts_reader=self.facts_reader)
         def begin(s):
-            return self.ledger.begin_submission(ticket,grant,raw,s,facts_reader=self.facts_reader)
+            return self.ledger.begin_submission(ticket,grant,raw,s,facts_reader=self.facts_reader,
+                submission_guard=self.submission_guard)
         try:
             if req.operation=="read_file":
                 result=self.adapter.preflight(grant,raw,ticket.facts,permitted=permitted)

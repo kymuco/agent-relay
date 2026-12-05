@@ -1,0 +1,122 @@
+"""Offline bounded developer loop, real mission and gateway journals."""
+from dataclasses import asdict
+from contextlib import closing
+import json
+from unittest import TestCase
+from unittest.mock import Mock
+from capability_gateway import parse_request
+from collaboration_protocol import manifest_digest
+from github_gateway_read import FileFact,Preflight,oid
+from github_gateway_mutation import Submission,MutationResult
+from mission_gateway_loop import DeveloperLoop,proposal,ProposalRejected
+import test_mission_gateway as fixture
+
+
+class DeveloperLoopTests(TestCase):
+    def setUp(self):
+        self.f=fixture.MissionGatewayTests()
+        self.addCleanup(self.f.doCleanups)
+        self.f.setUp()
+        self.b=self.f.claim(enabled=True)
+        self.loop=DeveloperLoop(self.f.bridge)
+        self.adapter=Mock()
+        self.blob=oid("blob",b"old\n")
+        self.calls=[]
+        def preflight(g,raw,facts,*,permitted):
+            req=parse_request(raw)
+            self.assertTrue(permitted())
+            self.calls.append(req)
+            return Preflight(manifest_digest(asdict(req)),"R_fixture",None,None,
+                (FileFact(req.path,self.blob,"old\n"),))
+        def execute(g,raw,facts,*,permitted,begin_submission):
+            req=parse_request(raw)
+            self.calls.append(req)
+            create=req.operation=="create_branch"
+            s=Submission(g.digest(),req.request_id,manifest_digest(asdict(req)),req.operation,
+                "R_fixture",None if create else "REF_fixture",None if create else g.base_sha,
+                self.b.base_tree if create else "d"*40,"1"*64)
+            if not begin_submission(s):
+                return MutationResult("not_submitted",s,"host_reservation_denied")
+            return MutationResult("observed",s,"matching_mutation_response",
+                g.base_sha if create else "e"*40,s.expected_tree,"REF_fixture",True)
+        self.adapter.preflight.side_effect=preflight
+        self.adapter.execute.side_effect=execute
+
+    def run_loop(self,model,**kw):
+        return self.loop.run(self.b,self.adapter,model,lambda:self.f.policy,enabled=kw.get("enabled",True))
+
+    def test_read_replace_host_owns_sha_and_single_commit(self):
+        def model(prompt):
+            context=json.loads(prompt.split("Data JSON:\n",1)[1])
+            self.assertEqual(context["paths"],["a.py"])
+            if not context["observations"]:
+                return '{"action":"read_file","path":"a.py"}'
+            self.assertEqual(context["observations"][0]["text"],"old\n")
+            return '{"action":"commit_files","edits":[{"path":"a.py","mode":"replace","text":"new\\n"}]}'
+        result=self.run_loop(model)
+        self.assertEqual((result.state,result.proposals,result.commit_sha),("commit_observed",2,"e"*40))
+        self.assertFalse(result.execution_verified)
+        self.assertEqual([x.operation for x in self.calls],["read_file","create_branch","commit_files"])
+        self.assertEqual(self.calls[-1].edits[0].expected_blob,self.blob)
+        self.assertTrue(all(x.expected_sha==self.b.grant.base_sha for x in self.calls))
+        self.assertIsNone(self.run_loop(model))
+        with closing(self.f.store.journal._connect()) as db:
+            row=db.execute("SELECT used,result FROM mission_gateway_loops").fetchone()
+            self.assertEqual(row[0],2)
+            self.assertNotIn(b"old",row[1])
+
+    def test_invalid_or_widened_proposal_no_transport(self):
+        result=self.run_loop(lambda _:'{"action":"commit_files","edits":[{"path":"other.py","mode":"create","text":"x"}]}')
+        self.assertEqual(result.reason,"edit_scope_or_missing_read")
+        self.assertEqual(result.proposals,1)
+        self.assertEqual(self.adapter.mock_calls,[])
+
+    def test_replace_without_read_blocked(self):
+        r=self.run_loop(lambda _:'{"action":"commit_files","edits":[{"path":"a.py","mode":"replace","text":"x"}]}')
+        self.assertEqual(r.reason,"edit_scope_or_missing_read")
+        self.assertEqual(self.calls,[])
+
+    def test_duplicate_keys_and_authority_fields_rejected(self):
+        for raw in ('{"action":"stop","action":"stop"}','{"action":"stop","grant":{}}',
+                    '{"action":"read_file","path":"../a.py"}','{"action":"create_branch"}'):
+            with self.subTest(raw=raw),self.assertRaises(ProposalRejected):
+                proposal(raw)
+
+    def test_stop_during_proposal_no_operation(self):
+        def model(_):
+            self.f.host.control.stop()
+            return '{"action":"read_file","path":"a.py"}'
+        r=self.run_loop(model)
+        self.assertEqual((r.state,r.reason,r.proposals),("blocked","authority_changed",1))
+        self.assertEqual(self.calls,[])
+
+    def test_interrupted_loop_cannot_resume(self):
+        self.assertIsNotNone(self.loop._start(self.b,self.f.policy))
+        self.assertEqual(self.loop.recover(),1)
+        model=Mock()
+        self.assertIsNone(self.run_loop(model))
+        model.assert_not_called()
+
+    def test_uncertain_branch_creation_never_commits(self):
+        def uncertain(g,raw,facts,*,permitted,begin_submission):
+            req=parse_request(raw)
+            s=Submission(g.digest(),req.request_id,manifest_digest(asdict(req)),req.operation,
+                "R_fixture",None,None,self.b.base_tree,"1"*64)
+            self.assertTrue(begin_submission(s))
+            return MutationResult("uncertain",s,"mutation_unconfirmed")
+        self.adapter.execute.side_effect=uncertain
+        r=self.run_loop(lambda _:'{"action":"commit_files","edits":[{"path":"a.py","mode":"create","text":"x"}]}')
+        self.assertEqual(r.state,"uncertain")
+        self.assertEqual(self.adapter.execute.call_count,1)
+
+    def test_wrong_pinned_tree_denies_before_submission(self):
+        def bad(g,raw,facts,*,permitted,begin_submission):
+            req=parse_request(raw)
+            s=Submission(g.digest(),req.request_id,manifest_digest(asdict(req)),req.operation,
+                "R_fixture",None,None,"0"*40,"1"*64)
+            self.assertFalse(begin_submission(s))
+            return MutationResult("not_submitted",s,"host_reservation_denied")
+        self.adapter.execute.side_effect=bad
+        r=self.run_loop(lambda _:'{"action":"commit_files","edits":[{"path":"a.py","mode":"create","text":"x"}]}')
+        self.assertEqual(r.state,"blocked")
+        self.assertEqual(self.f.ledger.status(self.b.mission_id)[0]["state"],"not_submitted")
