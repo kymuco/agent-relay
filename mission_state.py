@@ -210,6 +210,8 @@ class MissionStore:
             initialize_snapshot(db)
             from mission_remote_acquisition import initialize as initialize_remote_evidence
             initialize_remote_evidence(db)
+            from mission_remote_goal_state import initialize as initialize_remote_goal
+            initialize_remote_goal(db)
             initialize_source_evidence(db)
             initialize_test_evidence(db)
             initialize_post_verification(db)
@@ -739,6 +741,13 @@ class MissionStore:
                     raw=db.execute("SELECT grant_body FROM missions WHERE mission_id=?",(mission["mission_id"],)).fetchone()
                     if not raw or not valid_post_goal_record(mission,raw[0]):
                         raise ValueError("post goal authority identity mismatch")
+            from mission_remote_goal_state import summary as remote_goal_summary
+            remote_goal=remote_goal_summary(db,mission["mission_id"])
+            if remote_goal:
+                if goal_eval:
+                    raise ValueError("mixed goal evaluation routes")
+                mission["remote_goal"]=remote_goal
+                mission["used_decisions"]+=remote_goal["decision_debits"]
             completion=read_completion(db,mission["mission_id"])
             if bool(completion)!=(mission["status"]=="completed"):
                 raise ValueError("completion lifecycle mismatch")
