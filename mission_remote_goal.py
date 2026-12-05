@@ -116,7 +116,7 @@ def candidate(db,m,policy,projects,now):
                 or m["owner_user_id"] not in policy.owners
                 or policy.projects.get(m["project"])!=m["repository"]
                 or m["used_decisions"]>=m["max_decisions"]
-                or m.get("goal_evaluation") or m.get("completion_attempt")
+                or m.get("goal_evaluation") or m.get("remote_goal") or m.get("completion_attempt")
                 or m.get("continuation_preview")):
             return None
         origin=m.get("shared_origin")
