@@ -2469,7 +2469,7 @@ class MissionStore:
                 (mission_id,chat_id,owner_user_id,message_id,state) VALUES (?,?,?,?,'ready')""",
                 (mission_id,policy.chat_id,owner_user_id,message_id)).rowcount == 1
 
-    def claim_review(self, policy: MissionPolicy) -> dict | None:
+    def claim_review(self, policy: MissionPolicy, *, remote_projects=None) -> dict | None:
         """One decision per terminal result; claim/debit before any CWA call."""
         with closing(self.journal._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -2483,6 +2483,16 @@ class MissionStore:
             if (not policy.execution_enabled or not mission or not self._reviewable(mission)
                     or mission["used_decisions"] >= mission["max_decisions"]):
                 return None
+            if remote_projects and mission["project"] in remote_projects:
+                from mission_remote_acquisition import read as read_remote
+                from mission_remote_evidence import read_checkpoint
+                attempt=read_remote(db,mission["mission_id"])
+                if attempt and attempt["state"]=="claimed":
+                    return None
+                # If an exact protected checkpoint is ready, let the prior
+                # acquisition lane reserve it before starting the review.
+                if attempt is None and read_checkpoint(db,mission) is not None:
+                    return None
             db.execute("""UPDATE mission_reviews SET state='claimed',event_id=?,claimed_at=?
                           WHERE mission_id=? AND state='ready'""",
                        (mission["work_result"]["event_id"],now,mission["mission_id"]))
