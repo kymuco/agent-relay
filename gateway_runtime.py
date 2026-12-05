@@ -12,6 +12,14 @@ from collaboration_protocol import matches,SHA_RE
 from github_work import DeveloperReport
 from mission_gateway import MissionBinding
 from mission_gateway_loop import LoopResult
+from relay_logging import LOG
+
+# Only Host-defined codes may reach public diagnostics; never provider text.
+SAFE_LOOP_REASONS=frozenset({"context_budget","authority_changed","invalid_proposal",
+    "model_stop","read_scope_or_repeat","read_unavailable","read_identity",
+    "edit_scope_or_missing_read","operation_budget","mutation_unconfirmed",
+    "operation_denied","authority_changed_after_create","historical_response_only",
+    "matching_response_only","proposal_budget","loop_failed"})
 
 
 @dataclass(frozen=True)
@@ -19,6 +27,7 @@ class RoutedResult:
     report: DeveloperReport
     tree_sha: str | None = None
     uncertain: bool = False
+    reason: str | None = None
 
 
 class GatewayRuntime:
@@ -70,6 +79,11 @@ class GatewayRuntime:
                 "Gateway recorded matching mutation response; independent verification pending.",
                 verification=dict(route="cloud",reason="Gateway route permits CI observation only.")),
                 result.tree_sha)
+        reason=("loop_not_started" if result is None else
+                result.reason if type(result) is LoopResult and isinstance(result.reason,str)
+                and result.reason in SAFE_LOOP_REASONS else "loop_result_unavailable")
+        LOG.warning("Gateway developer stopped · %s · %s",mission_id,reason)
         return RoutedResult(DeveloperReport("blocked",repository,"","",
-            "Gateway stopped; no independently verified commit. No automatic fallback."),
-            uncertain=uncertain or (type(result) is LoopResult and result.state=="uncertain"))
+            "Gateway stopped: "+reason+". No independently verified commit. No automatic fallback."),
+            uncertain=uncertain or (type(result) is LoopResult and result.state=="uncertain"),
+            reason=reason)
