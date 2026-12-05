@@ -6243,17 +6243,32 @@ class AgentRelay:
         mid=req["mission_id"]
         def idle():
             return self.work.admission_snapshot().get("status") not in ("queued","running")
+        cp=req["identity"]
+        remote="remote_goal" in cp
+        def route():
+            if not remote:
+                return {}
+            from github_gateway_mutation import GitHubMutationAdapter
+            c,projects=self._remote_goal_route()
+            runtime=getattr(self,"_gateway_runtime",None)
+            if c is None or runtime is None or type(runtime.adapter) is not GitHubMutationAdapter:
+                return {"remote_projects":{}}
+            return {"remote_projects":projects}
         def permitted():
             return (self._run_permitted(generation) and self.missions.completion_claim_live(
-                req,self._mission_policy(generation),idle=idle()))
+                req,self._mission_policy(generation),idle=idle(),**route()))
         result=None
         try:
-            cp=req["identity"]
-            head=completion_read_head(cp["repository"],cp["branch"],permitted=permitted) if permitted() else None
+            head=None
+            if permitted():
+                if remote:
+                    head=self._gateway_runtime.adapter.completion_head(cp,permitted=permitted)
+                else:
+                    head=completion_read_head(cp["repository"],cp["branch"],permitted=permitted)
             stamp=int(self.missions.clock())
             if self._run_permitted(generation):
                 result=self.control.admit(generation,lambda:self.missions.finish_completion(
-                    req,self._mission_policy(generation),idle=idle(),head=head,observed_at=stamp))
+                    req,self._mission_policy(generation),idle=idle(),head=head,observed_at=stamp,**route()))
             if result is None:
                 result=self.missions.finish_completion(req,self._mission_policy(),idle=False,permitted=False)
         except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
@@ -6293,9 +6308,14 @@ class AgentRelay:
         req=None
         launched=False
         try:
+            from gateway_isolation import isolated
+            options={}
+            if isolated(self):
+                c,projects=self._remote_goal_route()
+                options={"remote_projects":projects if c is not None else {}}
             req=self.control.admit(generation,lambda:self.missions.claim_completion(
                 self._mission_policy(generation),idle=self.work.admission_snapshot().get("status") not in ("queued","running"),
-                mode=mode,mission_id=mission_id,owner_user_id=owner_user_id,message_id=message_id))
+                mode=mode,mission_id=mission_id,owner_user_id=owner_user_id,message_id=message_id,**options))
             if req is None:
                 return "Mission Completion · blocked · admission_not_ready_or_already_claimed"
             self._mission_thread=threading.Thread(target=self._run_mission_completion,args=(req,generation),
@@ -6317,7 +6337,9 @@ class AgentRelay:
         try:
             m=self.missions.latest(self._mission_policy())
             if (not m or m.get("status")!="active" or m.get("completion_policy")!=AUTO_COMPLETION
-                    or m.get("completion_attempt") or (m.get("goal_evaluation") or {}).get("state")!="observed"):
+                    or m.get("completion_attempt")
+                    or ((m.get("goal_evaluation") or {}).get("state")!="observed"
+                        and (m.get("remote_goal") or {}).get("state")!="observed")):
                 return
             self._start_mission_completion(self.control.generation(),mode="automatic")
         except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
