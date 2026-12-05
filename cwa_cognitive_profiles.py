@@ -5,6 +5,8 @@ protected Gateway transport or as a fallback for a persistent developer.
 """
 from __future__ import annotations
 
+from copy import copy
+
 HIGH_MODELS = frozenset({"gpt-6", "gpt-6-2-thinking"})
 DECISION_MODEL = "gpt-6-2"
 DECISION_PURPOSE = "collaboration.dynamic_negotiation"
@@ -22,6 +24,22 @@ def validate_decision_mode(mode):
     if mode not in DECISION_MODES:
         raise ValueError("CWA_DECISION_MODE must be legacy or temporary-instant")
     return mode
+
+
+def unwrap_decision_presentation(text):
+    """Remove one exact outer presentation envelope; never repair JSON.
+
+    Whitespace outside the envelope is allowed. The enclosed object must
+    occupy the entire body; the existing strict protocol decoder still
+    validates its grammar, duplicate keys, schema and authority.
+    """
+    outer = text.strip(" \t\r\n")
+    prefix, suffix = "<escape>", "</escape>"
+    if outer.startswith(prefix) and outer.endswith(suffix):
+        inner = outer[len(prefix):-len(suffix)].strip(" \t\r\n")
+        if inner.startswith("{") and inner.endswith("}"):
+            return inner
+    return text
 
 
 def temporary_decision(client, prompt, params):
@@ -96,4 +114,11 @@ def temporary_decision(client, prompt, params):
             or getattr(request, "conversation_id", None) != cid
             or getattr(request, "handoff_recovery_mode", None)):
         raise ValueError("cwa_decision_stream_unverified")
+    # Raw stream equality is checked above, before any presentation decoding.
+    # Keep the original provider response intact; only the decision-facing copy
+    # carries the decoded text. No normalization on other CWA routes.
+    decoded = unwrap_decision_presentation(text)
+    if decoded != text:
+        result = copy(result)
+        result.text = decoded
     return result
