@@ -40,6 +40,12 @@ class GatewayRuntimeTests(TestCase):
         self.assertEqual(r.reason,"loop_result_unavailable")
         self.assertNotIn("private provider data",r.report.summary)
 
+    def test_sec02f7_read_repeat_budget_is_public_safe_reason(self):
+        self.loop.run.return_value=LoopResult("blocked","read_repeat_budget",4,read_cache_hits=2)
+        r=self.execute()
+        self.assertEqual(r.reason,"read_repeat_budget")
+        self.assertIn("read_repeat_budget",r.report.summary)
+
     def test_unbacked_commit_cannot_enter_verification(self):
         self.loop.run.return_value=LoopResult("commit_observed","matching_response_only",1,"e"*40,"d"*40)
         with self.assertRaisesRegex(ValueError,"gateway_receipt_mismatch"):
