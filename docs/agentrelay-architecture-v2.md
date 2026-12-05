@@ -595,3 +595,23 @@ snapshot acquisition and the next gate, and remote changes are visible only
 after observation. Targeted fresh remote route scans and their bounded
 freshness fence are the next slice; no claim of atomic remote revocation.
 No live GitHub mutations or model requests in the tests.
+
+
+### SEC-02e3b — targeted remote dynamic authority freshness
+
+Before every production Gateway mutation's durable submission, the Host
+performs a bounded complete scan of every registered route of the exact
+dynamic objective. The existing protocol adapter checks account and numeric
+repository identity, historical receipts, open route and complete pagination.
+The targeted scan shares a nonblocking scan lock with ordinary polling and
+invalidates only its own route contexts before I/O. No model or POST is
+invoked by the scan. A per-operation in-memory predicate binds the original
+origin, manifest, routes, exact observed context rows and local live authority.
+It expires 30 monotonic seconds after scan start and is rechecked before
+submission and final POST (and on receipt). No reuse across mutations.
+Missing, changed, unresolved, uncertain or unavailable observations deny.
+This is not a remote lease or cross-journal atomic transaction: an unseen
+peer change can still race the last check; the existing project-direction
+freshness check remains separate (not a forced remote direction rescan).
+The extra network cost is bounded by the existing route/page ceilings.
+Tests use simulated protocol observations, no live GitHub writes.

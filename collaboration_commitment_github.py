@@ -5,6 +5,7 @@ Bounded complete per-thread scans only; incomplete history blocks new effects.
 """
 from contextlib import closing
 import hashlib
+import threading
 import time
 
 from collaboration_commitments import CommitmentLedger,objective,require,positive
@@ -24,6 +25,7 @@ class GitHubNegotiation:
         self.neg=Negotiation(CommitmentLedger(store.path,store.agent,store.accounts,clock=clock),
                              context_required=True)
         self.next_poll=0
+        self._scan_lock=threading.Lock()
         self.multiple_objectives=multiple_objectives
         self.priority_attention=priority_attention
         from collaboration_attention import initialize as initialize_attention
@@ -234,6 +236,17 @@ class GitHubNegotiation:
         return usable
 
     def scan(self,control,*,generation,owners,permitted,objective_id=None):
+        # The worker's targeted authority scan must not interleave context
+        # invalidation or page observations with the normal polling scan.
+        if not self._scan_lock.acquire(blocking=False):
+            return set()
+        try:
+            return self._scan(control,generation=generation,owners=owners,
+                permitted=permitted,objective_id=objective_id)
+        finally:
+            self._scan_lock.release()
+
+    def _scan(self,control,*,generation,owners,permitted,objective_id=None):
         verified=set()
         def invalidate():
             with closing(self.store.connect()) as db,db:
@@ -267,6 +280,69 @@ class GitHubNegotiation:
                 if ok:
                     verified.add((m["repository_id"],number))
         return verified
+
+    def scan_authority(self,control,*,generation,owners,permitted,manifest,routes):
+        """Targeted read-only network scan. No model turn or POST.
+
+        Invalidate only this scope. Return exact context rows from this
+        complete scan, or None. A concurrent normal scan fails closed.
+        """
+        if not self._scan_lock.acquire(blocking=False):
+            return None
+        try:
+            scope=next((s for s in self.scopes(generation,owners)
+                if s["manifest"]["id"]==manifest["id"]),None)
+            if (not scope or scope["manifest"]!=manifest
+                    or tuple(scope["routes"])!=tuple(routes) or not permitted()):
+                return None
+            def invalidate():
+                with closing(self.store.connect()) as db,db:
+                    db.execute("BEGIN IMMEDIATE")
+                    for number in routes:
+                        db.execute("""INSERT INTO dynamic_route_context VALUES (?,?,?,?)
+                            ON CONFLICT(repository_id,number) DO UPDATE SET
+                            observed_at=excluded.observed_at,body=excluded.body""",
+                            (manifest["repository_id"],number,int(self.clock()),
+                            encode({"usable":False,"state":"authority_scan"})))
+                return True
+            if control.admit(generation,invalidate) is not True:
+                return None
+            repo=self.identity(manifest,permitted)
+            for number in routes:
+                if (f"{repo}#{number}" in self.legacy_routes or not permitted()
+                        or not self.scan_route(manifest,number,repo,control,generation,owners,permitted)):
+                    return None
+            if not permitted():
+                return None
+            return self.authority_context(manifest,routes)
+        except (OSError,ValueError,TypeError,KeyError,UnicodeError):
+            return None
+        finally:
+            self._scan_lock.release()
+
+    def authority_context(self,manifest,routes):
+        """Exact local observations, not a new remote read or authority."""
+        from collaboration_commitment_negotiation import uncertain_route
+        from collaboration_protocol import DIGEST_RE
+        rows=[]
+        with closing(self.store.connect()) as db:
+            db.execute("BEGIN")
+            now=int(self.clock())
+            for number in routes:
+                row=db.execute("""SELECT observed_at,body FROM dynamic_route_context
+                    WHERE repository_id=? AND number=?""",
+                    (manifest["repository_id"],number)).fetchone()
+                if not row or not 0<=now-row[0]<=120:
+                    return None
+                value=decode(row[1])
+                if (value.get("usable") is not True or value.get("state")!="ready"
+                        or value.get("number")!=number
+                        or not matches(value.get("target_sha256"),DIGEST_RE)
+                        or not matches(value.get("history_sha256"),DIGEST_RE)
+                        or uncertain_route(db,manifest["repository"],manifest["repository_id"],number)):
+                    return None
+                rows.append((number,row[0],row[1]))
+        return tuple(rows)
 
     def tick(self,control,client,send,*,generation,owners,permitted,forbidden_ids=(),native=None):
         if not permitted():

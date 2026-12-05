@@ -95,7 +95,10 @@ def factory_from_env(env,config):
         adapter=GitHubMutationAdapter(token,opener=build_opener(ProxyHandler({}),NoRedirect()))
         ledger=GatewayLedger(host.events,host.control)
         from project_commitment_execution import allowed_in_transaction
+        from gateway_remote_authority import RemoteAuthority
+        remote=RemoteAuthority(host)
         bridge=MissionGateway(host.missions,ledger,local_guard=lambda db,origin,policy,now:
-            allowed_in_transaction(db,getattr(host,"project_shared_direction",None),origin,policy,now))
+            allowed_in_transaction(db,getattr(host,"project_shared_direction",None),origin,policy,now),
+            remote_guard=remote.refresh)
         return GatewayRuntime(bridge,DeveloperLoop(bridge),adapter,proposer,selected)
     return build

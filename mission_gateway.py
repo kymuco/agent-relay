@@ -27,11 +27,12 @@ class MissionBinding:
 
 
 class MissionGateway:
-    def __init__(self,store,ledger,*,local_guard=None):
+    def __init__(self,store,ledger,*,local_guard=None,remote_guard=None):
         if store.journal is not ledger.journal:
             raise ValueError("gateway_journal_mismatch")
         self.store,self.ledger=store,ledger
         self.local_guard=local_guard
+        self.remote_guard=remote_guard
         with closing(store.journal._connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
             store.journal._check_identity(db)
@@ -183,4 +184,6 @@ class MissionGateway:
                 return None
             return lambda db,grant:self._facts(db,binding,grant,current,req)
         return GatewayRunner(self.ledger,adapter,None,refresh_facts=reader,
+            remote_gate=(lambda:self.remote_guard(binding,policy_reader))
+                if self.remote_guard is not None else None,
             submission_guard=lambda db,s:self._submission_guard(db,binding,s)).run(binding.grant,raw)

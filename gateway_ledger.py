@@ -231,10 +231,12 @@ class GatewayLedger:
 
 class GatewayRunner:
     """Trusted Host seam, not a public/model endpoint or autonomous scheduler."""
-    def __init__(self,ledger,adapter,facts_reader,*,submission_guard=None,refresh_facts=None):
+    def __init__(self,ledger,adapter,facts_reader,*,submission_guard=None,refresh_facts=None,
+                 remote_gate=None):
         self.ledger,self.adapter,self.facts_reader=ledger,adapter,facts_reader
         self.submission_guard=submission_guard
         self.refresh_facts=refresh_facts
+        self.remote_gate=remote_gate
 
     def _reader(self):
         # Obtain a new policy BEFORE entering ControlState / EventJournal.
@@ -253,13 +255,29 @@ class GatewayRunner:
         if ticket is None:
             return None
         req=parse_request(raw)
+        remote_check=None
+        def fresh():
+            try:
+                return remote_check is None or remote_check() is True
+            except Exception:
+                return False
         def permitted():
             reader=self._reader()
-            return reader is not None and self.ledger.permitted(ticket,grant,raw,facts_reader=reader)
+            return (reader is not None and fresh()
+                and self.ledger.permitted(ticket,grant,raw,facts_reader=reader))
         def begin(s):
+            nonlocal remote_check
+            if self.remote_gate is not None:
+                try:
+                    remote_check=self.remote_gate()
+                    if not callable(remote_check):
+                        return False
+                except Exception:
+                    return False
             reader=self._reader()
-            return reader is not None and self.ledger.begin_submission(ticket,grant,raw,s,facts_reader=reader,
-                submission_guard=self.submission_guard)
+            return (reader is not None and fresh()
+                and self.ledger.begin_submission(ticket,grant,raw,s,facts_reader=reader,
+                    submission_guard=self.submission_guard))
         try:
             if req.operation=="read_file":
                 result=self.adapter.preflight(grant,raw,ticket.facts,permitted=permitted)
