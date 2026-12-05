@@ -678,14 +678,17 @@ class AgentRelay:
         self.profile_lease = None
         try:
             self._initialize(config, api, client, coordinator_client, developer_client, image_client, mission_client, collaboration_cwa_client, intent_client)
+            from gateway_route_fence import configure_route
             self._gateway_runtime = None
             if gateway_factory is not None:
                 from gateway_runtime import GatewayRuntime
                 runtime = gateway_factory(self)
                 if type(runtime) is not GatewayRuntime or runtime.bridge.store is not self.missions:
                     raise ValueError("invalid Gateway runtime")
-                runtime.recover()
                 self._gateway_runtime = runtime
+            self._gateway_required_projects = configure_route(self)
+            if self._gateway_runtime is not None:
+                self._gateway_runtime.recover()
         except BaseException:
             if self.profile_lease is not None:
                 self.profile_lease.close()
@@ -3719,12 +3722,16 @@ class AgentRelay:
         from gateway_runtime import GatewayRuntime
         route = getattr(self, "_gateway_runtime", None)
         use_gateway = type(route) is GatewayRuntime and route.selects(project)
+        from gateway_route_fence import route_required
+        gateway_required = route_required(self,project,repo)
         gateway_result = None
         stage = 'delegation'
         feedback_attempts = 0
         try:
             if delegation not in ('direct', 'coordinated'):
                 raise ValueError('Unknown delegation route')
+            if gateway_required and not use_gateway:
+                raise ValueError('Durable Gateway route required; legacy fallback denied')
             if use_gateway and (mission_id is None or delegation != 'direct' or not fresh_branch
                     or continuation_base or native_task_no is not None or not branch):
                 raise ValueError('Selected Gateway project requires an eligible first native mission')

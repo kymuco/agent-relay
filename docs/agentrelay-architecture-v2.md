@@ -508,3 +508,18 @@ operator must explicitly acknowledge source egress. Provider behavior,
 credential scope, OS isolation and other CWA lanes remain external trust
 boundaries. Do not treat experimental activation as a system-wide safety
 claim. No live credentials or live API calls were used in these tests.
+
+
+### SEC-02e1 — durable route downgrade fence
+
+A named profile records an immutable gateway.route_fence.v1 selection in
+its existing EventJournal before serving. Restart with Gateway off, work
+disabled, changed alias/repository identity or a different selection is
+rejected rather than silently restoring the legacy worker. Historical
+prototype bindings/authorities are checked before a first fence is written.
+A process-local projection also rejects legacy GitHub work for a protected
+alias or repository if the runtime route is missing. There is no automatic
+downgrade or unprotect command. Read-only inspection also covers the existing
+journal when WorkState is disabled. This is not tamper-proof storage; deletion,
+rollback, different profiles/Hosts and other external CWA credentials are
+outside this fence. No live operations are performed by the tests.
