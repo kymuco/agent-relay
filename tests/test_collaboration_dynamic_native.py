@@ -97,6 +97,87 @@ class NativeBridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ProtocolError,"dynamic_work_grant_conflict"):
             self.bridge.enable(self.m["id"],2,owner=42,generation=self.gen)
 
+    def gateway_profile(self,*,repository_id=99,ci=True):
+        from gateway_runtime import GatewayRuntime
+        from gateway_model import ProposalTransport
+        from gateway_cognition import GatewayCognition
+        from types import MappingProxyType
+        host=self.host
+        # Same type checks and configuration as the production startup.
+        # No provider or GitHub calls are made by the admission test.
+        transport=ProposalTransport("groq","fixture","x"*32)
+        bridge=SimpleNamespace(store=host.missions)
+        runtime=GatewayRuntime(bridge,SimpleNamespace(bridge=bridge),object(),
+                               transport,{"demo":(REPO,repository_id)})
+        host._gateway_cwa_blocked=True
+        host._gateway_runtime=runtime
+        host._gateway_required_projects=MappingProxyType(dict(runtime.projects))
+        host._gateway_cognition=GatewayCognition(transport)
+        host.mission_cognition=SimpleNamespace(stateless=host._gateway_cognition.mission_text)
+        host.config.work_ci_verify=ci
+        host._test_evidence_projects=lambda: AgentRelay._test_evidence_projects(host)
+
+    def test_sec02f4_gateway_admits_real_accepted_commitment_without_local_tests(self):
+        self.setup_bridge()
+        self.gateway_profile()
+        self.accepted()
+        self.assertEqual(self.host._test_evidence_projects(),frozenset())
+        self.step()
+        self.assertIsNone(self.latest())
+        self.assertEqual(self.rows(),[])
+        self.enable()
+        self.step()
+        m=self.latest()
+        self.assertIsNotNone(m)
+        self.assertEqual(m["status"],"active")
+        self.assertEqual(m["shared_origin"]["paths"],["a.py"])
+        self.assertEqual((m["max_decisions"],m["max_tasks"],m["max_worker_turns"]),(12,1,1))
+        self.assertFalse(m["merge_allowed"])
+        self.assertEqual(self.rows(),[("launched",m["mission_id"],None)])
+        self.step()
+        self.assertEqual(self.latest()["mission_id"],m["mission_id"])
+        self.assertEqual(self.host._test_evidence_projects(),frozenset())
+
+    def test_sec02f4_gateway_never_uses_legacy_admission_without_origin(self):
+        self.setup_bridge()
+        self.gateway_profile()
+        req=MissionRequest("demo",2,12,1,1,"Implement boundary check",("Handle boundary input",))
+        with self.assertRaisesRegex(ProtocolError,"gateway_native_origin_denied"):
+            self.host._colab_work_policy(req,REPO+"#2",self.gen)
+
+    def test_sec02f4_gateway_admission_denials_are_durable_and_one_shot(self):
+        for case,reason in (
+                ("ci","gateway_native_ci_required"),
+                ("identity","gateway_native_repository_denied"),
+                ("route","gateway_native_route_unavailable"),
+                ("cognition","gateway_native_route_unavailable"),
+                ("fence","gateway_native_repository_denied")):
+            with self.subTest(case=case):
+                # Fresh independent fixture per denial; no external effects.
+                f=NativeBridgeTests()
+                self.addCleanup(f.doCleanups)
+                f.setUp()
+                f.setup_bridge()
+                f.gateway_profile(repository_id=100 if case=="identity" else 99,ci=case!="ci")
+                f.accepted()
+                f.enable()
+                if case=="route":
+                    f.host._gateway_runtime=None
+                if case=="cognition":
+                    f.host.mission_cognition.stateless=None
+                if case=="fence":
+                    f.host._gateway_required_projects={}
+                f.step()
+                self.assertIsNone(f.latest())
+                self.assertEqual(f.rows(),[("blocked",None,None)])
+                self.assertIn("reason "+reason,f.bridge.status(42))
+                f.bridge=DynamicNative(f.a)
+                f.host.dynamic_native=f.bridge
+                f.step()
+                self.assertIsNone(f.latest())
+                self.assertEqual(f.rows(),[("blocked",None,None)])
+                self.assertIn("reason "+reason,f.bridge.status(42))
+
     def test_sec01b3_native_contract_rejects_changed_launch_ceiling(self):
         self.setup_bridge()
         self.accepted()
