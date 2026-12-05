@@ -258,6 +258,7 @@ class Config:
     project_intent_enabled: bool = False
     project_intent_cognition: bool = False
     project_intent_cognition_ack: bool = False
+    cwa_decision_mode: str = 'legacy'
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -318,8 +319,9 @@ class Config:
             raise ValueError('CATCHUP_MAX_AGE_MINUTES must be between 1 and 1440')
         requested_model = os.getenv('CWA_MODEL', 'gpt-6').strip().lower() or 'gpt-6'
         requested_effort = os.getenv('CWA_REASONING_EFFORT', 'high').strip().lower() or 'high'
-        if requested_model != 'gpt-6' or requested_effort != 'high':
-            raise ValueError('AgentRelay is pinned to CWA_MODEL=gpt-6 and CWA_REASONING_EFFORT=high')
+        from cwa_cognitive_profiles import validate_high, validate_decision_mode
+        validate_high(requested_model, requested_effort)
+        decision_mode = validate_decision_mode(os.getenv('CWA_DECISION_MODE', 'legacy').strip().lower())
         work_enabled = os.getenv('WORK_ENABLED', 'off').strip().lower() in ('on', 'true', '1')
         work_allowed = numeric_ids(os.getenv('WORK_ALLOWED_USER_IDS', ''), 'WORK_ALLOWED_USER_IDS')
         work_projects = os.getenv('WORK_PROJECTS', '').strip()
@@ -381,8 +383,9 @@ class Config:
             peers=peers,
             allowed_user_ids=allowed,
             peer_bot_ids=bot_ids,
-            model='gpt-6',
-            effort='high',
+            model=requested_model,
+            effort=requested_effort,
+            cwa_decision_mode=decision_mode,
             state_file=os.getenv('STATE_FILE', '.agent-relay-state.json'),
             control_file=os.getenv('CONTROL_FILE', '.agent-relay-control.json'),
             min_interval_seconds=interval,
@@ -679,6 +682,14 @@ class AgentRelay:
         # No opaque CWA client may be reachable in a Gateway profile.
         from gateway_isolation import isolate_clients,validate_profile
         self._gateway_cwa_blocked = gateway_factory is not None
+        from cwa_cognitive_profiles import validate_high, validate_decision_mode
+        validate_high(config.model, config.effort)
+        decision_mode = validate_decision_mode(config.cwa_decision_mode)
+        if decision_mode != 'legacy' and (self._gateway_cwa_blocked
+                or not config.collaboration_dynamic_negotiation
+                or not config.collaboration_cognition_enabled
+                or config.model != 'gpt-6-2-thinking'):
+            raise ValueError('CWA temporary decisions require a native GPT-6.2 High profile with dynamic cognition')
         if self._gateway_cwa_blocked:
             validate_profile(config)
             (client,coordinator_client,developer_client,image_client,mission_client,
@@ -1100,7 +1111,7 @@ class AgentRelay:
             self._background = BackgroundDeveloper(
                 coordinator_client, developer_client,
                 registry, self._cwa_send, agent_name=self.agent_name,
-                github_login=config.work_github_login)
+                github_login=config.work_github_login, model=config.model)
         self._shutdown = threading.Event()
         self._thread_lock = threading.Lock()
         self._managed_threads: set[threading.Thread] = set()
@@ -1194,9 +1205,19 @@ class AgentRelay:
             if type(cognition) is GatewayCognition:
                 return cognition.collaboration(prompt,purpose=purpose,**params)
             raise ValueError("gateway_opaque_cwa_denied")
-        # No implicit CWA defaults (which can be Instant rather than High).
-        params['model'] = 'gpt-6'
-        params['reasoning_effort'] = 'high'
+        from cwa_cognitive_profiles import (DECISION_MODEL, DECISION_PURPOSE,
+                                             temporary_decision, validate_high)
+        decision = (self.config.cwa_decision_mode == 'temporary-instant'
+                    and purpose == DECISION_PURPOSE)
+        if decision:
+            if client is None or client is not self._collaboration_cwa_client:
+                raise ValueError('cwa_decision_client_denied')
+            model = DECISION_MODEL
+        else:
+            # Persistent lanes never inherit implicit Instant defaults or caller overrides.
+            model, effort = validate_high(self.config.model, self.config.effort)
+            params['model'] = model
+            params['reasoning_effort'] = effort
         if purpose in ('chat', 'catchup'):
             # Observe must use verified final text even with the diagnostic escape hatch.
             params['verify_final_text'] = (self.config.verify_final_text or
@@ -1207,9 +1228,12 @@ class AgentRelay:
             self._cwa_request_counter += 1
             request_id = self._cwa_request_counter
         started = time.monotonic()
-        LOG.debug('CWA #%s → %s · GPT-6 High · отправка запроса', request_id, purpose)
+        LOG.debug('CWA #%s → %s · %s · отправка запроса', request_id, purpose, model)
         try:
-            result = (client if client is not None else self.client).send(prompt, **params)
+            if decision:
+                result = temporary_decision(client, prompt, params)
+            else:
+                result = (client if client is not None else self.client).send(prompt, **params)
             if (self.config.agent_profile and (client is None or client is self.client)
                     and getattr(getattr(result, 'conversation', None), 'conversation_id', None)
                     != self.config.conversation_id):
