@@ -88,10 +88,12 @@ class GatewayWorkerRouteTests(TestCase):
     def test_sec02f6_safe_reason_reaches_work_status_without_fallback(self):
         result=RoutedResult(DeveloperReport("blocked","owner/repo","","","Gateway stopped"),
                             reason="invalid_proposal")
-        with patch("agent_relay.remote_branch_absent",return_value=True), \\
-             patch("agent_relay.remote_default_base",return_value=("refs/heads/main","b"*40)), \\
-             patch("agent_relay.read_commit_identity",return_value={"sha":"b"*40,"tree":"c"*40}), \\
-             patch.object(GatewayRuntime,"execute",return_value=result):
+        with (
+            patch("agent_relay.remote_branch_absent",return_value=True),
+            patch("agent_relay.remote_default_base",return_value=("refs/heads/main","b"*40)),
+            patch("agent_relay.read_commit_identity",return_value={"sha":"b"*40,"tree":"c"*40}),
+            patch.object(GatewayRuntime,"execute",return_value=result),
+        ):
             self.run_worker()
         self.host._background.run.assert_not_called()
         snap=self.f.work.feedback_snapshot(self.f.wid)
