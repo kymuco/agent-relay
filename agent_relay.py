@@ -4344,6 +4344,9 @@ class AgentRelay:
             title = ('Проверен коммит ' + report.commit_sha[:12] +
                      ' в ' + report.repository + ' · ' + report.branch
                      if target_status == 'completed' else 'Исполнитель не подтвердил новые изменения')
+            if (target_status == 'failed' and use_gateway and gateway_result is not None
+                    and gateway_result.reason is not None):
+                title = 'Gateway: ' + gateway_result.reason
             issue = review_reason(verification, ci, execution)
             if verified and issue:
                 target_status = 'needs_review'
