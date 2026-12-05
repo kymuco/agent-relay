@@ -171,10 +171,23 @@ def build_contract(mission):
 
 
 def parse_evaluation(text,mission):
-    """Validate against a fresh Host-derived contract, never one echoed by a model.
+    """Validate against a fresh Host-derived contract, never one echoed by a model."""
+    return _parse_evaluation(text,lambda:build_contract(mission))
 
-    Missing evidence cannot become observed by being cited. Evidence presence
-    is structural, not a proof that the reason actually follows from it.
+
+def parse_contract_evaluation(text,contract):
+    """Host-only seam for a separately derived contract; never model input."""
+    if (not isinstance(contract,dict)
+            or contract.get("contract_sha256")!=digest({k:v for k,v in contract.items()
+                                                        if k!="contract_sha256"})):
+        raise GoalEvaluationError("contract_unavailable")
+    return _parse_evaluation(text,lambda:contract)
+
+
+def _parse_evaluation(text,contract_reader):
+    """Missing evidence cannot become observed by being cited.
+
+    Evidence presence is structural, not proof of semantic entailment.
     """
     if not isinstance(text,str):
         raise GoalEvaluationError("format_length")
@@ -188,7 +201,7 @@ def parse_evaluation(text,mission):
         data=strict_object(text)
     except (ValueError,RecursionError) as exc:
         raise GoalEvaluationError("format_json") from exc
-    contract=build_contract(mission)
+    contract=contract_reader()
     if contract is None:
         raise GoalEvaluationError("contract_unavailable")
     if (set(data)!={"schema_version","manifest_sha256","contract_sha256","criteria"}
