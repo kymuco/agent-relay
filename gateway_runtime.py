@@ -63,7 +63,8 @@ class GatewayRuntime:
             if (len(commits)!=1 or not isinstance(commits[0],dict)
                     or not matches(result.commit_sha,SHA_RE) or not matches(result.tree_sha,SHA_RE)
                     or commits[0].get("commit_sha")!=result.commit_sha
-                    or commits[0].get("tree_sha")!=result.tree_sha):
+                    or commits[0].get("tree_sha")!=result.tree_sha
+                    or commits[0].get("authority_live_after") is not True):
                 raise ValueError("gateway_receipt_mismatch")
             return RoutedResult(DeveloperReport("ready",repository,branch,result.commit_sha,
                 "Gateway recorded matching mutation response; independent verification pending.",

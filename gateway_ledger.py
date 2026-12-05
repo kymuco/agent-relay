@@ -231,19 +231,34 @@ class GatewayLedger:
 
 class GatewayRunner:
     """Trusted Host seam, not a public/model endpoint or autonomous scheduler."""
-    def __init__(self,ledger,adapter,facts_reader,*,submission_guard=None):
+    def __init__(self,ledger,adapter,facts_reader,*,submission_guard=None,refresh_facts=None):
         self.ledger,self.adapter,self.facts_reader=ledger,adapter,facts_reader
         self.submission_guard=submission_guard
+        self.refresh_facts=refresh_facts
+
+    def _reader(self):
+        # Obtain a new policy BEFORE entering ControlState / EventJournal.
+        # Never call a cross-journal policy reader while holding these locks.
+        try:
+            reader=self.refresh_facts() if self.refresh_facts is not None else self.facts_reader
+            return reader if callable(reader) else None
+        except Exception:
+            return None
 
     def run(self,grant,raw):
-        ticket=self.ledger.reserve(grant,raw,facts_reader=self.facts_reader)
+        reader=self._reader()
+        if reader is None:
+            return None
+        ticket=self.ledger.reserve(grant,raw,facts_reader=reader)
         if ticket is None:
             return None
         req=parse_request(raw)
         def permitted():
-            return self.ledger.permitted(ticket,grant,raw,facts_reader=self.facts_reader)
+            reader=self._reader()
+            return reader is not None and self.ledger.permitted(ticket,grant,raw,facts_reader=reader)
         def begin(s):
-            return self.ledger.begin_submission(ticket,grant,raw,s,facts_reader=self.facts_reader,
+            reader=self._reader()
+            return reader is not None and self.ledger.begin_submission(ticket,grant,raw,s,facts_reader=reader,
                 submission_guard=self.submission_guard)
         try:
             if req.operation=="read_file":

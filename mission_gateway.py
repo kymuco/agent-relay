@@ -27,10 +27,11 @@ class MissionBinding:
 
 
 class MissionGateway:
-    def __init__(self,store,ledger):
+    def __init__(self,store,ledger,*,local_guard=None):
         if store.journal is not ledger.journal:
             raise ValueError("gateway_journal_mismatch")
         self.store,self.ledger=store,ledger
+        self.local_guard=local_guard
         with closing(store.journal._connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
             store.journal._check_identity(db)
@@ -62,6 +63,11 @@ class MissionGateway:
                 or not valid_origin(origin) or origin.get("revision") is not None
                 or not origin.get("paths") or not m["created_at"]<=row[6]<=now<m["expires_at"]
                 or not matches(row[4],SHA_RE) or not matches(row[5],SHA_RE)):
+            return None
+        # The production guard checks the project-side consent inside this
+        # exact EventJournal transaction. It must not read the dynamic DB.
+        if self.local_guard is not None and (
+                not origin.get("dynamic") or self.local_guard(db,origin,policy,now) is not True):
             return None
         # Only the original grant, never an effective renewed lifetime.
         if db.execute("SELECT 1 FROM mission_renewals WHERE mission_id=?",(mid,)).fetchone():
@@ -155,11 +161,12 @@ class MissionGateway:
             and s.ref_node_id==result["ref_node_id"]
             and s.expected_head==binding.grant.base_sha)
 
-    def run(self,binding,raw,policy,adapter,*,enabled=False):
-        """One Host-selected operation. Never falls back to legacy Developer.
+    def run(self,binding,raw,policy,adapter,*,enabled=False,policy_reader=None):
+        """One Host-selected operation, with fresh local policy per gate.
 
-        Policy is a caller-owned snapshot, not a live distributed read. Do
-        not expose this seam as a model tool until SEC-02d/e runtime fencing.
+        The production route requires a policy reader. Static policy remains
+        only a compatibility seam for offline fixtures without local_guard.
+        No network or cross-journal policy acquisition inside ledger locks.
         """
         if enabled is not True or type(binding) is not MissionBinding:
             return None
@@ -167,7 +174,13 @@ class MissionGateway:
             req=parse_request(raw)
         except RequestRejected:
             return None
-        def facts(db,grant):
-            return self._facts(db,binding,grant,policy,req)
-        return GatewayRunner(self.ledger,adapter,facts,
+        if self.local_guard is not None and not callable(policy_reader):
+            return None
+        def reader():
+            current=policy_reader() if policy_reader is not None else policy
+            if (current is None or current.generation!=binding.grant.generation
+                    or current.execution_enabled is not True):
+                return None
+            return lambda db,grant:self._facts(db,binding,grant,current,req)
+        return GatewayRunner(self.ledger,adapter,None,refresh_facts=reader,
             submission_guard=lambda db,s:self._submission_guard(db,binding,s)).run(binding.grant,raw)

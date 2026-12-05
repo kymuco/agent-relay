@@ -576,3 +576,22 @@ Telegram dialogue, media or catch-up migration is included. Explicit Host
 commands remain separate. The same model-provider egress acknowledgement
 covers group context; this is not a private conversation or tool sandbox.
 All tests use simulated API responses. Legacy profiles are unchanged.
+
+
+### SEC-02e3a — per-gate local authority refresh
+
+The production developer loop supplies a fresh Host policy reader to each
+Gateway operation. GatewayRunner obtains a new snapshot before reservation,
+every permitted check (including preflight), durable submission and the
+last pre-POST check. Acquisition occurs outside ControlState/EventJournal
+locks; errors or missing snapshots deny admission. The production bridge
+also rechecks mapped project consent/activity/direction using the existing
+EventJournal transaction, with no dynamic DB access in that helper. Static
+policy remains an offline seam only when the local guard is absent. A
+matching commit received after observed revocation is a historical receipt,
+not a ready developer result. This does not make the dynamic replica and
+EventJournal one transaction: a concurrent dynamic change can race between
+snapshot acquisition and the next gate, and remote changes are visible only
+after observation. Targeted fresh remote route scans and their bounded
+freshness fence are the next slice; no claim of atomic remote revocation.
+No live GitHub mutations or model requests in the tests.

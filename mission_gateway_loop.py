@@ -193,7 +193,7 @@ class DeveloperLoop:
             return self._live(binding,policy_reader(),context,spend=spend)
         def operate(operation,**fields):
             return self.bridge.run(binding,self._request(binding,operation,**fields),
-                policy_reader(),adapter,enabled=True)
+                policy_reader(),adapter,enabled=True,policy_reader=policy_reader)
         def failure(result):
             return ("uncertain","mutation_unconfirmed") if (
                 type(result) is MutationResult and result.state=="uncertain") else ("blocked","operation_denied")
@@ -263,6 +263,8 @@ class DeveloperLoop:
                 result=operate("commit_files",edits=edits)
                 if type(result) is not MutationResult or result.state!="observed":
                     return finish(*failure(result))
+                if result.authority_live_after is not True or not live():
+                    return finish("commit_observed_after_revocation","historical_response_only",result)
                 return finish("commit_observed","matching_response_only",result)
             return finish("blocked","proposal_budget")
         except Exception:

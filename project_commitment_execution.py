@@ -78,39 +78,47 @@ def arm(direction,oid,accept_id,*,owner,policy,message_id):
         dict(objective_id=oid,accept_event_id=accept_id),apply)
 
 
+def allowed_in_transaction(db,direction,origin,policy,now):
+    """Project-side consent only; no dynamic DB or network I/O.
+
+    The caller owns the EventJournal transaction and identity check.
+    Used by Gateway inside its durable operation admission.
+    """
+    try:
+        from project_distributed_activity import permits
+        if not permits(db,origin,policy,now):
+            return False
+        v=_find(db,origin)
+        if v is None:
+            return True
+        if not _identity(v,origin) or not exists(db,"project_commitment_execution"):
+            return False
+        r=db.execute("SELECT body FROM project_commitment_execution WHERE objective_id=?",(v["objective_id"],)).fetchone()
+        if r is None:
+            return False
+        g=json.loads(r[0])
+        return (g["objective_id"]==v["objective_id"] and g["owner"]==v["owner"]
+            and g["generation"]==policy.generation and g["chat"]==policy.chat_id
+            and g["direction_sha256"]==v["direction_sha256"] and g["dynamic_sha256"]==v["dynamic_sha256"]
+            and g["commitment_id"]==v["commitment_id"]
+            and g["accept_event_id"]==origin["dynamic"]["accept_event_id"]
+            and g["created_at"]<=now<g["expires_at"]
+            and _direction_live(db,direction,v,policy,now))
+    except (ValueError,TypeError,KeyError):
+        return False
+
+
 def allowed(host,origin,policy):
     """Extra gate, including when Shared Direction is disabled."""
     missions=getattr(host,"missions",None)
     if missions is None:
         return False
     direction=getattr(host,"project_shared_direction",None)
-    try:
-        with closing(missions.journal._connect()) as db:
-            db.row_factory=None
-            db.execute("BEGIN")
-            missions.journal._check_identity(db)
-            from project_distributed_activity import permits
-            if not permits(db,origin,policy,int(missions.clock())):
-                return False
-            v=_find(db,origin)
-            if v is None:
-                return True
-            if not _identity(v,origin) or not exists(db,"project_commitment_execution"):
-                return False
-            r=db.execute("SELECT body FROM project_commitment_execution WHERE objective_id=?",(v["objective_id"],)).fetchone()
-            if r is None:
-                return False
-            g=json.loads(r[0])
-            now=int(missions.clock())
-            return (g["objective_id"]==v["objective_id"] and g["owner"]==v["owner"]
-                and g["generation"]==policy.generation and g["chat"]==policy.chat_id
-                and g["direction_sha256"]==v["direction_sha256"] and g["dynamic_sha256"]==v["dynamic_sha256"]
-                and g["commitment_id"]==v["commitment_id"]
-                and g["accept_event_id"]==origin["dynamic"]["accept_event_id"]
-                and g["created_at"]<=now<g["expires_at"]
-                and _direction_live(db,direction,v,policy,now))
-    except (ValueError,TypeError,KeyError):
-        return False
+    with closing(missions.journal._connect()) as db:
+        db.row_factory=None
+        db.execute("BEGIN")
+        missions.journal._check_identity(db)
+        return allowed_in_transaction(db,direction,origin,policy,int(missions.clock()))
 
 
 def reconcile(host,bridge):
