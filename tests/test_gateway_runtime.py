@@ -27,10 +27,18 @@ class GatewayRuntimeTests(TestCase):
         self.loop.run.return_value=LoopResult("stopped","model_stop",1)
         result=self.execute()
         self.assertEqual(result.report.status,"blocked")
+        self.assertEqual(result.reason,"model_stop")
+        self.assertIn("model_stop",result.report.summary)
         self.assertFalse(self.f.store.begin_worker_turn(self.f.mid,self.f.wid,self.f.policy))
         self.loop.run.assert_called_once()
         with self.assertRaisesRegex(ValueError,"gateway_binding_denied"):
             self.execute()
+
+    def test_sec02f6_unknown_loop_reason_never_exposes_provider_text(self):
+        self.loop.run.return_value=LoopResult("blocked","private provider data",1)
+        r=self.execute()
+        self.assertEqual(r.reason,"loop_result_unavailable")
+        self.assertNotIn("private provider data",r.report.summary)
 
     def test_unbacked_commit_cannot_enter_verification(self):
         self.loop.run.return_value=LoopResult("commit_observed","matching_response_only",1,"e"*40,"d"*40)
@@ -76,6 +84,18 @@ class GatewayWorkerRouteTests(TestCase):
         route.assert_called_once()
         self.host._background.run.assert_not_called()
         self.assertEqual(self.f.work.feedback_snapshot(self.f.wid)["status"],"failed")
+
+    def test_sec02f6_safe_reason_reaches_work_status_without_fallback(self):
+        result=RoutedResult(DeveloperReport("blocked","owner/repo","","","Gateway stopped"),
+                            reason="invalid_proposal")
+        with patch("agent_relay.remote_branch_absent",return_value=True), \\
+             patch("agent_relay.remote_default_base",return_value=("refs/heads/main","b"*40)), \\
+             patch("agent_relay.read_commit_identity",return_value={"sha":"b"*40,"tree":"c"*40}), \\
+             patch.object(GatewayRuntime,"execute",return_value=result):
+            self.run_worker()
+        self.host._background.run.assert_not_called()
+        snap=self.f.work.feedback_snapshot(self.f.wid)
+        self.assertEqual(snap["status"],"failed")
 
     def test_gateway_tree_mismatch_cannot_reach_lineage_or_ci(self):
         result=RoutedResult(DeveloperReport("ready","owner/repo",self.f.branch,"a"*40,"Gateway receipt",
