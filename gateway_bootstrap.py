@@ -1,0 +1,99 @@
+"""Explicit experimental CLI configuration; disabled by default.
+
+No secrets stored in Config or journal. Only explicit absolute credential
+files outside configured workspaces. Does not guarantee OS-level isolation
+from other local processes. Legacy CWA lanes remain a separate threat boundary.
+"""
+from pathlib import Path
+import re
+
+from urllib.request import build_opener,ProxyHandler
+from collaboration_transport import NoRedirect
+from gateway_model import ProposalTransport,valid_secret,ENDPOINTS
+from github_gateway_mutation import GitHubMutationAdapter
+from gateway_ledger import GatewayLedger
+from mission_gateway import MissionGateway
+from mission_gateway_loop import DeveloperLoop
+from gateway_runtime import GatewayRuntime
+
+
+def _projects(raw):
+    result={}
+    if not isinstance(raw,str) or not raw or len(raw)>2048:
+        raise ValueError("gateway_projects_required")
+    for item in raw.split(","):
+        alias,sep,num=item.strip().partition("=")
+        if (not sep or not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}",alias)
+                or not re.fullmatch(r"[1-9][0-9]{0,18}",num)
+                or int(num)>2**63-1 or alias in result):
+            raise ValueError("gateway_project_configuration")
+        result[alias]=int(num)
+    if not 1<=len(result)<=16 or len(set(result.values()))!=len(result):
+        raise ValueError("gateway_project_configuration")
+    return result
+
+
+def _secret(filename,roots):
+    try:
+        p=Path(filename)
+        if not filename or not p.is_absolute() or p.is_symlink() or not p.is_file():
+            raise ValueError("credential_path")
+        resolved=p.resolve(strict=True)
+        if any(resolved.is_relative_to(root) for root in roots):
+            raise ValueError("credential_in_workspace")
+        with resolved.open("rb") as stream:
+            raw=stream.read(515)
+        value=raw.decode("ascii").rstrip("\r\n")
+        if len(raw)>514 or not valid_secret(value):
+            raise ValueError("credential_invalid")
+        return resolved,value
+    except (OSError,ValueError,UnicodeError,TypeError):
+        raise ValueError("gateway_credential_unavailable") from None
+
+
+def factory_from_env(env,config):
+    mode=env.get("GATEWAY_MODE","off").strip().lower()
+    if mode=="off":
+        return None
+    if mode!="experimental":
+        raise ValueError("gateway_mode_invalid")
+    if env.get("GATEWAY_SOURCE_EGRESS_ACK")!="on" or env.get("GATEWAY_EXPERIMENTAL_ACK")!="on":
+        raise ValueError("gateway_explicit_ack_required")
+    if (not config.agent_profile or not config.work_enabled or config.work_executor!="github"
+            or not config.mission_execution_enabled or not config.mission_cognition_enabled
+            or config.action_mode!="execute" or not config.work_ci_verify):
+        raise ValueError("gateway_requires_named_github_mission_and_ci")
+    ids=_projects(env.get("GATEWAY_PROJECTS",""))
+    if not set(ids).issubset(config.action_auto_projects):
+        raise ValueError("gateway_project_not_authorized")
+    provider=env.get("GATEWAY_MODEL_PROVIDER","").strip()
+    model=env.get("GATEWAY_MODEL","").strip()
+    model_file=env.get("GATEWAY_MODEL_KEY_FILE","")
+    github_file=env.get("GATEWAY_GITHUB_TOKEN_FILE","")
+    if provider not in ENDPOINTS or not model or not model_file or not github_file:
+        raise ValueError("gateway_provider_configuration")
+
+    def build(host):
+        if host.missions is None or host.events is None or host.missions.journal is not host.events:
+            raise ValueError("gateway_journal_unavailable")
+        if not set(ids).issubset(set(host.work_projects)&set(host.work_repos)):
+            raise ValueError("gateway_project_not_configured")
+        selected={alias:(host.work_repos[alias],num) for alias,num in ids.items()}
+        if len({repo for repo,_ in selected.values()})!=len(selected):
+            raise ValueError("gateway_duplicate_repository")
+        # An unselected alias to a selected repository must not bypass routing.
+        if any(alias not in selected and repo.casefold() in {
+                name.casefold() for name,_ in selected.values()} for alias,repo in host.work_repos.items()):
+            raise ValueError("gateway_repository_alias_bypass")
+        roots=[Path(path).resolve() for path in host.work_projects.values()]
+        roots.append(Path(__file__).resolve().parent)
+        model_path,key=_secret(model_file,roots)
+        git_path,token=_secret(github_file,roots)
+        if model_path==git_path or key==token:
+            raise ValueError("gateway_separate_credentials_required")
+        proposer=ProposalTransport(provider,model,key)
+        adapter=GitHubMutationAdapter(token,opener=build_opener(ProxyHandler({}),NoRedirect()))
+        ledger=GatewayLedger(host.events,host.control)
+        bridge=MissionGateway(host.missions,ledger)
+        return GatewayRuntime(bridge,DeveloperLoop(bridge),adapter,proposer,selected)
+    return build

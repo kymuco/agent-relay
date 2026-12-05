@@ -489,3 +489,22 @@ initialization recovers operation and loop journals. No production provider,
 credentials or CLI activation yet; the injected proposer must be isolated
 separately. Other connector lanes are not covered. Policy snapshots refresh
 between operations but are not a cross-journal atomic fence.
+
+
+### SEC-02d3b — explicit model transport and bootstrap
+
+The CLI can construct GatewayRuntime via an explicit experimental mode.
+The default is off. A named profile, admitted GitHub mission execution,
+CI observation, exact project alias/numeric repository ID and two explicit
+acknowledgements are required. A duplicate alias to a selected repository
+is rejected at bootstrap. Two distinct credential files must be absolute
+and outside the configured workspaces and AgentRelay checkout. Secrets are
+not included in Config, prompts or journal. The proposal transport uses a
+fixed OpenAI or Groq Chat Completions endpoint, no tools, tool_choice=none,
+no redirects/proxies, bounded response size and completion budget, and no
+retry. Incomplete, tool-bearing or non-text results are rejected. OpenAI
+requests store=false; this is not a provider retention guarantee. The
+operator must explicitly acknowledge source egress. Provider behavior,
+credential scope, OS isolation and other CWA lanes remain external trust
+boundaries. Do not treat experimental activation as a system-wide safety
+claim. No live credentials or live API calls were used in these tests.

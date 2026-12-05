@@ -1,0 +1,125 @@
+"""Offline proposal HTTP and explicit bootstrap tests. No live credentials."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock
+import io
+import json
+
+from gateway_model import ProposalTransport,ENDPOINTS,MAX_PROMPT_BYTES
+from gateway_bootstrap import factory_from_env
+from gateway_runtime import GatewayRuntime
+from agent_events import EventJournal
+from agent_control import ControlState
+from mission_state import MissionStore
+
+
+class ModelTests(TestCase):
+    def response(self,**kw):
+        message=dict(role="assistant",content='{"action":"stop"}')
+        message.update(kw)
+        return dict(choices=[dict(index=0,finish_reason="stop",message=message)])
+
+    def transport(self,payload,provider="groq"):
+        opener=Mock()
+        opener.open.return_value=io.BytesIO(json.dumps(payload).encode())
+        return ProposalTransport(provider,"test-model","k"*32,opener=opener),opener
+
+    def test_fixed_endpoint_and_no_tool_definitions(self):
+        for provider in ENDPOINTS:
+            t,opener=self.transport(self.response(),provider)
+            self.assertEqual(t("prompt"),'{"action":"stop"}')
+            req=opener.open.call_args.args[0]
+            self.assertEqual(req.full_url,ENDPOINTS[provider])
+            body=json.loads(req.data)
+            self.assertEqual(body["tool_choice"],"none")
+            self.assertNotIn("tools",body)
+            self.assertNotIn("functions",body)
+            self.assertNotIn("k"*32,req.data.decode())
+            self.assertEqual(body["messages"],[dict(role="user",content="prompt")])
+            self.assertFalse(body["stream"])
+            if provider=="openai":
+                self.assertIs(body["store"],False)
+
+    def test_reject_nontext_incomplete_and_tool_results(self):
+        incomplete=self.response()
+        incomplete["choices"][0]["finish_reason"]="length"
+        for payload in (incomplete,self.response(tool_calls=[{"id":"x"}]),
+                self.response(executed_tools=[{"type":"search"}]),self.response(content=None),
+                self.response(refusal="no"),{"error":{"message":"private detail"}},{"choices":[]}):
+            t,opener=self.transport(payload)
+            with self.assertRaisesRegex(ValueError,"^gateway_model_response_unavailable$"):
+                t("prompt")
+            self.assertEqual(opener.open.call_count,1)
+
+    def test_network_error_no_retry_and_oversize_no_call(self):
+        t,opener=self.transport(self.response())
+        opener.open.side_effect=OSError("secret detail")
+        with self.assertRaisesRegex(ValueError,"^gateway_model_response_unavailable$"):
+            t("prompt")
+        self.assertEqual(opener.open.call_count,1)
+        with self.assertRaises(ValueError):
+            t("a"*(MAX_PROMPT_BYTES+1))
+        self.assertEqual(opener.open.call_count,1)
+
+    def test_arbitrary_endpoint_and_compound_disallowed(self):
+        for provider,model in (("https://evil.invalid","x"),("groq","groq/compound")):
+            with self.assertRaises(ValueError):
+                ProposalTransport(provider,model,"k"*32)
+
+
+class BootstrapTests(TestCase):
+    def setUp(self):
+        self.tmp=TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root=Path(self.tmp.name)
+        self.key=root/"model.key"
+        self.key.write_text("m"*32)
+        self.token=root/"github.key"
+        self.token.write_text("g"*32)
+        self.repo=root/"repo"
+        self.repo.mkdir()
+        self.config=SimpleNamespace(agent_profile="ragna",work_enabled=True,
+            work_executor="github",mission_execution_enabled=True,mission_cognition_enabled=True,
+            action_mode="execute",work_ci_verify=True,action_auto_projects=frozenset({"demo"}))
+        self.env=dict(GATEWAY_MODE="experimental",GATEWAY_EXPERIMENTAL_ACK="on",
+            GATEWAY_SOURCE_EGRESS_ACK="on",GATEWAY_PROJECTS="demo=55",GATEWAY_MODEL_PROVIDER="groq",
+            GATEWAY_MODEL="test-model",GATEWAY_MODEL_KEY_FILE=str(self.key),
+            GATEWAY_GITHUB_TOKEN_FILE=str(self.token))
+        journal=EventJournal(root/"events.sqlite3","bot-5")
+        self.host=SimpleNamespace(missions=MissionStore(journal),events=journal,
+            control=ControlState(str(root/"control.json")),
+            work_projects={"demo":self.repo},work_repos={"demo":"owner/repo"})
+
+    def test_default_off_and_explicit_acks(self):
+        self.assertIsNone(factory_from_env({},self.config))
+        for name in ("GATEWAY_SOURCE_EGRESS_ACK","GATEWAY_EXPERIMENTAL_ACK"):
+            with self.assertRaises(ValueError):
+                factory_from_env({**self.env,name:"off"},self.config)
+
+    def test_configured_runtime_no_network(self):
+        runtime=factory_from_env(self.env,self.config)(self.host)
+        self.assertIs(type(runtime),GatewayRuntime)
+        self.assertEqual(runtime.projects["demo"],("owner/repo",55))
+        self.assertFalse(runtime.selects("other"))
+
+    def test_invalid_alias_and_repository_alias_bypass(self):
+        with self.assertRaises(ValueError):
+            factory_from_env({**self.env,"GATEWAY_PROJECTS":"demo=55,demo=56"},self.config)
+        self.host.work_repos["other"]="OWNER/REPO"
+        with self.assertRaisesRegex(ValueError,"gateway_repository_alias_bypass"):
+            factory_from_env(self.env,self.config)(self.host)
+
+    def test_secrets_separate_and_outside_workspace(self):
+        with self.assertRaises(ValueError):
+            factory_from_env({**self.env,"GATEWAY_MODEL_KEY_FILE":str(self.token)},self.config)(self.host)
+        bad=self.repo/"secret"
+        bad.write_text("m"*32)
+        with self.assertRaises(ValueError):
+            factory_from_env({**self.env,"GATEWAY_MODEL_KEY_FILE":str(bad)},self.config)(self.host)
+
+    def test_no_ci_or_mission_execution_denied(self):
+        self.config.work_ci_verify=False
+        with self.assertRaises(ValueError):
+            factory_from_env(self.env,self.config)

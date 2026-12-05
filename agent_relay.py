@@ -6240,6 +6240,8 @@ def main() -> None:
         root = Path(__file__).resolve().parent
         os.chdir(root)
         config = Config.from_env()
+        from gateway_bootstrap import factory_from_env
+        gateway_factory = factory_from_env(os.environ, config)
         configure_logging(os.getenv('LOG_LEVEL', 'normal'),
                           profile_log_path(config.agent_profile, os.getenv('LOG_FILE', 'logs/agentrelay.log')), root=root)
         prepare_local_runtime(root)
@@ -6264,7 +6266,8 @@ def main() -> None:
                          coordinator_client=coordinator_client,
                          developer_client=developer_client,
                          image_client=image_client, mission_client=mission_client,
-                         collaboration_cwa_client=collaboration_cwa_client, intent_client=intent_client)
+                         collaboration_cwa_client=collaboration_cwa_client, intent_client=intent_client,
+                         gateway_factory=gateway_factory)
         app.serve()
     except KeyboardInterrupt:
         if app is None:
