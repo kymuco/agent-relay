@@ -4955,6 +4955,24 @@ class AgentRelay:
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
             LOG.warning('NA-07.4 cognition admission deferred or interrupted (%s)', type(exc).__name__)
 
+    def _mission_review_remote_context(self,mission,generation,event_id,*,recovery=False):
+        from gateway_isolation import isolated
+        from gateway_cognition import GatewayCognition
+        from mission_remote_acquisition import Acquisition
+        if not isolated(self):
+            return None
+        cognition=getattr(self,"_gateway_cognition",None)
+        route=getattr(self,"_gateway_runtime",None)
+        projects=self._remote_evidence_projects()
+        if (type(cognition) is not GatewayCognition or route is None
+                or cognition._transport is not route.propose
+                or getattr(self.mission_cognition,"stateless",None)!=cognition.mission_text
+                or projects.get(mission["project"],(None,None))[0]!=mission["repository"]):
+            return None
+        policy=self._mission_policy(generation)
+        return self.control.admit(generation,lambda:Acquisition(self.missions).review_context(
+            mission["mission_id"],event_id,policy,projects,recovery=recovery))
+
     def _run_mission_review(self, mission: dict, generation: int) -> None:
         decision = None
         event_id = mission['review']['event_id']
@@ -4966,7 +4984,10 @@ class AgentRelay:
                         and current['status'] == 'active'
                         and current.get('review', {}).get('state') == 'claimed'
                         and current['review']['event_id'] == event_id):
-                    decision = self.mission_cognition.turn(mission, review=True)
+                    remote=self._mission_review_remote_context(mission,generation,event_id)
+                    if self._run_permitted(generation):
+                        decision = (self.mission_cognition.turn(mission,review=True,remote_evidence=remote)
+                                    if remote is not None else self.mission_cognition.turn(mission,review=True))
         except Exception as exc:
             reason = failure_code(exc)
             LOG.warning('NA-07.5.4 review failed (%s)', reason)
@@ -4992,8 +5013,11 @@ class AgentRelay:
             return
         generation = self.control.generation()
         try:
+            from gateway_isolation import isolated
+            policy=self._mission_policy(generation)
+            projects=self._remote_evidence_projects() if isolated(self) else {}
             mission = self.control.admit(generation, lambda: self.missions.claim_review(
-                self._mission_policy(generation)))
+                policy,remote_projects=projects) if projects else self.missions.claim_review(policy))
             if mission is None:
                 return
             self._mission_thread = threading.Thread(target=self._run_mission_review,
@@ -5012,7 +5036,11 @@ class AgentRelay:
                 if (current and current['mission_id'] == mission['mission_id'] and current['status'] == 'active'
                         and any(r['phase'] == phase and r['event_id'] == event_id and r['state'] == 'claimed'
                                 for r in current.get('recoveries',[]))):
-                    decision = self.mission_cognition.turn(mission,review=(phase == 'review'))
+                    remote=(self._mission_review_remote_context(mission,generation,event_id,recovery=True)
+                            if phase=="review" else None)
+                    if self._run_permitted(generation):
+                        decision = (self.mission_cognition.turn(mission,review=True,remote_evidence=remote)
+                                    if remote is not None else self.mission_cognition.turn(mission,review=(phase == 'review')))
         except Exception as exc:
             reason = failure_code(exc)
             LOG.warning('NA-07.6.2.1 recovery failed (%s); no further attempt',reason)
