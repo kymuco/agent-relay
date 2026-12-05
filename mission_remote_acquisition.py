@@ -70,7 +70,7 @@ class Acquisition:
     def __init__(self,store):
         self.store=store
 
-    def _current(self,db,policy,now,projects):
+    def _current(self,db,policy,now,projects,*,review_state="ready"):
         self.store._refresh(db,policy,now)
         m=self.store._with_cognition(db,self.store._row(db.execute(
             "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
@@ -79,7 +79,7 @@ class Acquisition:
                 or m["generation"]!=policy.generation or m["chat_id"]!=policy.chat_id
                 or m["owner_user_id"] not in policy.owners
                 or policy.projects.get(m["project"])!=m["repository"]
-                or (m.get("review") or {}).get("state")!="ready"
+                or (m.get("review") or {}).get("state")!=review_state
                 or m.get("goal_evaluation") or m.get("renewal")
                 or m.get("execution_grant") is not True):
             return None
@@ -90,6 +90,43 @@ class Acquisition:
         if cp is None or projects.get(m["project"])!=(m["repository"],cp["repository_id"]):
             return None
         return cp
+
+    def review_context(self,mid,event_id,policy,projects,*,recovery=False):
+        """Private, exact-result projection for one claimed stateless review.
+
+        Returns no raw source on any identity or authority mismatch. This
+        deliberately never enters the general MissionStore projection.
+        """
+        unavailable=dict(state="unavailable",reason="remote_evidence_not_current",
+                         execution_authorized=False,semantic_certification=False)
+        with closing(self.store.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.store.journal._check_identity(db)
+            cp=self._current(db,policy,int(self.store.clock()),projects,
+                             review_state="failed" if recovery else "claimed")
+            if (not cp or cp["source_request"]["mission_id"]!=mid
+                    or cp["source_request"]["event_id"]!=event_id):
+                return unavailable
+            v=db.execute("SELECT state,event_id FROM mission_reviews WHERE mission_id=?",(mid,)).fetchone()
+            if v!=("failed" if recovery else "claimed",event_id):
+                return unavailable
+            if recovery and not db.execute("""SELECT 1 FROM mission_cognition_recovery
+                WHERE mission_id=? AND phase='review' AND event_id=? AND state='claimed'""",
+                (mid,event_id)).fetchone():
+                return unavailable
+            row=read(db,mid)
+            if not row or row["state"]!="observed" or row["request"]!=cp:
+                return unavailable
+            o=row["observation"]
+            return dict(state="observed",checkpoint_sha256=cp["checkpoint_sha256"],
+                observation_sha256=row["observation_sha256"],
+                commit_sha=cp["source_request"]["commit_sha"],
+                parent_sha=cp["source_request"]["parent_sha"],
+                tree_sha=cp["source_request"]["commit_tree"],
+                allowed_paths=cp["allowed_paths"],changed_paths=cp["changed_paths"],
+                source_files=o["source"]["files"],ci=o["ci"],
+                ci_evidence_kind=cp["ci_evidence_kind"],execution_authorized=False,
+                semantic_certification=False)
 
     def claim(self,policy,projects):
         with closing(self.store.journal._connect()) as db,db:
