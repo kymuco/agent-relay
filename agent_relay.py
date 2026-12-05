@@ -2463,15 +2463,57 @@ class AgentRelay:
             "reply_parameters":{"message_id":message["message_id"],"allow_sending_without_reply":True}})
         return True
 
-    def _colab_work_policy(self,request,thread,generation):
-        from collaboration_protocol import ProtocolError
+    def _colab_work_policy(self,request,thread,generation,*,dynamic_claim=None):
+        from collaboration_protocol import ProtocolError,encode
+        from gateway_isolation import isolated
+        from gateway_route_fence import route_required
         policy=self._mission_policy(generation)
+        repository=thread.rsplit("#",1)[0]
         if (self.missions is None or not policy.execution_enabled or self.config.action_mode!="execute"
                 or not self.config.mission_cognition_enabled or self.mission_cognition is None
                 or self.work is None or self.config.work_executor!="github"
-                or request.project not in self._test_evidence_projects()
-                or policy.projects.get(request.project)!=thread.rsplit("#",1)[0]
+                or policy.projects.get(request.project)!=repository
                 or request.max_decisions<2):
+            raise ProtocolError("native_mission_unavailable")
+        if isolated(self) or route_required(self,request.project,repository):
+            # SEC-02f4: only an already-reserved Dynamic Native origin may
+            # use remote CI in lieu of the legacy local-test admission gate.
+            # This is admission, not a test pass or completion certificate.
+            from gateway_runtime import GatewayRuntime
+            from gateway_cognition import GatewayCognition
+            from gateway_model import ProposalTransport
+            from collaboration_tasks import valid_origin
+            route=getattr(self,"_gateway_runtime",None)
+            cognition=getattr(self,"_gateway_cognition",None)
+            if (not isolated(self) or type(route) is not GatewayRuntime
+                    or route.bridge.store is not self.missions
+                    or type(route.propose) is not ProposalTransport
+                    or type(cognition) is not GatewayCognition
+                    or cognition._transport is not route.propose
+                    or getattr(self.mission_cognition,"stateless",None)!=cognition.mission_text):
+                raise ProtocolError("gateway_native_route_unavailable")
+            origin=dynamic_claim.get("origin") if isinstance(dynamic_claim,dict) else None
+            if (not valid_origin(origin) or not origin.get("dynamic")
+                    or not origin.get("paths")
+                    or origin.get("revision") is not None
+                    or encode(origin).decode("utf-8") not in policy.dynamic_origins
+                    or dynamic_claim.get("owner") not in policy.owners
+                    or dynamic_claim.get("owner")!=origin["dynamic"]["owner"]
+                    or dynamic_claim.get("repository")!=repository
+                    or origin["dynamic"]["repository"]!=repository
+                    or request.max_tasks!=1 or request.max_worker_turns!=1
+                    or request.max_decisions!=12):
+                raise ProtocolError("gateway_native_origin_denied")
+            selected=route.projects.get(request.project)
+            repository_id=dynamic_claim.get("repository_id")
+            if (type(repository_id) is not int or repository_id<=0
+                    or selected!=(repository,repository_id)
+                    or getattr(self,"_gateway_required_projects",{}).get(request.project)!=selected):
+                raise ProtocolError("gateway_native_repository_denied")
+            if getattr(self.config,"work_ci_verify",False) is not True:
+                raise ProtocolError("gateway_native_ci_required")
+            return
+        if request.project not in self._test_evidence_projects():
             raise ProtocolError("native_mission_unavailable")
 
     def _tick_colab_native_bridge(self,dialogues,generation):
