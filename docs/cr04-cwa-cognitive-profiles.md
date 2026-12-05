@@ -26,6 +26,13 @@ these reports are not independent proof of connector isolation.
   stop status. Missing or contradictory evidence fails closed; no fallback
   or resend in the adapter. The existing Host ledger still owns decision
   parsing, scope, budget, control admission and publication.
+- Live adapter probe: 3/3 temporary GPT-6.2 Instant turns passed stream
+  admission, but all three returned the literal presentation envelope
+  `<escape>{"action":"wait"}</escape>`. The native decision adapter removes
+  one exact outer escape envelope around an object after checking raw stream
+  equality. The provider response remains unchanged; the decision-facing
+  copy alone is decoded. No general JSON repair or change to protocol checks.
+  Live validation of this correction remains pending.
 - This is **stream-only evidence**, not canonical GET verification. The pinned
   CWA deliberately rejects verify_final_text for temporary turns. Tool-free
   server-side authority and absence of tools cannot be inferred from the model
