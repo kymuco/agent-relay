@@ -38,7 +38,7 @@ class NegotiationTests(unittest.TestCase):
     def permitted(self):
         return self.control.permits(self.gen)
 
-    def turn(self,n,decision,hook=None):
+    def turn(self,n,decision,hook=None,*,raw=False,cid=None):
         def send(prompt,**kw):
             self.calls+=1
             self.assertEqual(kw["purpose"],"collaboration.dynamic_negotiation")
@@ -46,8 +46,8 @@ class NegotiationTests(unittest.TestCase):
             if hook:
                 hook()
             d=decision(json.loads(prompt.split("Data JSON:\n",1)[1])) if callable(decision) else decision
-            return SimpleNamespace(text=json.dumps(d),
-                conversation=SimpleNamespace(conversation_id=f"fixture-{self.calls}"))
+            return SimpleNamespace(text=d if raw else json.dumps(d),
+                conversation=SimpleNamespace(conversation_id=cid or f"fixture-{self.calls}"))
         return run_turn(n,self.control,object(),send,generation=self.gen,owners=self.owners,permitted=self.permitted)
 
     def reserve(self,n):
@@ -119,6 +119,77 @@ class NegotiationTests(unittest.TestCase):
             db.execute("UPDATE dynamic_negotiation SET used=5")
         self.assertFalse(self.turn(self.a,self.offer()))
         self.assertEqual(self.calls,0)
+
+    def states(self,n):
+        with closing(n.ledger.connect()) as db:
+            return db.execute("SELECT trigger,state FROM dynamic_turns ORDER BY rowid").fetchall()
+
+    def test_sec02f8_format_recovery_accepts_once_after_two_paid_errors(self):
+        self.send_offer()
+        self.assertTrue(self.turn(self.b,"bad JSON",raw=True))
+        self.assertIsNone(self.reserve(self.b))
+        self.assertTrue(self.turn(self.b,{"action":"accept"}))
+        self.assertIsNone(self.reserve(self.b))
+        self.assertTrue(self.turn(self.b,self.decision("accept")))
+        p=self.reserve(self.b)
+        self.assertIsNotNone(p)
+        self.assertIsNone(self.reserve(self.b))
+        self.receive(self.b,p,102)
+        self.receive(self.a,p,102)
+        self.assertEqual(self.view(self.b)["commitments"][0]["state"],"accepted")
+        self.assertFalse(self.view(self.b)["execution_authorized"])
+        self.assertFalse(self.turn(self.b,{"action":"wait"}))
+        with closing(self.b.ledger.connect()) as db:
+            self.assertEqual(db.execute("SELECT used FROM dynamic_negotiation").fetchone(),(3,))
+            self.assertEqual(db.execute("SELECT count(*) FROM dynamic_outbox").fetchone(),(1,))
+        self.assertEqual([s for t,s in self.states(self.b) if t!="initial"],
+                         ["format_recoverable","format_recoverable","queued"])
+
+    def test_sec02f8_recovery_budget_exhausted_and_not_reset_by_restart(self):
+        for _ in range(3):
+            self.assertTrue(self.turn(self.a,"not json",raw=True))
+        self.a=self.node("ragna")
+        self.assertFalse(self.turn(self.a,self.offer()))
+        self.assertIsNone(self.reserve(self.a))
+        self.assertEqual([s for t,s in self.states(self.a)],["format_recoverable"]*3)
+        self.assertEqual(self.calls,3)
+
+    def test_sec02f8_invalid_route_and_duplicate_keys_are_terminal(self):
+        self.send_offer()
+        self.assertTrue(self.turn(self.b,self.decision("accept",number=1)))
+        self.assertFalse(self.turn(self.b,self.decision("accept")))
+        self.assertIsNone(self.reserve(self.b))
+        self.assertIn("format_failed",[s for _,s in self.states(self.b)])
+
+    def test_sec02f8_duplicate_keys_never_recover(self):
+        self.assertTrue(self.turn(self.a,'{"action":"wait","action":"wait"}',raw=True))
+        self.assertFalse(self.turn(self.a,self.offer()))
+        self.assertEqual(self.states(self.a),[("initial","format_failed")])
+
+    def test_sec02f8_failed_identity_cannot_be_reused(self):
+        self.assertTrue(self.turn(self.a,"bad JSON",raw=True,cid="same"))
+        self.assertTrue(self.turn(self.a,self.offer(),cid="same"))
+        self.assertIsNone(self.reserve(self.a))
+        self.assertFalse(self.turn(self.a,self.offer()))
+        self.assertEqual([s for _,s in self.states(self.a)],["format_recoverable","identity_failed"])
+
+    def test_sec02f8_revocation_during_recovery_prevents_event(self):
+        self.assertTrue(self.turn(self.a,"bad JSON",raw=True))
+        self.assertTrue(self.turn(self.a,self.offer(),hook=self.control.stop))
+        self.assertIsNone(self.reserve(self.a))
+        self.assertFalse(self.turn(self.a,self.offer()))
+
+    def test_sec02f8_wait_remains_terminal_for_current_trigger(self):
+        self.assertTrue(self.turn(self.a,"bad JSON",raw=True))
+        self.assertTrue(self.turn(self.a,{"action":"wait"}))
+        self.assertFalse(self.turn(self.a,self.offer()))
+        self.assertIsNone(self.reserve(self.a))
+
+    def test_sec02f8_legacy_failure_is_not_promoted(self):
+        q=self.a.claim(self.gen,self.owners)
+        self.a.fail(q,"format_failed")
+        self.a=self.node("ragna")
+        self.assertFalse(self.turn(self.a,self.offer()))
 
     def test_q01_offer_and_accept_in_existing_pr(self):
         self.send_offer()
