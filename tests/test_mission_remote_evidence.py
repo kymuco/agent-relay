@@ -1,0 +1,134 @@
+"""SEC-02f5a: controlled Host record fixtures; no actual network or writes."""
+from copy import deepcopy
+from unittest import TestCase
+from unittest.mock import patch
+from dataclasses import replace
+
+from capability_gateway import Grant
+from mission_continuation import digest
+from mission_gateway import MissionBinding
+from mission_regression import compare_trees
+from mission_source_evidence import git_blob,text_record
+from mission_remote_evidence import checkpoint,changed_paths,observe,valid_observation
+import test_mission_gateway as fixture
+
+
+class RemoteEvidenceTests(TestCase):
+    def setUp(self):
+        f=fixture.MissionGatewayTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        self.b=f.claim(enabled=True)
+        self.assertIsNotNone(self.b)
+        self.m=f.f.latest()
+        g=self.b.grant
+        self.final="e"*40
+        self.tree="d"*40
+        self.raw=b"def add(a,b):\n    return a+b\n"
+        self.old=git_blob(b"old\n")
+        self.blob=git_blob(self.raw)
+        self.m["task_ledger"]=[dict(work_status="completed")]
+        self.cp=dict(task_no=1,work_id=self.b.work_id,base_sha=g.base_sha,
+            parent_sha=g.base_sha,base_tree=self.b.base_tree,commit_sha=self.final,
+            commit_tree=self.tree,result_sha256="a"*64,event_id="1"*32)
+        def leaf(path,blob):
+            return dict(path=path,type="blob",mode="100644",sha=blob)
+        before={"a.py":leaf("a.py",self.old),"test_a.py":leaf("test_a.py","f"*40)}
+        after={**before,"a.py":leaf("a.py",self.blob)}
+        self.compare=compare_trees(before,after)
+        o=dict(head_state="matched_at_both_reads",head_before=self.final,head_after=self.final,
+               comparison=self.compare,required_artifacts=[])
+        self.m["project_snapshots"]=[dict(state="observed",request=self.cp,
+            observation=o,observation_sha256=digest(o))]
+        self.loop=dict(state="commit_observed",reason="matching_response_only",
+            execution_verified=False,commit_sha=self.final,tree_sha=self.tree)
+        def receipt(commit,tree):
+            return dict(commit_sha=commit,tree_sha=tree,ref_node_id="REF_fixture",
+                authority_live_after=True,reason="matching_mutation_response")
+        self.ops=[dict(request_id=str(n)*32,ordinal=n,operation=op,state="observed",result=r)
+            for n,op,r in [(1,"read_file",dict(files=[dict(path="a.py",blob_sha=self.old)])),
+                           (2,"create_branch",receipt(g.base_sha,self.b.base_tree)),
+                           (3,"commit_files",receipt(self.final,self.tree))]]
+        self.ci=dict(status="passed",commit_sha=self.final,run_ids=[12],run_count=1,
+                     observed_at="2026-12-05T13:08:00+00:00")
+        self.v=dict(state="observed",commit_sha=self.final,local=None,ci=self.ci,
+            result_sha256=self.cp["result_sha256"],plan=dict(route="cloud",admission="admitted"))
+        for target,value in [
+            ("snapshot_candidate",self.cp),
+            ("build_manifest",dict(consistency="consistent",coverage="observed",
+                                    manifest_sha256="b"*64,intent_sha256="c"*64)),
+            ("verification_history",[dict(observations=[self.v])])]:
+            p=patch("mission_remote_evidence."+target,return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def derive(self):
+        return checkpoint(self.m,self.b,self.loop,self.ops)
+
+    def test_bound_cloud_evidence_not_semantic_certification(self):
+        cp=self.derive()
+        self.assertIsNotNone(cp)
+        self.assertEqual(cp["allowed_paths"],["a.py"])
+        self.assertEqual(cp["source_request"]["paths"],[dict(path="a.py",git_blob_sha=self.blob)])
+        self.assertEqual(cp["ci"],self.ci)
+        self.assertEqual(cp["ci_evidence_kind"],"workflow_status_only")
+        self.assertFalse(cp["semantic_certification"])
+        self.assertFalse(cp["execution_authorized"])
+
+    def test_complete_delta_required_and_scope_exact(self):
+        self.assertIsNotNone(changed_paths(self.compare,("a.py",)))
+        self.assertIsNone(changed_paths(self.compare,("b.py",)))
+        bad=deepcopy(self.compare)
+        bad["groups"]["other"]["samples"]=[]
+        self.assertIsNone(changed_paths(bad,("a.py",)))
+        bad=deepcopy(self.compare)
+        bad["groups"]["other"]["samples"][0]["after"][1]="120000"
+        self.assertIsNone(changed_paths(bad,("a.py",)))
+
+    def test_unobserved_mutation_and_wrong_read_blob_deny(self):
+        self.ops[2]["state"]="uncertain"
+        self.assertIsNone(self.derive())
+        self.ops[2]["state"]="observed"
+        self.ops[0]["result"]["files"][0]["blob_sha"]="f"*40
+        self.assertIsNone(self.derive())
+
+    def test_ci_must_match_final_sha_and_be_cloud_only(self):
+        self.ci["commit_sha"]="f"*40
+        self.assertIsNone(self.derive())
+        self.ci["commit_sha"]=self.final
+        self.v["local"]={"status":"passed"}
+        self.assertIsNone(self.derive())
+
+    def test_wrong_tree_or_grant_denies(self):
+        self.loop["tree_sha"]="f"*40
+        self.assertIsNone(self.derive())
+        self.loop["tree_sha"]=self.tree
+        self.b=replace(self.b,grant=replace(self.b.grant,paths=("b.py",)))
+        self.assertIsNone(self.derive())
+
+    def test_no_read_without_explicit_enable_and_source_bytes_revalidated(self):
+        cp=self.derive()
+        self.assertIsNotNone(cp)
+        s=cp["source_request"]
+        o=dict(schema_version=1,request_sha256=digest(s),commit_sha=self.final,
+               total_bytes=len(self.raw),files=[text_record("a.py",self.blob,self.raw)])
+        with patch("mission_remote_evidence.observe_source",return_value=(o,"")) as read:
+            self.assertEqual(observe(cp,permitted=lambda:True),(None,"remote_evidence_not_admitted"))
+            read.assert_not_called()
+            obs,reason=observe(cp,permitted=lambda:True,enabled=True)
+            self.assertEqual(reason,"")
+            self.assertTrue(valid_observation(cp,obs))
+            obs["source"]["files"][0]["content"]+="x"
+            self.assertFalse(valid_observation(cp,obs))
+            o["files"][0]["content"]+="y"
+            self.assertEqual(observe(cp,permitted=lambda:True,enabled=True)[0],None)
+
+    def test_revocation_during_acquisition_withholds_observation(self):
+        cp=self.derive()
+        s=cp["source_request"]
+        o=dict(schema_version=1,request_sha256=digest(s),commit_sha=self.final,
+               total_bytes=len(self.raw),files=[text_record("a.py",self.blob,self.raw)])
+        states=iter([True,False])
+        with patch("mission_remote_evidence.observe_source",return_value=(o,"")):
+            self.assertEqual(observe(cp,permitted=lambda:next(states),enabled=True),
+                             (None,"remote_evidence_unconfirmed"))
