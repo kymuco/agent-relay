@@ -1066,6 +1066,8 @@ class AgentRelay:
             self.missions.recover_verification_attempts()
             self.missions.recover_regression()
             self.missions.recover_snapshot()
+            from mission_remote_acquisition import Acquisition
+            Acquisition(self.missions).recover()
             self.missions.recover_source_evidence()
             self.missions.recover_scope_evidence()
             self.missions.recover_test_evidence()
@@ -3075,6 +3077,9 @@ class AgentRelay:
                 reply=self._start_source_evidence(mid,sender['id'],message['message_id'],generation,recovery=verb=='source-recover')
             elif verb == 'source-evidence' and not argument:
                 reply=source_evidence_status(self.missions.latest(self._mission_policy()))
+            elif verb == 'remote-evidence' and not argument:
+                from mission_remote_acquisition import status as remote_status
+                reply=remote_status(self.missions.latest(self._mission_policy()))
             elif verb == 'snapshot' and not argument:
                 reply=snapshot_status(self.missions.latest(self._mission_policy()))
             elif verb == 'verification':
@@ -3278,7 +3283,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete / start-autonomous-evidence (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · goal-diagnostics · semantic-repair · evaluate-goal · retry-goal <mission_id> · post-retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · source-acquire <mission_id> · source-recover <mission_id> · source-evidence · scope-acquire <mission_id> · scope-evidence [page] · auto-evidence · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete / start-autonomous-evidence (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · goal-diagnostics · semantic-repair · evaluate-goal · retry-goal <mission_id> · post-retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · remote-evidence · source-acquire <mission_id> · source-recover <mission_id> · source-evidence · scope-acquire <mission_id> · scope-evidence [page] · auto-evidence · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -5833,6 +5838,84 @@ class AgentRelay:
                 finally:
                     self._native_worker_lock.release()
 
+    def _remote_evidence_projects(self):
+        from gateway_isolation import isolated
+        from gateway_runtime import GatewayRuntime
+        route=getattr(self,"_gateway_runtime",None)
+        if (not isolated(self) or type(route) is not GatewayRuntime
+                or route.bridge.store is not self.missions
+                or not getattr(self.config,"work_ci_verify",False)):
+            return {}
+        required=getattr(self,"_gateway_required_projects",{})
+        return {p:value for p,value in route.projects.items()
+                if required.get(p)==value and p in self.artifact_projects}
+
+    def _run_remote_evidence(self,cp,generation):
+        from mission_remote_acquisition import Acquisition
+        from mission_remote_evidence import observe
+        lane=Acquisition(self.missions)
+        observation,reason=None,"unexpected_error"
+        def permitted():
+            if self._shutdown.is_set() or not self._run_permitted(generation):
+                return False
+            policy=self._mission_policy(generation)
+            projects=self._remote_evidence_projects()
+            return self.control.admit(generation,lambda:lane.live(cp,policy,projects)) is True
+        try:
+            observation,reason=observe(cp,permitted=permitted,enabled=True)
+        except Exception as exc:
+            LOG.warning("Remote evidence unavailable (%s)",type(exc).__name__)
+        finally:
+            try:
+                allowed=permitted()
+                policy=self._mission_policy(generation)
+                projects=self._remote_evidence_projects()
+                saved=self.control.admit(generation,lambda:lane.finish(cp,policy,projects,
+                    observation=observation,reason=reason,permitted=allowed))
+                if saved is not True:
+                    lane.finish(cp,self._mission_policy(),{},permitted=False)
+                else:
+                    LOG.info("SEC-02f5b · remote evidence attempt recorded")
+            except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+                LOG.warning("Remote evidence result not recorded (%s); no replay",type(exc).__name__)
+            finally:
+                self._native_worker_lock.release()
+
+    def _tick_remote_evidence(self):
+        if (self.missions is None or self.work is None or self.mission_cognition is None
+                or not self.config.mission_execution_enabled or self.config.action_mode!="execute"
+                or self.config.work_executor!="github" or self._shutdown.is_set() or self.control.paused):
+            return
+        projects=self._remote_evidence_projects()
+        if not projects or (self._mission_thread is not None and self._mission_thread.is_alive()):
+            return
+        if not self._native_worker_lock.acquire(blocking=False):
+            return
+        from mission_remote_acquisition import Acquisition
+        lane=Acquisition(self.missions)
+        launched=False
+        cp=None
+        generation=self.control.generation()
+        try:
+            if self.work.admission_snapshot().get("status") in ("queued","running"):
+                return
+            policy=self._mission_policy(generation)
+            cp=self.control.admit(generation,lambda:lane.claim(policy,projects))
+            if cp is None:
+                return
+            self._start_managed_thread(threading.Thread(target=self._run_remote_evidence,
+                args=(cp,generation),daemon=True,name="AgentRelayRemoteEvidence"))
+            launched=True
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            LOG.warning("Remote evidence deferred (%s)",type(exc).__name__)
+        finally:
+            if not launched:
+                try:
+                    if cp is not None:
+                        lane.finish(cp,self._mission_policy(),{},permitted=False)
+                finally:
+                    self._native_worker_lock.release()
+
     def _tick_accumulated_review(self) -> None:
         if (self.missions is None or self.mission_cognition is None
                 or not self.config.mission_execution_enabled or self._shutdown.is_set() or self.control.paused):
@@ -6270,6 +6353,7 @@ class AgentRelay:
                 self._tick_mission_dispatch()
                 self._tick_regression()
                 self._tick_snapshot()
+                self._tick_remote_evidence()
                 self._tick_mission_review()
                 self._tick_mission_recovery()
                 self._tick_continuation_preview()
