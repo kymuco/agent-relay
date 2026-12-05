@@ -1,0 +1,174 @@
+"""SEC-02f5d2: durable, one-shot remote goal assessment, not completion.
+
+All state changes use the existing identity-checked MissionStore journal.
+The Host holds ControlState admission around claims and final persistence,
+but never around model I/O. No automatic retry, refund, local execution,
+new developer task, merge or formal finish.
+"""
+from contextlib import closing
+
+from collaboration_protocol import encode, decode
+from mission_continuation import digest
+from mission_goal_evaluation import GoalEvaluationError
+from mission_remote_goal import SCHEMA, candidate, parse, prompt
+
+FAILURES=frozenset(("transport_failed","turn_failed","contract_unavailable",
+    "format_length","format_json","format_fields","contract_mismatch",
+    "criterion_coverage","criterion_fields","criterion_identity",
+    "criterion_status","criterion_reason","evidence_identity",
+    "observed_evidence_required","remote_evidence_required"))
+
+
+def initialize(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS mission_remote_goal_attempts(
+        mission_id TEXT PRIMARY KEY, request BLOB NOT NULL, request_sha256 TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('claimed','observed','failed','discarded','interrupted')),
+        claimed_at INTEGER NOT NULL, ended_at INTEGER, reason TEXT,
+        evaluation BLOB, evaluation_sha256 TEXT)""")
+
+
+def read(db,mid):
+    row=db.execute("""SELECT request,request_sha256,state,claimed_at,ended_at,reason,
+        evaluation,evaluation_sha256 FROM mission_remote_goal_attempts WHERE mission_id=?""",(mid,)).fetchone()
+    if row is None:
+        return None
+    raw,checksum,state,claimed,ended,reason,body,result_digest=row
+    req=decode(raw)
+    result=decode(body) if body is not None else None
+    if (digest(req)!=checksum or req["schema"]!=SCHEMA or req["mission_id"]!=mid
+            or req["execution_authorized"] is not False or req["formal_finish_authorized"] is not False
+            or type(req["used_decisions_before"]) is not int or type(req["max_decisions"]) is not int
+            or not 0<=req["used_decisions_before"]<req["max_decisions"]
+            or type(claimed) is not int or (state=="claimed")!=(ended is None)
+            or (ended is not None and (type(ended) is not int or ended<claimed))
+            or (state=="observed")!=(result is not None)
+            or (result is None and result_digest is not None)):
+        raise ValueError("remote goal journal identity mismatch")
+    if result is not None:
+        if (digest(result)!=result_digest
+                or result["evaluation_sha256"]!=digest({k:v for k,v in result.items() if k!="evaluation_sha256"})
+                or any(result[k]!=req[k] for k in ("mission_id","manifest_sha256","contract_sha256"))
+                or result["assessment_only"] is not True or result["execution_authorized"] is not False
+                or result["formal_finish_authorized"] is not False):
+            raise ValueError("remote goal assessment identity mismatch")
+    return dict(request=req,request_sha256=checksum,state=state,claimed_at=claimed,
+        ended_at=ended,reason=reason,evaluation=result,evaluation_sha256=result_digest)
+
+
+def summary(db,mid):
+    row=read(db,mid)
+    if row is None:
+        return None
+    req=row["request"]
+    result=row["evaluation"]
+    # Raw source, model text and free-form reasons never enter generic
+    # mission projections or public status. Full normalized assessment
+    # remains in the owner Host journal.
+    return dict(state=row["state"],reason=row["reason"],request_sha256=row["request_sha256"],
+        contract_sha256=req["contract_sha256"],commit_sha=req["head_sha"],
+        evaluation_sha256=row["evaluation_sha256"],
+        criteria=[dict(criterion_id=x["criterion_id"],status=x["status"])
+                  for x in result["criteria"]] if result else [],
+        decision_debits=1,execution_authorized=False,formal_finish_authorized=False)
+
+
+def status(m):
+    row=(m or {}).get("remote_goal")
+    if not row:
+        return "Remote Goal Evaluation · not_started"
+    lines=["Remote Goal Evaluation · "+row["state"],
+        "Commit: "+row["commit_sha"],"Contract: "+row["contract_sha256"],
+        "Evaluation: "+(row["evaluation_sha256"] or "-"),
+        "Reason: "+(row["reason"] or "-"),"Decision debits: 1"]
+    lines.extend(x["criterion_id"]+" · "+x["status"] for x in row["criteria"])
+    lines.append("Assessment only; no completion, execution, merge or semantic certification.")
+    return "\n".join(lines)
+
+
+class RemoteGoal:
+    def __init__(self,store):
+        self.store=store
+
+    def _mission(self,db,policy,now):
+        self.store._refresh(db,policy,now)
+        return self.store._with_cognition(db,self.store._row(db.execute(
+            "SELECT grant_body,status,ended_at,end_reason FROM missions WHERE status='active'").fetchone()))
+
+    def claim(self,policy,projects):
+        with closing(self.store.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.store.journal._check_identity(db)
+            now=int(self.store.clock())
+            m=self._mission(db,policy,now)
+            if not m or read(db,m["mission_id"]) is not None:
+                return None
+            eligible=candidate(db,m,policy,projects,now)
+            if eligible is None:
+                return None
+            req,_=eligible
+            if db.execute("""INSERT OR IGNORE INTO mission_remote_goal_attempts
+                (mission_id,request,request_sha256,state,claimed_at)
+                VALUES (?,?,?,'claimed',?)""",(req["mission_id"],encode(req),digest(req),now)).rowcount!=1:
+                return None
+            return req
+
+    def _current(self,db,req,policy,projects,now):
+        row=read(db,req["mission_id"])
+        if not row or row["state"]!="claimed" or row["request"]!=req:
+            return None
+        m=self._mission(db,policy,now)
+        if (not m or m["mission_id"]!=req["mission_id"]
+                or m["used_decisions"]!=req["used_decisions_before"]+1
+                or (m.get("remote_goal") or {}).get("request_sha256")!=digest(req)):
+            return None
+        # The sole paid claim changes only this budget/projection. Rebuild
+        # the exact preclaim contract, including all evidence identities.
+        basis={k:v for k,v in m.items() if k!="remote_goal"}
+        basis["used_decisions"]-=1
+        current=candidate(db,basis,policy,projects,now)
+        if current is None or current[0]!=req:
+            return None
+        return basis,current[1]
+
+    def prompt_for(self,req,policy,projects):
+        """Private read under admission immediately before stateless I/O."""
+        with closing(self.store.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.store.journal._check_identity(db)
+            live=self._current(db,req,policy,projects,int(self.store.clock()))
+            if live is None:
+                return None
+            return prompt(*live)
+
+    def finish(self,req,policy,projects,*,text=None,reason="turn_failed",permitted=False):
+        with closing(self.store.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.store.journal._check_identity(db)
+            now=int(self.store.clock())
+            row=read(db,req["mission_id"])
+            if not row or row["state"]!="claimed" or row["request"]!=req:
+                return False
+            live=self._current(db,req,policy,projects,now) if permitted is True else None
+            result=None
+            if live is None:
+                state,reason="discarded","grant_or_checkpoint_changed"
+            elif text is None:
+                state,reason="failed",reason if reason in FAILURES else "turn_failed"
+            else:
+                try:
+                    result=parse(text,live[1])
+                    state,reason="observed",None
+                except GoalEvaluationError as exc:
+                    state,reason="failed",str(exc) if str(exc) in FAILURES else "turn_failed"
+            return db.execute("""UPDATE mission_remote_goal_attempts SET state=?,ended_at=?,reason=?,
+                evaluation=?,evaluation_sha256=? WHERE mission_id=? AND state='claimed'""",
+                (state,now,reason,encode(result) if result is not None else None,
+                 digest(result) if result is not None else None,req["mission_id"])).rowcount==1
+
+    def recover(self):
+        with closing(self.store.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            self.store.journal._check_identity(db)
+            return db.execute("""UPDATE mission_remote_goal_attempts SET state='interrupted',
+                reason='restart_after_claim',ended_at=? WHERE state='claimed'""",
+                (int(self.store.clock()),)).rowcount
