@@ -20,6 +20,7 @@ from mission_gateway import MissionBinding
 
 MAX_PROPOSALS=10
 MAX_FORMAT_RECOVERIES=2
+MAX_READ_CACHE_HITS=2
 RECOVERABLE_FORMAT_ERRORS=frozenset({"proposal_json","proposal_shape"})
 MAX_CONTEXT_BYTES=196608
 
@@ -53,7 +54,7 @@ def proposal(raw,*,allowed_paths=None):
             if not path_valid(v["path"]):
                 raise ProposalRejected("proposal_path_denied")
             if allowed_paths is not None and v["path"] not in allowed_paths:
-                raise ProposalRejected("read_scope_or_repeat")
+                raise ProposalRejected("read_scope_denied")
         if action=="commit_files" and "edits" in v:
             edits=v["edits"]
             if type(edits) is not list:
@@ -108,6 +109,7 @@ class LoopResult:
     execution_verified: bool = False
     format_failures: int = 0
     last_proposal_error: str | None = None
+    read_cache_hits: int = 0
 
 
 class DeveloperLoop:
@@ -232,11 +234,14 @@ class DeveloperLoop:
         format_failures=0
         last_proposal_error=None
         repair=None
+        cache_notice=False
+        read_cache_hits=0
         observations={}
         def finish(state,reason,receipt=None):
             return self._finish(binding,LoopResult(state,reason,used,
                 receipt.commit_sha if receipt else None,receipt.tree_sha if receipt else None,
-                format_failures=format_failures,last_proposal_error=last_proposal_error))
+                format_failures=format_failures,last_proposal_error=last_proposal_error,
+                read_cache_hits=read_cache_hits))
         def live(spend=False):
             return self._live(binding,policy_reader(),context,spend=spend)
         def operate(operation,**fields):
@@ -250,6 +255,10 @@ class DeveloperLoop:
                 data=dict(**context,observations=list(observations.values()),
                     remaining_proposals=MAX_PROPOSALS-used,
                     authority="proposal_only; no tool or execution authority")
+                if cache_notice:
+                    data["observation_reuse"]=dict(reason="read_cache_hit",
+                        remaining_reuses=MAX_READ_CACHE_HITS-read_cache_hits,
+                        instruction="Use the verified observations already supplied. Do not request them again; propose the edit or stop.")
                 if repair is not None:
                     data["format_recovery"]=dict(reason=repair,
                         remaining_recoveries=MAX_FORMAT_RECOVERIES-format_failures,
@@ -267,6 +276,7 @@ class DeveloperLoop:
                     '{"action":"commit_files","edits":[{"path":"...","mode":"replace","text":"..."}]}; '
                     'Use mode "create" only for absent files. '
                     '{"action":"stop"}. Read an existing file before replacing it; create only absent files. '
+                    "Observations already contain verified file text from the pinned base. Use those observations directly; do not read the same path again. "
                     "Host validates and executes; no repository, SHA, grant, URL or command fields. Data JSON:\n"
                     +raw.decode("utf-8"))
                 if not live():
@@ -282,16 +292,26 @@ class DeveloperLoop:
                             # The next iteration must pass the same durable live/spend gate.
                             repair=last_proposal_error
                             continue
-                    if last_proposal_error in ("read_scope_or_repeat","edit_scope_or_missing_read"):
+                    if last_proposal_error in ("read_scope_denied","edit_scope_or_missing_read"):
                         return finish("blocked",last_proposal_error)
                     return finish("blocked","invalid_proposal")
                 repair=None
+                cache_notice=False
                 if v["action"]=="stop":
                     return finish("stopped","model_stop")
                 if v["action"]=="read_file":
                     path=v["path"]
-                    if path not in binding.grant.paths or path in observations:
-                        return finish("blocked","read_scope_or_repeat")
+                    if path not in binding.grant.paths:
+                        return finish("blocked","read_scope_denied")
+                    if path in observations:
+                        # Same immutable base, same binding, same in-memory observation.
+                        # No operation reservation or transport; this turn was already
+                        # charged and checked. The next disclosure requires live(spend=True).
+                        if read_cache_hits>=MAX_READ_CACHE_HITS:
+                            return finish("blocked","read_repeat_budget")
+                        read_cache_hits+=1
+                        cache_notice=True
+                        continue
                     result=operate("read_file",path=path)
                     if (type(result) is not Preflight or result.execution_authorized is not False
                             or len(result.files)!=1):
