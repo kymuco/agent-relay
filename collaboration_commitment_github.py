@@ -93,14 +93,19 @@ class GitHubNegotiation:
                     f" · turns {used}/{limit} · queued {counts.get('queued',0)} · prepared {prepared}"
                     f" · uncertain {counts.get('claimed',0)-prepared}")
                 last=db.execute("""SELECT trigger,state FROM dynamic_turns WHERE objective_id=?
-                    ORDER BY rowid DESC LIMIT 1""",(oid,)).fetchone()
+                    AND state!='coalesced' ORDER BY rowid DESC LIMIT 1""",(oid,)).fetchone()
                 if last:
-                    safe_states={"claimed","interrupted","waiting","queued","coalesced","format_recoverable",
+                    safe_states={"claimed","interrupted","waiting","queued","format_recoverable",
                                  "format_failed","transport_failed","discarded","identity_failed"}
                     state=last[1] if last[1] in safe_states else "unknown"
                     attempt=re.fullmatch(r"format-recovery:[0-9a-f]{32}:([12])",last[0])
-                    lines.append("Cognition · "+state+
-                        (f" · format recovery {attempt[1]}/2" if attempt else ""))
+                    recovery=int(attempt[1]) if attempt else 0
+                    detail=""
+                    if attempt or state=="format_recoverable":
+                        detail=f" · format recovery {recovery}/2"
+                        if state=="format_recoverable" and (recovery==2 or used>=limit):
+                            detail+=" · budget exhausted"
+                    lines.append("Cognition · "+state+detail)
                 attention=db.execute("SELECT last_slot,selected_at,visits FROM dynamic_attention WHERE objective_id=?",(oid,)).fetchone()
                 if attention:
                     lines.append(f"Attention · slot {attention[0]} · selected {attention[2]} times · at {attention[1]}")
