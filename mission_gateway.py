@@ -1,0 +1,158 @@
+"""SEC-02d1: bind a single existing shared native worker turn to Gateway.
+
+Trusted Host-only integration seam. No automatic route selection, CWA calls,
+credential provisioning, model endpoint or new mission grant. The caller
+must supply an enabled route and fresh local policy snapshot; production
+wiring and cross-journal freshness fencing are follow-up work.
+"""
+from contextlib import closing
+from dataclasses import asdict, dataclass
+import json
+
+from capability_gateway import Grant,Facts,parse_request,RequestRejected
+from collaboration_protocol import encode,manifest_digest,matches,ID_RE,SHA_RE
+from collaboration_tasks import valid_origin
+from gateway_ledger import GatewayRunner
+from mission_authority import permits_worker
+
+MAX_OPERATIONS=12
+
+
+@dataclass(frozen=True)
+class MissionBinding:
+    mission_id: str
+    work_id: int
+    grant: Grant
+    base_tree: str
+
+
+class MissionGateway:
+    def __init__(self,store,ledger):
+        if store.journal is not ledger.journal:
+            raise ValueError("gateway_journal_mismatch")
+        self.store,self.ledger=store,ledger
+        with closing(store.journal._connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            store.journal._check_identity(db)
+            db.execute("""CREATE TABLE IF NOT EXISTS mission_gateway_bindings(
+                mission_id TEXT PRIMARY KEY,work_id INTEGER NOT NULL UNIQUE,
+                body BLOB NOT NULL)""")
+
+    def _derive(self,db,mid,wid,repository_id,policy,state):
+        now=int(self.store.clock())
+        self.store._refresh(db,policy,now)
+        row=db.execute("""SELECT m.grant_body,d.branch,d.proposal_sha256,
+                b.base_ref,b.base_sha,b.base_tree,b.pinned_at
+            FROM missions m JOIN mission_dispatch d ON d.mission_id=m.mission_id
+            JOIN mission_worker_turns t ON t.mission_id=m.mission_id AND t.turn_no=1
+            JOIN mission_base b ON b.mission_id=m.mission_id AND b.work_id=d.work_id
+            JOIN mission_integration i ON i.mission_id=m.mission_id
+            WHERE m.mission_id=? AND m.status='active' AND d.work_id=?
+                AND d.state='bound' AND t.state=? AND i.state='reserved'
+                AND i.branch=d.branch AND i.head_sha IS NULL""",(mid,wid,state)).fetchone()
+        if not row or policy.execution_enabled is not True:
+            return None
+        m=json.loads(row[0])
+        origin=m.get("shared_origin")
+        if (not permits_worker(m,1) or "worker_authority" not in m
+                or m.get("base_required") is not True or m.get("integration_branch")!=row[1]
+                or m.get("mission_id")!=mid or m.get("agent_id")!=self.store.journal.agent_id
+                or m.get("max_tasks")!=1 or m.get("max_worker_turns")!=1
+                or m.get("agency_origin") is not None
+                or not valid_origin(origin) or origin.get("revision") is not None
+                or not origin.get("paths") or not m["created_at"]<=row[6]<=now<m["expires_at"]
+                or not matches(row[4],SHA_RE) or not matches(row[5],SHA_RE)):
+            return None
+        # Only the original grant, never an effective renewed lifetime.
+        if db.execute("SELECT 1 FROM mission_renewals WHERE mission_id=?",(mid,)).fetchone():
+            return None
+        source=manifest_digest(dict(mission=m,work_id=wid,proposal_sha256=row[2],
+            base_ref=row[3],base_sha=row[4],base_tree=row[5],pinned_at=row[6]))
+        g=Grant(mid,source,m["agent_id"],m["owner_user_id"],m["chat_id"],m["generation"],
+            m["repository"],repository_id,row[1],row[4],tuple(origin["paths"]),
+            ("read_file","create_branch","commit_files"),m["created_at"],m["expires_at"],MAX_OPERATIONS)
+        return MissionBinding(mid,wid,g,row[5]) if g.valid() else None
+
+    @staticmethod
+    def _body(binding):
+        return encode(asdict(binding))
+
+    def claim(self,mid,wid,repository_id,policy,*,enabled=False):
+        """Consume the EXISTING reserved first worker turn exactly once."""
+        if (enabled is not True or not matches(mid,ID_RE)
+                or type(wid) is not int or wid<=0
+                or type(repository_id) is not int or repository_id<=0):
+            return None
+        def reserve():
+            with closing(self.store.journal._connect()) as db,db:
+                db.execute("BEGIN IMMEDIATE")
+                self.store.journal._check_identity(db)
+                binding=self._derive(db,mid,wid,repository_id,policy,"reserved")
+                if binding is None or db.execute(
+                    "SELECT 1 FROM mission_gateway_bindings WHERE mission_id=? OR work_id=?",(mid,wid)).fetchone():
+                    return None
+                if db.execute("""UPDATE mission_worker_turns SET state='invocation_started'
+                    WHERE mission_id=? AND turn_no=1 AND state='reserved'""",(mid,)).rowcount!=1:
+                    return None
+                db.execute("INSERT INTO mission_gateway_bindings VALUES (?,?,?)",
+                    (mid,wid,self._body(binding)))
+                return binding
+        return self.ledger.control.admit(policy.generation,reserve)
+
+    def _facts(self,db,binding,grant,policy,req):
+        if grant!=binding.grant:
+            return None
+        row=db.execute("SELECT body FROM mission_gateway_bindings WHERE mission_id=? AND work_id=?",
+            (binding.mission_id,binding.work_id)).fetchone()
+        if row!=(self._body(binding),):
+            return None
+        current=self._derive(db,binding.mission_id,binding.work_id,grant.repository_id,
+            policy,"invocation_started")
+        if current!=binding:
+            return None
+        # One branch creation and one direct-child commit fit the existing
+        # first-task lineage contract. No additional worker iterations.
+        history=db.execute("""SELECT operation,state,result FROM gateway_operations
+            WHERE authority_id=? AND operation IN ('create_branch','commit_files') AND state='observed'
+            ORDER BY ordinal""",(grant.authority_id,)).fetchall()
+        created=None
+        committed=None
+        for op,_,raw in history:
+            if not raw:
+                return None
+            from collaboration_protocol import decode
+            v=decode(raw)
+            if op=="create_branch":
+                if created is not None or committed is not None or v.get("commit_sha")!=grant.base_sha or v.get("tree_sha")!=binding.base_tree:
+                    return None
+                created=v
+            else:
+                if created is None or committed is not None or not matches(v.get("commit_sha"),SHA_RE):
+                    return None
+                committed=v
+        if req.operation=="create_branch":
+            if created is not None or committed is not None:
+                return None
+        elif req.operation=="commit_files":
+            if created is None or committed is not None or req.expected_sha!=grant.base_sha:
+                return None
+        elif req.expected_sha not in (grant.base_sha,(committed or {}).get("commit_sha")):
+            return None
+        return Facts(True,grant.generation,grant.owner,grant.chat,grant.agent_id,
+            int(self.store.clock()),grant.repository_id,False,None,0)
+
+    def run(self,binding,raw,policy,adapter,*,enabled=False):
+        """One Host-selected operation. Never falls back to legacy Developer.
+
+        Policy is a caller-owned snapshot, not a live distributed read. Do
+        not expose this seam as a model tool until SEC-02d/e runtime fencing.
+        """
+        if enabled is not True or type(binding) is not MissionBinding:
+            return None
+        try:
+            req=parse_request(raw)
+        except RequestRejected:
+            return None
+        def facts(db,grant):
+            return self._facts(db,binding,grant,policy,req)
+        return GatewayRunner(self.ledger,adapter,facts).run(binding.grant,raw)

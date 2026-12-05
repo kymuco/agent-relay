@@ -428,3 +428,24 @@ uses it yet. The budget counts logical operations, not individual HTTP
 queries. Missing/rolled-back journal protection and independent remote
 receipt reconciliation remain separate work. The trusted facts reader
 must not acquire ControlState again or perform external I/O.
+
+
+### SEC-02d1 — existing native worker binding (not enabled in AgentRelay)
+
+MissionGateway is a Host-only integration seam. It atomically consumes
+the existing first reserved worker turn and binds the original typed
+mission, work ID, proposal digest and pinned base to Gateway authority.
+The current slice accepts only single-task/single-worker shared missions
+with an exact path allowlist, original (not renewed) lifetime, and an
+explicitly enabled route. No path scope is inferred from a model task.
+The binding and worker transition share the EventJournal transaction;
+the old begin_worker_turn cannot spend the same reservation afterward.
+Each operation rechecks the stored binding, mission lifecycle and original
+worker state through the same database transaction, and uses the existing
+GatewayLedger. At most one observed branch creation and one direct-child
+commit are allowed, matching the current lineage contract. Logical
+operation budget is conservatively fixed at 12, not a new worker budget.
+A caller-supplied policy snapshot is not a live cross-database fence.
+No actual AgentRelay routing, model proposal loop, credential provisioning,
+independent result integration or post-restart resumption is enabled here.
+Those require follow-up integration and bypass-prevention testing.
