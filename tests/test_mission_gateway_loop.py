@@ -109,7 +109,7 @@ class DeveloperLoopTests(TestCase):
     def test_sec02f6_authority_violation_after_repair_is_terminal(self):
         model=Mock(side_effect=["bad JSON",'{"action":"read_file","path":"other.py"}'])
         r=self.run_loop(model)
-        self.assertEqual((r.reason,r.proposals,r.format_failures),("read_scope_or_repeat",2,1))
+        self.assertEqual((r.reason,r.proposals,r.format_failures),("read_scope_denied",2,1))
         self.assertEqual(self.adapter.mock_calls,[])
         self.assertEqual(model.call_count,2)
 
@@ -130,6 +130,76 @@ class DeveloperLoopTests(TestCase):
         r=self.run_loop(model)
         self.assertEqual((r.state,r.reason,r.proposals),("blocked","authority_changed",2))
         self.assertEqual(self.adapter.mock_calls,[])
+
+    def test_sec02f7_cached_reads_do_not_reserve_or_repeat_transport(self):
+        read='{"action":"read_file","path":"a.py"}'
+        edit='{"action":"commit_files","edits":[{"path":"a.py","mode":"replace","text":"new"}]}'
+        replies=iter([read,read,read,edit])
+        contexts=[]
+        def model(prompt):
+            contexts.append(json.loads(prompt.split("Data JSON:\n",1)[1]))
+            return next(replies)
+        r=self.run_loop(model)
+        self.assertEqual((r.state,r.proposals,r.read_cache_hits),("commit_observed",4,2))
+        self.assertEqual([x.operation for x in self.calls],["read_file","create_branch","commit_files"])
+        self.assertEqual(self.adapter.preflight.call_count,1)
+        self.assertEqual(self.calls[-1].edits[0].expected_blob,self.blob)
+        self.assertEqual([p["remaining_proposals"] for p in contexts],[10,9,8,7])
+        self.assertNotIn("observation_reuse",contexts[1])
+        for ctx,remaining in zip(contexts[2:],[1,0]):
+            self.assertEqual(ctx["observations"],contexts[1]["observations"])
+            self.assertEqual(ctx["observation_reuse"]["reason"],"read_cache_hit")
+            self.assertEqual(ctx["observation_reuse"]["remaining_reuses"],remaining)
+        with closing(self.f.store.journal._connect()) as db:
+            used,raw=db.execute("SELECT used,result FROM mission_gateway_loops").fetchone()
+            self.assertEqual(used,4)
+            self.assertEqual(json.loads(raw)["read_cache_hits"],2)
+            self.assertNotIn(b"old",raw)
+        self.assertEqual(len(self.f.ledger.status(self.b.mission_id)),3)
+
+    def test_sec02f7_repeated_read_budget_is_terminal(self):
+        model=Mock(return_value='{"action":"read_file","path":"a.py"}')
+        r=self.run_loop(model)
+        self.assertEqual((r.reason,r.proposals,r.read_cache_hits),("read_repeat_budget",4,2))
+        self.assertEqual(model.call_count,4)
+        self.assertEqual(self.adapter.preflight.call_count,1)
+        self.adapter.execute.assert_not_called()
+        self.assertEqual(len(self.f.ledger.status(self.b.mission_id)),1)
+        self.assertIsNone(self.run_loop(model))
+        self.assertEqual(model.call_count,4)
+
+    def test_sec02f7_outside_scope_after_observation_is_terminal(self):
+        model=Mock(side_effect=['{"action":"read_file","path":"a.py"}',
+                                '{"action":"read_file","path":"other.py"}'])
+        r=self.run_loop(model)
+        self.assertEqual((r.reason,r.last_proposal_error,r.proposals,r.read_cache_hits),
+                         ("read_scope_denied","read_scope_denied",2,0))
+        self.assertEqual(self.adapter.preflight.call_count,1)
+        self.adapter.execute.assert_not_called()
+
+    def test_sec02f7_revoked_authority_denies_cache_reuse(self):
+        read='{"action":"read_file","path":"a.py"}'
+        turns=[]
+        def model(prompt):
+            turns.append(prompt)
+            if len(turns)==2:
+                self.f.host.control.stop()
+            return read
+        r=self.run_loop(model)
+        self.assertEqual((r.reason,r.proposals,r.read_cache_hits),("authority_changed",2,0))
+        self.assertEqual(self.adapter.preflight.call_count,1)
+        self.adapter.execute.assert_not_called()
+        self.assertEqual(len(turns),2)
+
+    def test_sec02f7_reuse_and_format_recovery_share_durable_budget(self):
+        read='{"action":"read_file","path":"a.py"}'
+        model=Mock(side_effect=[read,read,"bad JSON",read,"bad JSON",'{"action":"stop"}'])
+        r=self.run_loop(model)
+        self.assertEqual((r.state,r.proposals,r.read_cache_hits,r.format_failures),("stopped",6,2,2))
+        self.assertEqual(self.adapter.preflight.call_count,1)
+        self.adapter.execute.assert_not_called()
+        with closing(self.f.store.journal._connect()) as db:
+            self.assertEqual(db.execute("SELECT used FROM mission_gateway_loops").fetchone()[0],6)
 
     def test_replace_without_read_blocked(self):
         r=self.run_loop(lambda _:'{"action":"commit_files","edits":[{"path":"a.py","mode":"replace","text":"x"}]}')
