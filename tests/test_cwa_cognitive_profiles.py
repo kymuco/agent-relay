@@ -124,6 +124,42 @@ class CognitiveProfileTests(unittest.TestCase):
         self.assertEqual(client.send.call_count, 2)
         h.client.send.assert_not_called()
 
+    def test_exact_escape_envelope_preserves_raw_response(self):
+        raw = response(' <escape>\n{"action":"wait"}\n</escape> ')
+        client = fake_client(raw)
+        result = temporary_decision(client, "snapshot", PARAMS)
+        self.assertEqual(result.text, '{"action":"wait"}')
+        self.assertIsNot(result, raw)
+        self.assertEqual(raw.text, ' <escape>\n{"action":"wait"}\n</escape> ')
+        self.assertIs(result.conversation, raw.conversation)
+        self.assertIs(result.request, raw.request)
+        client.send.assert_called_once()
+
+    def test_envelope_is_not_general_json_repair(self):
+        from cwa_cognitive_profiles import unwrap_decision_presentation
+        from collaboration_protocol import decode
+        for raw in (
+            'prefix <escape>{"action":"wait"}</escape>',
+            '<escape>{"action":"wait"}</escape> suffix',
+            '<escape><escape>{"action":"wait"}</escape></escape>',
+            '<escape>{"action":"wait"}',
+            '<escape>["wait"]</escape>',
+            '```json\n{"action":"wait"}\n```',
+        ):
+            self.assertEqual(unwrap_decision_presentation(raw), raw)
+        duplicate = '<escape>{"action":"wait","action":"offer"}</escape>'
+        with self.assertRaises(ValueError):
+            decode(unwrap_decision_presentation(duplicate))
+        inner = '{"text":"<escape>literal</escape>"}'
+        self.assertEqual(unwrap_decision_presentation("<escape>" + inner + "</escape>"), inner)
+
+    def test_envelope_cannot_mask_raw_stream_mismatch(self):
+        client = fake_client(response('<escape>{"action":"wait"}</escape>'),
+                             text='{"action":"wait"}')
+        with self.assertRaisesRegex(ValueError, "stream_unverified"):
+            temporary_decision(client, "snapshot", PARAMS)
+        client.send.assert_called_once()
+
     def test_stream_fail_closed(self):
         for client in (
             fake_client(response("{}"), done=False),
@@ -162,7 +198,7 @@ class CognitiveProfileTests(unittest.TestCase):
         f = negotiation.NegotiationTests()
         self.addCleanup(f.doCleanups)
         f.setUp()
-        client = fake_client(response(json.dumps(f.offer())))
+        client = fake_client(response("<escape>" + json.dumps(f.offer()) + "</escape>"))
         h = host(client)
 
         def send(prompt, **kwargs):
