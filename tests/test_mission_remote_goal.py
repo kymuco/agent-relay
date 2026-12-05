@@ -1,0 +1,133 @@
+"""SEC-02f5d1: private goal contract, unchanged completion gate."""
+from copy import deepcopy
+from dataclasses import replace
+import json
+from unittest import TestCase
+from unittest.mock import patch
+
+from mission_continuation import digest
+from mission_goal_evaluation import GoalEvaluationError, parse_evaluation
+from mission_remote_goal import _build, read_contract, candidate, parse, prompt
+from mission_source_evidence import text_record
+import test_mission_remote_evidence as fixture
+
+
+class RemoteGoalTests(TestCase):
+    def setUp(self):
+        f=fixture.RemoteEvidenceTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        self.f=f
+        self.m=f.m
+        self.cp=f.derive()
+        self.assertIsNotNone(self.cp)
+        s=self.cp["source_request"]
+        source=dict(schema_version=1,request_sha256=digest(s),commit_sha=f.final,
+            total_bytes=len(f.raw),files=[text_record("a.py",f.blob,f.raw)])
+        self.obs=dict(checkpoint_sha256=self.cp["checkpoint_sha256"],source=source,
+            ci=self.cp["ci"],execution_authorized=False,semantic_certification=False)
+        self.base=dict(schema_version=1,mission_id=s["mission_id"],generation=s["generation"],
+            repository=s["repository"],branch=s["branch"],head_sha=s["commit_sha"],
+            manifest_sha256="d"*64,intent_sha256=s["intent_sha256"],goal="Implement boundary check",
+            criteria=[dict(criterion_id="C01",text="Handle boundary input",text_sha256=digest("Handle boundary input"))],
+            evidence=[dict(evidence_id="T01.review",kind="cognition_decision",state="observed",
+                source="host_cognition_ledger",facts={},record_sha256="e"*64)],
+            statuses=["satisfied","partial","unsatisfied","unknown"],max_evidence_refs=12,
+            max_reason_chars=800,execution_authorized=False,formal_finish_authorized=False)
+        self.base["contract_sha256"]=digest(self.base)
+        self.row=dict(state="observed",request=self.cp,observation=self.obs,observation_sha256=digest(self.obs))
+        self.m["task_ledger"][0]["review"]={"decision":{"action":"propose_finish"}}
+        self.m["used_decisions"]=2
+        self.policy=f.f.policy
+        self.projects={self.m["project"]:(s["repository"],self.cp["repository_id"])}
+        for target,value in [
+            ("build_contract",self.base),
+            ("_verified_history",self.m["task_ledger"]),
+            ("read",self.row),
+            ("read_checkpoint",self.cp),
+        ]:
+            p=patch("mission_remote_goal."+target,return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def contract(self):
+        c=read_contract(None,self.m)
+        self.assertIsNotNone(c)
+        return c
+
+    def response(self,c,refs,status="satisfied"):
+        return json.dumps(dict(schema_version=1,manifest_sha256=c["manifest_sha256"],
+            contract_sha256=c["contract_sha256"],criteria=[dict(criterion_id="C01",
+                status=status,reason="Bounded evidence assessment",evidence_ids=refs)]))
+
+    def test_source_scope_ci_bound_to_current_manifest(self):
+        c=self.contract()
+        self.assertEqual(c["manifest_sha256"],"d"*64)
+        self.assertEqual(c["remote_basis"]["acquisition_manifest_sha256"],"b"*64)
+        self.assertEqual(c["remote_evidence_ids"],["RF01","RQ01","RV01"])
+        by_id={e["evidence_id"]:e for e in c["evidence"]}
+        self.assertEqual(by_id["RF01"]["facts"]["content"],self.f.raw.decode())
+        self.assertEqual(by_id["RQ01"]["facts"]["allowed_paths"],["a.py"])
+        self.assertFalse(by_id["RV01"]["facts"]["structured_test_results"])
+        self.assertFalse(c["formal_finish_authorized"])
+        self.assertFalse(c["execution_authorized"])
+        self.assertNotIn("remote_basis",self.base)
+        self.assertIn("untrusted DATA",prompt(self.m,c))
+        self.assertIn("not structured test output",prompt(self.m,c))
+
+    def test_model_assessment_requires_remote_refs_and_never_authorizes(self):
+        c=self.contract()
+        out=parse(self.response(c,["RF01","RQ01"]),c)
+        self.assertTrue(out["all_satisfied"])
+        self.assertTrue(out["assessment_only"])
+        self.assertFalse(out["formal_finish_authorized"])
+        self.assertFalse(out["execution_authorized"])
+        with self.assertRaisesRegex(GoalEvaluationError,"remote_evidence_required"):
+            parse(self.response(c,["T01.review"]),c)
+        with self.assertRaisesRegex(GoalEvaluationError,"evidence_identity"):
+            parse(self.response(c,["invented"]),c)
+        self.assertFalse(parse(self.response(c,[],"unknown"),c)["all_satisfied"])
+
+    def test_stale_or_mutated_checkpoint_and_source_denied(self):
+        c=self.contract()
+        self.obs["source"]["files"][0]["content"]+="x"
+        self.assertIsNone(read_contract(None,self.m))
+        self.obs["source"]["files"][0]["content"]=self.f.raw.decode()
+        changed=deepcopy(self.cp)
+        changed["repository_id"]+=1
+        with patch("mission_remote_goal.read_checkpoint",return_value=changed):
+            self.assertIsNone(read_contract(None,self.m))
+        bad=deepcopy(c)
+        bad["evidence"][0]["facts"]["injected"]=True
+        with self.assertRaisesRegex(GoalEvaluationError,"contract_unavailable"):
+            parse(self.response(c,["RF01"]),bad)
+        self.base["manifest_sha256"]="a"*64
+        new=self.contract()
+        with self.assertRaisesRegex(GoalEvaluationError,"contract_mismatch"):
+            parse(self.response(c,["RF01"]),new)
+
+    def test_live_candidate_original_grant_budget_and_route_only(self):
+        now=self.m["created_at"]+1
+        v=candidate(None,self.m,self.policy,self.projects,now)
+        self.assertIsNotNone(v)
+        req,c=v
+        self.assertEqual(req["remote_basis_sha256"],digest(c["remote_basis"]))
+        self.assertEqual(req["used_decisions_before"],2)
+        self.assertFalse(req["formal_finish_authorized"])
+        self.assertIsNone(candidate(None,self.m,self.policy,{},now))
+        self.assertIsNone(candidate(None,self.m,replace(self.policy,dynamic_origins=frozenset()),self.projects,now))
+        self.assertIsNone(candidate(None,self.m,self.policy,self.projects,self.m["expires_at"]))
+        self.assertIsNone(candidate(None,{**self.m,"used_decisions":self.m["max_decisions"]},self.policy,self.projects,now))
+
+    def test_no_remote_read_contract_without_review_or_with_legacy_evidence(self):
+        self.m["task_ledger"][0]["review"]["decision"]["action"]="wait"
+        self.assertIsNone(read_contract(None,self.m))
+        self.m["task_ledger"][0]["review"]["decision"]["action"]="propose_finish"
+        self.m["test_evidence"]=[{"state":"observed"}]
+        self.assertIsNone(read_contract(None,self.m))
+
+    def test_legacy_parser_does_not_require_remote_ids(self):
+        with patch("mission_goal_evaluation.build_contract",return_value=self.base):
+            out=parse_evaluation(self.response(self.base,["T01.review"]),self.m)
+        self.assertTrue(out["all_satisfied"])
+        self.assertFalse(out["formal_finish_authorized"])
