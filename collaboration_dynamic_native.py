@@ -10,11 +10,15 @@ from contextlib import closing
 from collaboration_protocol import encode,decode,manifest_digest,matches,ID_RE,SHA_RE,DIGEST_RE
 from collaboration_commitments import require,positive,overlap
 from collaboration_tasks import valid_paths
+from relay_logging import LOG
 
 DECISIONS=12
 TAIL_SECONDS=120
 MAX_LAUNCHES=4
 WORK_AUTHORITY_SCHEMA="dynamic.native_authority.v1"
+ADMISSION_DENIALS=frozenset({"native_mission_unavailable","gateway_native_route_unavailable",
+    "gateway_native_origin_denied","gateway_native_repository_denied","gateway_native_ci_required",
+    "native_alias_or_deadline","mission_create_rejected","native_admission_rejected"})
 
 
 def work_authority(scope,actor,generation,limit):
@@ -78,6 +82,9 @@ class DynamicNative:
                 objective_id TEXT,commitment_id TEXT,origin BLOB NOT NULL,
                 state TEXT NOT NULL,mission_id TEXT,result BLOB,
                 PRIMARY KEY(objective_id,commitment_id),UNIQUE(mission_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS dynamic_launch_denials(
+                objective_id TEXT,commitment_id TEXT,reason TEXT NOT NULL,
+                PRIMARY KEY(objective_id,commitment_id))""")
 
         from collaboration_dynamic_reporting import initialize
         with closing(self.store.connect()) as db,db:
@@ -198,16 +205,22 @@ class DynamicNative:
                         continue
                     db.execute("INSERT INTO dynamic_launches VALUES (?,?,?,'claimed',NULL,NULL)",(oid,cid,encode(origin)))
                     return dict(objective_id=oid,commitment_id=cid,origin=origin,owner=s["owner"],
-                                repository=m["repository"],number=receipt[0],task=c["offer"])
+                                repository=m["repository"],repository_id=m["repository_id"],
+                                number=receipt[0],task=c["offer"])
         return None
 
-    def launched(self,claim,mid=None,*,blocked=False):
+    def launched(self,claim,mid=None,*,blocked=False,reason=None):
         require((blocked and mid is None) or (not blocked and matches(mid,ID_RE)),"dynamic_launch_result")
+        require(reason is None or (blocked and reason in ADMISSION_DENIALS),"dynamic_launch_reason")
         with closing(self.store.connect()) as db,db:
-            return db.execute("""UPDATE dynamic_launches SET state=?,mission_id=?
+            changed=db.execute("""UPDATE dynamic_launches SET state=?,mission_id=?
                 WHERE objective_id=? AND commitment_id=? AND origin=? AND state='claimed'""",
                 ("blocked" if blocked else "launched",mid,claim["objective_id"],claim["commitment_id"],
                  encode(claim["origin"]))).rowcount==1
+            if changed and reason is not None:
+                db.execute("INSERT INTO dynamic_launch_denials VALUES (?,?,?)",
+                           (claim["objective_id"],claim["commitment_id"],reason))
+            return changed
 
     def observe(self,lookup):
         with closing(self.store.connect()) as db:
@@ -291,7 +304,10 @@ class DynamicNative:
                     r=decode(raw) if raw else {}
                     report=db.execute("""SELECT o.state FROM dynamic_native_reports n JOIN dynamic_outbox o
                         ON o.id=n.event_id WHERE n.objective_id=? AND n.commitment_id=?""",(oid,cid)).fetchone()
+                    denial=db.execute("SELECT reason FROM dynamic_launch_denials WHERE objective_id=? AND commitment_id=?",
+                                      (oid,cid)).fetchone()
                     lines.append(f"{cid} · {state} · mission {mid or '-'} · result {r.get('status','-')}"
+                                 + (f" · reason {denial[0]}" if denial else "")
                                  + (f" · HEAD {r['head_sha']}" if r.get("head_sha") else "")
                                  + (f" · report {report[0]}" if report else " · report pending" if raw else ""))
         return "\n".join(lines)[:1700]
@@ -321,21 +337,35 @@ def tick(host,bridge,generation):
         aliases=[k for k,v in policy.projects.items() if v==claim["repository"]]
         minutes=(claim["origin"]["deadline"]-int(host.missions.clock())-TAIL_SECONDS)//60
         task=claim["task"]
+        def block(reason):
+            bridge.launched(claim,blocked=True,reason=reason)
+            LOG.warning("Dynamic native admission blocked · %s · %s",claim["commitment_id"],reason)
         if len(aliases)!=1 or minutes<1:
-            bridge.launched(claim,blocked=True)
+            block("native_alias_or_deadline")
             return
         req=MissionRequest(aliases[0],minutes,DECISIONS,1,1,
             task["goal"]+"\nModify only these exact paths: "+", ".join(task["paths"])+". Do not merge.",
             tuple(task["criteria"]))
         try:
-            host._colab_work_policy(req,f'{claim["repository"]}#{claim["number"]}',generation)
+            from gateway_isolation import isolated
+            from gateway_route_fence import route_required
+            thread=f'{claim["repository"]}#{claim["number"]}'
+            if isolated(host) or route_required(host,req.project,claim["repository"]):
+                host._colab_work_policy(req,thread,generation,dynamic_claim=claim)
+            else:
+                host._colab_work_policy(req,thread,generation)
+        except ValueError as exc:
+            reason=str(exc)
+            block(reason if reason in ADMISSION_DENIALS else "native_admission_rejected")
+            return
+        try:
             # Fresh policy after reservation includes only admitted exact origins.
             mission=host.missions.create(req,owner_user_id=claim["owner"],message_id=None,
                 policy=host._mission_policy(generation),arm_cognition=True,admission_preview=True,
                 execution_grant=True,arm_review=True,integration=True,format_recovery=True,
                 autonomous=True,auto_completion=True,auto_evidence=True,shared_origin=claim["origin"])
         except (MissionRejected,ValueError):
-            bridge.launched(claim,blocked=True)
+            block("mission_create_rejected")
             return
         # SQLite/I/O failures propagate, leaving claimed for reconciliation.
         bridge.launched(claim,mission["mission_id"])
