@@ -63,6 +63,12 @@ def preview(db,m,policy,*,owner,mode,idle,now,projects):
                 or source["commit_tree"]!=rb["tree_sha"]
                 or acp["repository_id"]!=rb["repository_id"]):
             return None
+        from collaboration_dynamic_evidence import remote_scope_descriptor
+        descriptor=remote_scope_descriptor(acp["changed_paths"],source["parent_sha"],
+            m["integration"]["base_tree"],source["commit_tree"],source["commit_sha"],
+            source["snapshot_sha256"],acp["allowed_paths"])
+        if descriptor is None:
+            return None
         identity=dict(mission_id=m["mission_id"],generation=m["generation"],
             repository=c["repository"],branch=c["branch"],head_sha=c["head_sha"],
             manifest_sha256=c["manifest_sha256"],contract_sha256=c["contract_sha256"],
@@ -73,7 +79,8 @@ def preview(db,m,policy,*,owner,mode,idle,now,projects):
             remote_goal=dict(repository_id=rb["repository_id"],base_sha=rb["parent_sha"],
                 base_tree=m["integration"]["base_tree"],head_tree=rb["tree_sha"],
                 checkpoint_sha256=rb["checkpoint_sha256"],observation_sha256=rb["observation_sha256"],
-                remote_basis_sha256=digest(rb),assessment_sha256=row["evaluation_sha256"]))
+                remote_basis_sha256=digest(rb),assessment_sha256=row["evaluation_sha256"],
+                scope_descriptor=descriptor))
         return dict(local_ready=True,identity=identity,evaluation=evaluation,
                     checks=dict(owner="pass",live_grant="pass",executor_idle="pass",
                         remote_evidence_identity="pass",evaluation_identity="pass",
