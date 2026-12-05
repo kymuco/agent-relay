@@ -16,7 +16,8 @@ from relay_logging import LOG
 
 # Only Host-defined codes may reach public diagnostics; never provider text.
 SAFE_LOOP_REASONS=frozenset({"context_budget","authority_changed","invalid_proposal",
-    "model_stop","read_scope_or_repeat","read_unavailable","read_identity",
+    "model_stop","read_scope_or_repeat","read_scope_denied","read_repeat_budget",
+    "read_unavailable","read_identity",
     "edit_scope_or_missing_read","operation_budget","mutation_unconfirmed",
     "operation_denied","authority_changed_after_create","historical_response_only",
     "matching_response_only","proposal_budget","loop_failed"})
