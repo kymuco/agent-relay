@@ -689,6 +689,7 @@ class AgentRelay:
             self._initialize(config, api, client, coordinator_client, developer_client, image_client, mission_client, collaboration_cwa_client, intent_client)
             from gateway_route_fence import configure_route
             self._gateway_runtime = None
+            self._gateway_cognition = None
             if gateway_factory is not None:
                 from gateway_runtime import GatewayRuntime
                 runtime = gateway_factory(self)
@@ -698,6 +699,12 @@ class AgentRelay:
             self._gateway_required_projects = configure_route(self)
             if self._gateway_runtime is not None:
                 self._gateway_runtime.recover()
+                from gateway_cognition import GatewayCognition
+                from gateway_model import ProposalTransport
+                if type(self._gateway_runtime.propose) is ProposalTransport:
+                    self._gateway_cognition = GatewayCognition(self._gateway_runtime.propose)
+                    if self.mission_cognition is not None:
+                        self.mission_cognition.stateless = self._gateway_cognition.mission_text
         except BaseException:
             if self.profile_lease is not None:
                 self.profile_lease.close()
@@ -1178,6 +1185,10 @@ class AgentRelay:
         """
         from gateway_isolation import isolated
         if isolated(self):
+            from gateway_cognition import GatewayCognition
+            cognition = vars(self).get("_gateway_cognition")
+            if type(cognition) is GatewayCognition:
+                return cognition.collaboration(prompt,purpose=purpose,**params)
             raise ValueError("gateway_opaque_cwa_denied")
         # No implicit CWA defaults (which can be Instant rather than High).
         params['model'] = 'gpt-6'

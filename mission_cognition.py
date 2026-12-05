@@ -195,6 +195,7 @@ class MissionCognition:
         self.agent_name = agent_name
         self._goal_conversations = set()
         self.goal_attachment = goal_attachment is True
+        self.stateless = None
 
     def turn(self, mission: dict, *, review: bool = False, accumulated: bool = False) -> dict:
         cid = self.registry.get("mission")
@@ -232,6 +233,12 @@ class MissionCognition:
                 "Previous attempt failed: " + recovery["original_reason"] + ". "
                 "Return ONLY the required JSON. Aim for reason under 650 characters and task under 1000. "
                 "No additional fields, no prose, no code fences. Use the supplied mission evidence only.")
+        if self.stateless is not None:
+            try:
+                text = self.stateless(prompt)
+            except Exception as exc:
+                raise CognitionFailure("transport_failed") from exc
+            return parse_decision(text,detailed=accumulated)
         try:
             result = self.send(prompt,purpose=purpose,client=self.client,
                                verify_final_text=True,**params)
@@ -263,7 +270,7 @@ class MissionCognition:
             contract_bytes,GOAL_ATTACHMENT_FILENAME,MAX_GOAL_ATTACHMENT_BYTES,MAX_GOAL_ATTACHMENT_PROMPT_BYTES)
         from mission_continuation import digest
         contract=build_contract(mission)
-        attachment=self.goal_attachment
+        attachment=self.goal_attachment and self.stateless is None
         prompt=goal_prompt(mission,contract=contract,attachment=attachment)
         metrics=goal_prompt_metrics(mission,contract=contract,prompt=prompt,attachment=attachment)
         payload=None
@@ -287,6 +294,11 @@ class MissionCognition:
         logging.getLogger("agentrelay").debug(
             "Goal evaluator · transport=%s · attachment_bytes=%s · attachment_sha256=%s",
             metrics["transport"],metrics["attachment_bytes"],metrics["attachment_sha256"] or "-")
+        if self.stateless is not None:
+            try:
+                return self.stateless(prompt)
+            except Exception as exc:
+                raise CognitionFailure("transport_failed") from exc
         try:
             params=dict(purpose="mission.goal_evaluation",client=self.client,
                         conversation=None,temporary=False,verify_final_text=True)

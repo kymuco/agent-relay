@@ -542,3 +542,20 @@ non-Gateway profiles are unchanged. A subsequent stateless cognition
 migration is required for a functional protected end-to-end mission.
 This does not sandbox OS processes, constrain other profiles, or restrict
 GitHub account permissions or remote CI workflows. No live activation.
+
+
+### SEC-02e2b1 — stateless native and dynamic cognition
+
+An explicitly configured fixed ProposalTransport is reused for native mission
+observation, review, continuation proposals and goal evaluation. The same
+Host claim/debit and decision parser remain responsible for admission and
+settlement. Stateless turns do not register CWA conversations; goal evaluation
+uses bounded inline context instead of an attachment. Dynamic negotiation,
+source review and objective assessment may use the same transport only with
+their exact fresh-text call shape. Their existing conversation_id ledger
+column stores a prefixed local gateway-turn correlation ID, not a remote
+conversation or tool receipt. Other opaque CWA purposes remain denied,
+including main chat, media, legacy collaboration and project cognition.
+No new publication or execution grant is introduced. Source egress remains
+explicitly opted in; context too large for the transport fails closed.
+Provider retention and account isolation remain deployment assumptions.
