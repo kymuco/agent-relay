@@ -263,6 +263,11 @@ class DynamicNative:
                     descriptor=project(m,origin)
                     if descriptor is not None:
                         result["evidence"]=descriptor
+                    elif completion.get("completion_kind")=="host_admitted_remote_model_assessment":
+                        # Never downgrade a remote completion into an
+                        # evidence-free success report. Preserve the local
+                        # terminal observation as qualified unknown.
+                        result["status"]="unknown"
             with closing(self.store.connect()) as db,db:
                 db.execute("""UPDATE dynamic_launches SET state=?,mission_id=?,result=?
                     WHERE objective_id=? AND commitment_id=? AND origin=? AND result IS NULL""",
