@@ -1,5 +1,6 @@
 """NA-07.5.2 offline durable one-shot dispatch and scope checks."""
 import tempfile
+from contextlib import closing
 import unittest
 from pathlib import Path
 from dataclasses import replace
@@ -44,7 +45,7 @@ class DispatchTests(unittest.TestCase):
         import json
         m=self.prepare()
         self.assertEqual(m["worker_authority"]["effects"],["github.develop_isolated"])
-        with self.journal._connect() as db:
+        with closing(self.journal._connect()) as db, db:
             raw=json.loads(db.execute("SELECT grant_body FROM missions WHERE mission_id=?",
                 (m["mission_id"],)).fetchone()[0])
             raw["max_tasks"]+=1
@@ -58,7 +59,7 @@ class DispatchTests(unittest.TestCase):
         m=self.prepare()
         r=self.store.reserve_dispatch(self.policy,self.facts)
         self.assertTrue(self.store.bind_dispatch(m["mission_id"],r["dispatch"]["branch"],42))
-        with self.journal._connect() as db:
+        with closing(self.journal._connect()) as db, db:
             raw=json.loads(db.execute("SELECT grant_body FROM missions WHERE mission_id=?",
                 (m["mission_id"],)).fetchone()[0])
             del raw["worker_authority"]

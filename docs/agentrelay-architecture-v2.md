@@ -405,3 +405,26 @@ credential provisioning or live mutation is enabled by this slice. A matching
 response is not an independent later read or proof of current branch state.
 The default-branch observation is not an atomic repository-settings fence;
 restricted credentials and branch protection remain deployment requirements.
+
+
+### SEC-02c — durable operation admission
+
+GatewayLedger uses the existing EventJournal database and ControlState,
+not an independent execution scheduler. Each logical request reserves
+one permanent debit before preflight, including reads and failures.
+The ledger binds immutable authority snapshot, exact request digest,
+attempt ID, original budget ordinal and branch. A trusted local facts
+reader must revalidate the original Host authority; the ledger cannot
+grant it. Submission is committed before the transport is permitted
+to POST. All remote I/O occurs outside SQLite and control locks.
+Exclusive startup abandons reserved operations and quarantines submitted
+operations as uncertain; neither is refunded or replayed. Uncertain
+mutations fence future mutations of the same repository ID and branch,
+including new request IDs or different authorities. No automatic
+reconciliation or release exists in this slice. Historical receipts are
+stored without file text, token or raw model payload. GatewayRunner binds
+the existing adapter callbacks to this ledger; no native mission path
+uses it yet. The budget counts logical operations, not individual HTTP
+queries. Missing/rolled-back journal protection and independent remote
+receipt reconciliation remain separate work. The trusted facts reader
+must not acquire ControlState again or perform external I/O.
