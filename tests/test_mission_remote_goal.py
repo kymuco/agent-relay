@@ -131,3 +131,105 @@ class RemoteGoalTests(TestCase):
             out=parse_evaluation(self.response(self.base,["T01.review"]),self.m)
         self.assertTrue(out["all_satisfied"])
         self.assertFalse(out["formal_finish_authorized"])
+
+
+    def lane_fixture(self):
+        from contextlib import closing
+        from mission_remote_goal_state import RemoteGoal,summary
+        store=self.f.f.store
+        lane=RemoteGoal(store)
+        baseline=store.latest(self.policy)["used_decisions"]
+        # Only synthetic evidence/history is supplied by the fixture. The
+        # actual one-shot journal and decision debit projection are real.
+        def current(db,unused):
+            m={**self.m}
+            row=summary(db,self.m["mission_id"])
+            if row:
+                m["remote_goal"]=row
+                m["used_decisions"]+=row["decision_debits"]
+            return m
+        return store,lane,baseline,current
+
+    def test_sec02f5d2_one_shot_claim_and_revalidation(self):
+        from contextlib import closing
+        from mission_remote_goal_state import read,summary
+        store,lane,baseline,current=self.lane_fixture()
+        c=self.contract()
+        with patch.object(store,"_with_cognition",side_effect=current):
+            self.assertIsNone(lane.claim(self.policy,{}))
+            req=lane.claim(self.policy,self.projects)
+            self.assertIsNotNone(req)
+            self.assertEqual(req["used_decisions_before"],2)
+            self.assertIsNone(lane.claim(self.policy,self.projects))
+            p=lane.prompt_for(req,self.policy,self.projects)
+            self.assertIn("RF01",p)
+            self.assertIn("a+b",p)
+            self.assertIsNone(lane.prompt_for(req,self.policy,{}))
+            self.assertTrue(lane.finish(req,self.policy,self.projects,
+                text=self.response(c,["RF01","RQ01"]),permitted=True))
+            self.assertIsNone(lane.prompt_for(req,self.policy,self.projects))
+            self.assertFalse(lane.finish(req,self.policy,self.projects,permitted=True))
+            self.assertIsNone(lane.claim(self.policy,self.projects))
+        real=store.latest(self.policy)
+        self.assertEqual(real["used_decisions"],baseline+1)
+        self.assertEqual(real["status"],"active")
+        self.assertNotIn("goal_evaluation",real)
+        self.assertFalse(real["remote_goal"]["formal_finish_authorized"])
+        with closing(store.journal._connect()) as db:
+            r=read(db,self.m["mission_id"])
+            self.assertTrue(r["evaluation"]["all_satisfied"])
+            self.assertEqual(r["state"],"observed")
+            safe=summary(db,self.m["mission_id"])
+            self.assertEqual(safe["criteria"],[{"criterion_id":"C01","status":"satisfied"}])
+            self.assertNotIn("evaluation",safe)
+            self.assertNotIn("source_files",safe)
+
+    def test_sec02f5d2_restart_never_replays(self):
+        from contextlib import closing
+        from mission_remote_goal_state import RemoteGoal,read
+        store,lane,baseline,current=self.lane_fixture()
+        with patch.object(store,"_with_cognition",side_effect=current):
+            req=lane.claim(self.policy,self.projects)
+            self.assertIsNotNone(req)
+            self.assertEqual(RemoteGoal(store).recover(),1)
+            self.assertIsNone(lane.prompt_for(req,self.policy,self.projects))
+            self.assertIsNone(lane.claim(self.policy,self.projects))
+            self.assertFalse(lane.finish(req,self.policy,self.projects,permitted=True))
+        self.assertEqual(store.latest(self.policy)["used_decisions"],baseline+1)
+        with closing(store.journal._connect()) as db:
+            self.assertEqual(read(db,self.m["mission_id"])["state"],"interrupted")
+
+    def test_sec02f5d2_revocation_and_changed_contract_discard(self):
+        from contextlib import closing
+        from mission_remote_goal_state import read
+        store,lane,_,current=self.lane_fixture()
+        c=self.contract()
+        with patch.object(store,"_with_cognition",side_effect=current):
+            req=lane.claim(self.policy,self.projects)
+            self.assertIsNotNone(req)
+            revoked=replace(self.policy,dynamic_origins=frozenset())
+            self.assertIsNone(lane.prompt_for(req,revoked,self.projects))
+            self.base["manifest_sha256"]="9"*64
+            self.assertIsNone(lane.prompt_for(req,self.policy,self.projects))
+            self.assertTrue(lane.finish(req,self.policy,self.projects,
+                text=self.response(c,["RF01"]),permitted=True))
+        with closing(store.journal._connect()) as db:
+            r=read(db,self.m["mission_id"])
+            self.assertEqual(r["state"],"discarded")
+            self.assertIsNone(r["evaluation"])
+
+    def test_sec02f5d2_invalid_assessment_consumes_attempt(self):
+        from contextlib import closing
+        from mission_remote_goal_state import read
+        store,lane,_,current=self.lane_fixture()
+        c=self.contract()
+        with patch.object(store,"_with_cognition",side_effect=current):
+            req=lane.claim(self.policy,self.projects)
+            self.assertIsNotNone(req)
+            self.assertTrue(lane.finish(req,self.policy,self.projects,
+                text=self.response(c,["T01.review"]),permitted=True))
+            self.assertIsNone(lane.claim(self.policy,self.projects))
+        with closing(store.journal._connect()) as db:
+            r=read(db,self.m["mission_id"])
+            self.assertEqual((r["state"],r["reason"]),("failed","remote_evidence_required"))
+            self.assertIsNone(r["evaluation"])
