@@ -243,6 +243,27 @@ class GitHubNegotiationTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT used FROM dynamic_negotiation").fetchone(),(2,))
         self.assertEqual(self.remote.posts,[])
 
+    def test_sec02f8_format_retry_after_restart_uses_fresh_route(self):
+        self.assertTrue(self.tick(self.a,lambda _:None))
+        self.a=self.node("ragna")
+        self.assertTrue(self.tick(self.a,self.offer))
+        self.assertIn("Previous response failed",self.calls[-1])
+        self.assertEqual(self.remote.posts,[])
+        self.assertTrue(self.tick(self.a))
+        self.assertEqual(len(self.remote.posts),1)
+        self.assertIn("format recovery 1/2",self.a.status(42,self.gen))
+        with closing(self.a.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT used FROM dynamic_negotiation").fetchone(),(2,))
+
+    def test_sec02f8_changed_route_context_denies_format_retry(self):
+        self.assertTrue(self.tick(self.a,lambda _:None))
+        self.remote.comments[0]["body"]="Materially changed discussion"
+        self.a=self.node("ragna")
+        self.assertFalse(self.tick(self.a))
+        self.assertEqual(self.remote.posts,[])
+        with closing(self.a.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT used FROM dynamic_negotiation").fetchone(),(1,))
+
     def test_g12_interrupted_turn_changed_context_is_not_retried(self):
         self.a.scan(self.control,generation=self.gen,owners=self.owners,permitted=lambda:True)
         self.assertIsNotNone(self.a.neg.claim(self.gen,self.owners))
