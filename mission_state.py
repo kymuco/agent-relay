@@ -208,6 +208,8 @@ class MissionStore:
             initialize_post_commit(db)
             initialize_regression(db)
             initialize_snapshot(db)
+            from mission_remote_acquisition import initialize as initialize_remote_evidence
+            initialize_remote_evidence(db)
             initialize_source_evidence(db)
             initialize_test_evidence(db)
             initialize_post_verification(db)
@@ -684,6 +686,10 @@ class MissionStore:
             snapshots = read_snapshots(db,mission["mission_id"])
             if snapshots:
                 mission["project_snapshots"] = snapshots
+            from mission_remote_acquisition import summary as remote_evidence_summary
+            remote=remote_evidence_summary(db,mission["mission_id"])
+            if remote:
+                mission["remote_evidence"]=remote
             source_rows=read_source_evidence(db,mission["mission_id"])
             if source_rows:
                 mission["source_evidence"]=source_rows
