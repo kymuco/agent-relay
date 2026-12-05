@@ -71,6 +71,66 @@ class DeveloperLoopTests(TestCase):
         self.assertEqual(result.proposals,1)
         self.assertEqual(self.adapter.mock_calls,[])
 
+    def test_sec02f6_format_recovery_uses_same_budget_and_exact_parser(self):
+        replies=iter(('raw private rejected text',
+                      '{"action":"read_file"}',
+                      '{"action":"read_file","path":"a.py"}',
+                      '{"action":"commit_files","edits":[{"path":"a.py","mode":"replace","text":"new"}]}'))
+        prompts=[]
+        def model(prompt):
+            prompts.append(json.loads(prompt.split("Data JSON:\n",1)[1]))
+            return next(replies)
+        r=self.run_loop(model)
+        self.assertEqual((r.state,r.proposals,r.format_failures),("commit_observed",4,2))
+        self.assertEqual(r.last_proposal_error,"proposal_shape")
+        self.assertEqual([p["remaining_proposals"] for p in prompts],[10,9,8,7])
+        self.assertNotIn("format_recovery",prompts[0])
+        self.assertEqual(prompts[1]["format_recovery"]["reason"],"proposal_json")
+        self.assertEqual(prompts[2]["format_recovery"]["reason"],"proposal_shape")
+        self.assertNotIn("format_recovery",prompts[3])
+        self.assertNotIn("raw private rejected text",str(prompts))
+        self.assertEqual([x.operation for x in self.calls],["read_file","create_branch","commit_files"])
+        with closing(self.f.store.journal._connect()) as db:
+            used,raw=db.execute("SELECT used,result FROM mission_gateway_loops").fetchone()
+            self.assertEqual(used,4)
+            self.assertEqual(json.loads(raw)["format_failures"],2)
+            self.assertNotIn(b"raw private rejected text",raw)
+
+    def test_sec02f6_repeated_invalid_json_stops_after_three_paid_attempts(self):
+        model=Mock(return_value="not JSON")
+        r=self.run_loop(model)
+        self.assertEqual((r.state,r.reason,r.proposals,r.format_failures),
+                         ("blocked","invalid_proposal",3,3))
+        self.assertEqual(model.call_count,3)
+        self.assertEqual(self.adapter.mock_calls,[])
+        self.assertIsNone(self.run_loop(model))
+        self.assertEqual(model.call_count,3)
+
+    def test_sec02f6_authority_violation_after_repair_is_terminal(self):
+        model=Mock(side_effect=["bad JSON",'{"action":"read_file","path":"other.py"}'])
+        r=self.run_loop(model)
+        self.assertEqual((r.reason,r.proposals,r.format_failures),("read_scope_or_repeat",2,1))
+        self.assertEqual(self.adapter.mock_calls,[])
+        self.assertEqual(model.call_count,2)
+
+    def test_sec02f6_extra_fields_and_duplicate_keys_are_not_repairable(self):
+        for raw in ('{"action":"stop","grant":{}}','{"action":"stop","action":"stop"}',
+                    '{"action":"read_file","path":"../a.py"}','{"action":"create_branch"}'):
+            with self.subTest(raw=raw),self.assertRaises(ProposalRejected) as raised:
+                proposal(raw)
+            self.assertNotIn(str(raised.exception),("proposal_json","proposal_shape"))
+
+    def test_sec02f6_revocation_on_repair_prevents_operation(self):
+        replies=iter(["bad JSON",'{"action":"read_file","path":"a.py"}'])
+        def model(prompt):
+            reply=next(replies)
+            if "format_recovery" in prompt:
+                self.f.host.control.stop()
+            return reply
+        r=self.run_loop(model)
+        self.assertEqual((r.state,r.reason,r.proposals),("blocked","authority_changed",2))
+        self.assertEqual(self.adapter.mock_calls,[])
+
     def test_replace_without_read_blocked(self):
         r=self.run_loop(lambda _:'{"action":"commit_files","edits":[{"path":"a.py","mode":"replace","text":"x"}]}')
         self.assertEqual(r.reason,"edit_scope_or_missing_read")
