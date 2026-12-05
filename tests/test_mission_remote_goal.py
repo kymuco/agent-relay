@@ -233,3 +233,65 @@ class RemoteGoalTests(TestCase):
             r=read(db,self.m["mission_id"])
             self.assertEqual((r["state"],r["reason"]),("failed","remote_evidence_required"))
             self.assertIsNone(r["evaluation"])
+
+
+    def test_sec02f5e1_completion_requires_exact_observed_assessment_and_live_route(self):
+        from contextlib import closing
+        from mission_remote_completion import preview
+        store,lane,_,current=self.lane_fixture()
+        c=self.contract()
+        now=self.m["created_at"]+2
+        manifest=dict(manifest_sha256=c["manifest_sha256"],consistency="consistent",
+                      coverage="observed",conflicts=[],gaps=[])
+        with (
+            patch.object(store,"_with_cognition",side_effect=current),
+            patch("mission_remote_completion.build_manifest",return_value=manifest),
+            patch("mission_remote_completion.read_acquisition",return_value=self.row),
+        ):
+            req=lane.claim(self.policy,self.projects)
+            self.assertIsNotNone(req)
+            self.assertTrue(lane.finish(req,self.policy,self.projects,
+                text=self.response(c,["RF01","RQ01"]),permitted=True))
+            with closing(store.journal._connect()) as db:
+                m=current(db,None)
+                m["integration"]={"base_tree":"c"*40}
+                args=dict(owner=m["owner_user_id"],mode="automatic",idle=True,now=now,projects=self.projects)
+                p=preview(db,m,self.policy,**args)
+                self.assertIsNotNone(p)
+                self.assertFalse(p["checks"]["formal_finish_authority"]=="pass")
+                self.assertEqual(p["identity"]["head_sha"],c["head_sha"])
+                self.assertIsNone(preview(db,m,self.policy,**{**args,"projects":{}}))
+                self.assertIsNone(preview(db,m,self.policy,**{**args,"mode":"manual"}))
+                self.assertIsNone(preview(db,m,self.policy,**{**args,"idle":False}))
+                self.assertIsNone(preview(db,m,replace(self.policy,dynamic_origins=frozenset()),**args))
+                self.assertIsNone(preview(db,m,self.policy,**{**args,"now":m["expires_at"]}))
+                self.base["manifest_sha256"]="1"*64
+                self.assertIsNone(preview(db,m,self.policy,**args))
+
+    def test_sec02f5e1_completion_head_checks_repository_and_exact_trees(self):
+        from github_gateway_read import GitHubReadAdapter,SCOPE
+        adapter=GitHubReadAdapter("x"*32)
+        ident=dict(repository="owner/repo",branch="agentrelay/bot-5/fixture",
+                   head_sha="a"*40,remote_goal=dict(repository_id=55,base_sha="b"*40,
+                   base_tree="c"*40,head_tree="d"*40))
+        def commit(sha,tree):
+            return {"__typename":"Commit","oid":sha,"tree":{"oid":tree}}
+        repo=dict(databaseId=55,nameWithOwner="owner/repo",id="R_fixture",
+                  defaultBranchRef={"name":"main"},base=commit("b"*40,"c"*40),
+                  ref=dict(id="REF_fixture",name=ident["branch"],prefix="refs/heads/",
+                           target=commit("a"*40,"d"*40)))
+        with patch.object(adapter,"_query",return_value={"repository":repo}) as query:
+            self.assertEqual(adapter.completion_head(ident,permitted=lambda:True),"a"*40)
+            self.assertEqual(query.call_args.args[0],SCOPE)
+            self.assertEqual(query.call_count,1)
+            self.assertIsNone(adapter.completion_head(ident,permitted=lambda:False))
+            self.assertEqual(query.call_count,1)
+            repo["databaseId"]=56
+            self.assertIsNone(adapter.completion_head(ident,permitted=lambda:True))
+            repo["databaseId"]=55
+            repo["ref"]["target"]["tree"]["oid"]="e"*40
+            self.assertIsNone(adapter.completion_head(ident,permitted=lambda:True))
+            repo["ref"]["target"]=commit("f"*40,"e"*40)
+            self.assertEqual(adapter.completion_head(ident,permitted=lambda:True),"f"*40)
+            states=iter([True,False])
+            self.assertIsNone(adapter.completion_head(ident,permitted=lambda:next(states)))
