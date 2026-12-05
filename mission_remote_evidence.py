@@ -67,6 +67,31 @@ def changed_paths(comparison,allowed):
     return [out[p] for p in sorted(out)] if 1<=len(out)<=MAX_FILES else None
 
 
+def evidence_manifest(m):
+    """Stable acquisition basis, not the current goal-evaluation manifest.
+
+    Only the first review record is normalized to its original ready state.
+    All other ledger, result, snapshot, regression and verification evidence
+    still participates in the manifest digest. Never modify the live mission.
+    """
+    tasks=m.get("task_ledger",[])
+    if len(tasks)!=1:
+        return None
+    t=tasks[0]
+    review=t.get("review")
+    if not isinstance(review,dict):
+        return build_manifest(m)
+    if (set(review)!={"state","event_id","decision","reason","claimed_at","checkpoint"}
+            or review["state"] not in ("ready","claimed","observed","failed","interrupted","discarded")
+            or review["checkpoint"] is not None
+            or (review["state"]=="ready" and any(review[k] is not None for k in
+                ("event_id","decision","reason","claimed_at")))
+            or (review["state"]!="ready" and review["event_id"]!=t.get("event_id"))):
+        return None
+    ready=dict(state="ready",event_id=None,decision=None,reason=None,claimed_at=None,checkpoint=None)
+    return build_manifest({**m,"task_ledger":[{**t,"review":ready}]})
+
+
 def checkpoint(m,binding,loop,operations):
     """Derive a bounded historical checkpoint from trusted Host records.
 
@@ -137,7 +162,7 @@ def checkpoint(m,binding,loop,operations):
                 or o.get("head_state")!="matched_at_both_reads"
                 or o.get("head_before")!=final or o.get("head_after")!=final):
             return None
-        manifest=build_manifest(m)
+        manifest=evidence_manifest(m)
         if not manifest or manifest["consistency"]!="consistent" or manifest["coverage"]!="observed":
             return None
         changes=changed_paths(o.get("comparison"),g.paths)
