@@ -523,3 +523,22 @@ downgrade or unprotect command. Read-only inspection also covers the existing
 journal when WorkState is disabled. This is not tamper-proof storage; deletion,
 rollback, different profiles/Hosts and other external CWA credentials are
 outside this fence. No live operations are performed by the tests.
+
+
+### SEC-02e2a — profile-wide opaque execution containment
+
+An experimental Gateway profile no longer constructs CLI CWA clients or
+loads CWA auth. Host injection replaces every supplied CWA client with a
+denied client before any lane is constructed, preserving identity sharing
+but retaining no original client references. The centralized send gate
+also rejects all purposes, even an explicitly supplied client. All legacy
+GitHub work in that profile is denied, including unselected aliases, because
+its connector could access a selected repository. Local workspace/test,
+diagnostic and feedback configuration is rejected; the local work and
+shared checkpoint entry points deny execution. This deliberately disables
+legacy main chat, media, mission and collaboration cognition in the protected
+profile. The proposal-only Gateway Developer remains separate. Existing
+non-Gateway profiles are unchanged. A subsequent stateless cognition
+migration is required for a functional protected end-to-end mission.
+This does not sandbox OS processes, constrain other profiles, or restrict
+GitHub account permissions or remote CI workflows. No live activation.

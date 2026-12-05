@@ -676,6 +676,15 @@ class AgentRelay:
                  intent_client: Any = None, *, gateway_factory=None):
         config = namespace_config(config)
         self.profile_lease = None
+        # No opaque CWA client may be reachable in a Gateway profile.
+        from gateway_isolation import isolate_clients,validate_profile
+        self._gateway_cwa_blocked = gateway_factory is not None
+        if self._gateway_cwa_blocked:
+            validate_profile(config)
+            (client,coordinator_client,developer_client,image_client,mission_client,
+             collaboration_cwa_client,intent_client)=isolate_clients(
+                client,coordinator_client,developer_client,image_client,mission_client,
+                collaboration_cwa_client,intent_client)
         try:
             self._initialize(config, api, client, coordinator_client, developer_client, image_client, mission_client, collaboration_cwa_client, intent_client)
             from gateway_route_fence import configure_route
@@ -1167,6 +1176,9 @@ class AgentRelay:
         A unique ID pairs dispatch/completion lines, and elapsed time includes
         the full CWA send. This is not low-level HTTP or token-stream tracing.
         """
+        from gateway_isolation import isolated
+        if isolated(self):
+            raise ValueError("gateway_opaque_cwa_denied")
         # No implicit CWA defaults (which can be Instant rather than High).
         params['model'] = 'gpt-6'
         params['reasoning_effort'] = 'high'
@@ -2503,6 +2515,9 @@ class AgentRelay:
         self.control.admit(generation,launch)
 
     def _verify_shared_checkpoint(self,cp,permitted,generation):
+        from gateway_isolation import isolated
+        if isolated(self):
+            return None
         from local_execution import execution_record
         policy=self._mission_policy(generation)
         repo,branch,sha=cp["repository"],cp["branch"],cp["head_sha"]
@@ -3730,8 +3745,9 @@ class AgentRelay:
         try:
             if delegation not in ('direct', 'coordinated'):
                 raise ValueError('Unknown delegation route')
-            if gateway_required and not use_gateway:
-                raise ValueError('Durable Gateway route required; legacy fallback denied')
+            from gateway_isolation import isolated
+            if (gateway_required or isolated(self)) and not use_gateway:
+                raise ValueError('Gateway profile requires controlled route; legacy fallback denied')
             if use_gateway and (mission_id is None or delegation != 'direct' or not fresh_branch
                     or continuation_base or native_task_no is not None or not branch):
                 raise ValueError('Selected Gateway project requires an eligible first native mission')
@@ -4348,6 +4364,10 @@ class AgentRelay:
             return
         work_id, project, task = payload
         if not self._run_permitted(generation) or not self.work.active(work_id):
+            return
+        from gateway_isolation import isolated
+        if isolated(self):
+            self.work.update(work_id,'failed',0,note='Gateway profile denies local execution')
             return
         from local_codex import CodexRunner
         # WorkState.runner owns the active process and supports /work stop.
@@ -5422,7 +5442,8 @@ class AgentRelay:
                     self._native_worker_lock.release()
 
     def _test_evidence_projects(self):
-        if self.workspace_root is None:
+        from gateway_isolation import isolated
+        if isolated(self) or self.workspace_root is None:
             return frozenset()
         return frozenset(p for p in self.artifact_projects if p in self.work_projects
                          and self.local_tests.get(p)=="unittest")
@@ -6251,24 +6272,31 @@ def main() -> None:
         gateway_factory = factory_from_env(os.environ, config)
         configure_logging(os.getenv('LOG_LEVEL', 'normal'),
                           profile_log_path(config.agent_profile, os.getenv('LOG_FILE', 'logs/agentrelay.log')), root=root)
-        prepare_local_runtime(root)
-        ensure_auth_file(config.auth_file)
-        if config.work_developer_auth_file:
-            ensure_auth_file(config.work_developer_auth_file)
-        from chatgpt_web_adapter import BrowserlessHTTPClient
+        if gateway_factory is None:
+            prepare_local_runtime(root)
+            ensure_auth_file(config.auth_file)
+            if config.work_developer_auth_file:
+                ensure_auth_file(config.work_developer_auth_file)
+            from chatgpt_web_adapter import BrowserlessHTTPClient
+            make_client = BrowserlessHTTPClient
+        else:
+            from gateway_isolation import DisabledCWA,validate_profile
+            validate_profile(config)
+            # Do not load CWA authentication or construct the real adapter.
+            make_client = lambda **kwargs: DisabledCWA()
         api = Telegram(config.telegram_token)
-        client = BrowserlessHTTPClient(auth_file=config.auth_file)
+        client = make_client(auth_file=config.auth_file)
         # Image observations may continue for a short bounded period after
         # ChatGPT responds. Use an independent read client.
-        image_client = (BrowserlessHTTPClient(auth_file=config.auth_file)
+        image_client = (make_client(auth_file=config.auth_file)
                         if config.media_enabled else None)
         coordinator_client = developer_client = None
         if config.work_enabled and config.work_executor == 'github':
-            coordinator_client = BrowserlessHTTPClient(auth_file=config.auth_file)
-            developer_client = BrowserlessHTTPClient(auth_file=config.work_developer_auth_file or config.auth_file)
-        mission_client = BrowserlessHTTPClient(auth_file=config.auth_file) if config.mission_cognition_enabled else None
-        collaboration_cwa_client = BrowserlessHTTPClient(auth_file=config.auth_file) if config.collaboration_cognition_enabled else None
-        intent_client = BrowserlessHTTPClient(auth_file=config.auth_file) if config.project_intent_cognition else None
+            coordinator_client = make_client(auth_file=config.auth_file)
+            developer_client = make_client(auth_file=config.work_developer_auth_file or config.auth_file)
+        mission_client = make_client(auth_file=config.auth_file) if config.mission_cognition_enabled else None
+        collaboration_cwa_client = make_client(auth_file=config.auth_file) if config.collaboration_cognition_enabled else None
+        intent_client = make_client(auth_file=config.auth_file) if config.project_intent_cognition else None
         app = AgentRelay(config, api, client,
                          coordinator_client=coordinator_client,
                          developer_client=developer_client,
