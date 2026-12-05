@@ -4984,7 +4984,9 @@ class AgentRelay:
                         and current['status'] == 'active'
                         and current.get('review', {}).get('state') == 'claimed'
                         and current['review']['event_id'] == event_id):
-                    remote=self._mission_review_remote_context(mission,generation,event_id)
+                    from gateway_isolation import isolated
+                    remote=(self._mission_review_remote_context(mission,generation,event_id)
+                            if isolated(self) else None)
                     if self._run_permitted(generation):
                         decision = (self.mission_cognition.turn(mission,review=True,remote_evidence=remote)
                                     if remote is not None else self.mission_cognition.turn(mission,review=True))
@@ -5036,8 +5038,9 @@ class AgentRelay:
                 if (current and current['mission_id'] == mission['mission_id'] and current['status'] == 'active'
                         and any(r['phase'] == phase and r['event_id'] == event_id and r['state'] == 'claimed'
                                 for r in current.get('recoveries',[]))):
+                    from gateway_isolation import isolated
                     remote=(self._mission_review_remote_context(mission,generation,event_id,recovery=True)
-                            if phase=="review" else None)
+                            if phase=="review" and isolated(self) else None)
                     if self._run_permitted(generation):
                         decision = (self.mission_cognition.turn(mission,review=True,remote_evidence=remote)
                                     if remote is not None else self.mission_cognition.turn(mission,review=(phase == 'review')))
