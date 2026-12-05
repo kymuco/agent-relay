@@ -18,6 +18,7 @@ class RemoteEvidenceTests(TestCase):
         f=fixture.MissionGatewayTests()
         self.addCleanup(f.doCleanups)
         f.setUp()
+        self.f=f
         self.b=f.claim(enabled=True)
         self.assertIsNotNone(self.b)
         self.m=f.f.latest()
@@ -132,3 +133,61 @@ class RemoteEvidenceTests(TestCase):
         with patch("mission_remote_evidence.observe_source",return_value=(o,"")):
             self.assertEqual(observe(cp,permitted=lambda:next(states),enabled=True),
                              (None,"remote_evidence_unconfirmed"))
+
+
+    def test_sec02f5b_one_shot_durable_acquisition_and_safe_projection(self):
+        from contextlib import closing
+        from mission_remote_acquisition import Acquisition,read,summary
+        lane=Acquisition(self.f.store)
+        cp=self.derive()
+        self.m["review"]={"state":"ready"}
+        policy=self.f.policy
+        projects={self.m["project"]:(self.b.grant.repository,self.b.grant.repository_id)}
+        s=cp["source_request"]
+        source=dict(schema_version=1,request_sha256=digest(s),commit_sha=self.final,
+            total_bytes=len(self.raw),files=[text_record("a.py",self.blob,self.raw)])
+        obs=dict(checkpoint_sha256=cp["checkpoint_sha256"],source=source,ci=cp["ci"],
+            execution_authorized=False,semantic_certification=False)
+        with (
+            patch.object(self.f.store,"_with_cognition",return_value=self.m),
+            patch("mission_remote_acquisition.read_checkpoint",return_value=cp),
+        ):
+            self.assertIsNone(lane.claim(policy,{}))
+            self.assertEqual(lane.claim(policy,projects),cp)
+            self.assertTrue(lane.live(cp,policy,projects))
+            self.assertIsNone(lane.claim(policy,projects))
+            self.assertTrue(lane.finish(cp,policy,projects,observation=obs,permitted=True))
+            self.assertFalse(lane.finish(cp,policy,projects,observation=obs,permitted=True))
+            self.assertFalse(lane.live(cp,policy,projects))
+            self.assertIsNone(lane.claim(policy,projects))
+        with closing(self.f.store.journal._connect()) as db:
+            self.assertEqual(read(db,self.b.mission_id)["observation"],obs)
+            public=summary(db,self.b.mission_id)
+            self.assertEqual(public["state"],"observed")
+            self.assertNotIn("source",public)
+            self.assertNotIn("content",public)
+            self.assertFalse(public["semantic_certification"])
+
+    def test_sec02f5b_revocation_discards_and_interrupted_never_replays(self):
+        from contextlib import closing
+        from mission_remote_acquisition import Acquisition,read
+        lane=Acquisition(self.f.store)
+        cp=self.derive()
+        self.m["review"]={"state":"ready"}
+        policy=self.f.policy
+        projects={self.m["project"]:(self.b.grant.repository,self.b.grant.repository_id)}
+        with (
+            patch.object(self.f.store,"_with_cognition",return_value=self.m),
+            patch("mission_remote_acquisition.read_checkpoint",return_value=cp),
+        ):
+            self.assertEqual(lane.claim(policy,projects),cp)
+            revoked=replace(policy,dynamic_origins=frozenset())
+            self.assertFalse(lane.live(cp,revoked,projects))
+            # Reopening a claimed lane never resends network reads.
+            self.assertEqual(lane.recover(),1)
+            self.assertFalse(lane.finish(cp,policy,projects,permitted=True))
+            self.assertIsNone(lane.claim(policy,projects))
+        with closing(self.f.store.journal._connect()) as db:
+            row=read(db,self.b.mission_id)
+            self.assertEqual(row["state"],"interrupted")
+            self.assertIsNone(row["observation"])
