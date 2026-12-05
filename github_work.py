@@ -335,7 +335,7 @@ class BackgroundDeveloper:
 
     def __init__(self, coordinator_client: Any, developer_client: Any,
                  registry: ChatRegistry, send: Callable[..., Any], *,
-                 agent_name: str = 'assistant', github_login: str = ''):
+                 agent_name: str = 'assistant', github_login: str = '', model: str = 'gpt-6'):
         if coordinator_client is developer_client:
             raise ValueError("work lanes must use separate CWA clients")
         self.coordinator = coordinator_client
@@ -344,9 +344,11 @@ class BackgroundDeveloper:
         self.agent_name = agent_name
         self.account_instruction = github_account_instruction(github_login)
         self.send = send
+        from cwa_cognitive_profiles import validate_high
+        self.model, self.effort = validate_high(model, 'high')
 
     def _turn(self, lane: str, client: Any, prompt: str, *, work_id: int) -> str:
-        params: dict[str, Any] = {"model": "gpt-6", "reasoning_effort": "high"}
+        params: dict[str, Any] = {"model": self.model, "reasoning_effort": self.effort}
         conversation = self.registry.get(lane)
         if conversation:
             params["conversation"] = conversation
@@ -356,7 +358,7 @@ class BackgroundDeveloper:
         returned_id = response_conversation_id(result)
         if not conversation:
             self.registry.remember(lane, returned_id)
-            LOG.info('Создан постоянный чат %s · GPT-6 High', lane)
+            LOG.info('Создан постоянный чат %s · %s High', lane, self.model)
         elif returned_id != conversation:
             raise ValueError("CWA returned a different conversation ID; refusing to continue")
         return str(getattr(result, "text", "") or "")
