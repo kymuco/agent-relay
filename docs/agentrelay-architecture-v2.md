@@ -471,3 +471,21 @@ The injected proposer is a test seam, not a proven tool-free transport.
 Fresh caller policy snapshots are used between stages, not a complete
 cross-database fence. Actual runtime routing, transport isolation, result
 integration and independent reconciliation remain disabled/pending.
+
+
+### SEC-02d3a — existing worker route integration (explicit Host injection)
+
+AgentRelay accepts an optional trusted gateway_factory at construction.
+The normal CLI does not supply it. GatewayRuntime selects exact configured
+project aliases and repository numeric identities. Selected projects accept
+only the first direct fresh native mission turn; denial or unsupported mode
+cannot fall back to CWA Developer in this GitHub work lane. The route consumes
+the existing binding and loop, requiring a matching durable commit receipt
+before constructing a Host adapter report. The existing worker independently
+checks remote HEAD, parent, predicted tree and agreed changed paths before
+lineage and CI. Gateway requests cloud CI only, without local test fallback.
+Uncertain submissions produce a blocked report and needs_review. Exclusive
+initialization recovers operation and loop journals. No production provider,
+credentials or CLI activation yet; the injected proposer must be isolated
+separately. Other connector lanes are not covered. Policy snapshots refresh
+between operations but are not a cross-journal atomic fence.

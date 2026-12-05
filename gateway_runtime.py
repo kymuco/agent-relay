@@ -1,0 +1,74 @@
+"""SEC-02d3a: explicit Host injection into the existing GitHub worker route.
+
+The normal CLI does not construct this runtime yet. The injected proposer
+must be independently tool-free; a callable alone cannot prove this.
+No fallback on selected projects. Independent verification and WorkState
+transitions remain in the existing worker path.
+"""
+from dataclasses import dataclass
+from types import MappingProxyType
+from capability_gateway import REPOSITORY
+from collaboration_protocol import matches,SHA_RE
+from github_work import DeveloperReport
+from mission_gateway import MissionBinding
+from mission_gateway_loop import LoopResult
+
+
+@dataclass(frozen=True)
+class RoutedResult:
+    report: DeveloperReport
+    tree_sha: str | None = None
+    uncertain: bool = False
+
+
+class GatewayRuntime:
+    def __init__(self,bridge,loop,adapter,propose,projects):
+        if loop.bridge is not bridge or not callable(propose) or not projects:
+            raise ValueError("gateway_runtime_configuration")
+        selected={}
+        for alias,value in projects.items():
+            if (not isinstance(alias,str) or not alias or type(value) is not tuple or len(value)!=2
+                    or not matches(value[0],REPOSITORY) or type(value[1]) is not int or value[1]<=0):
+                raise ValueError("gateway_project_configuration")
+            selected[alias]=value
+        self.bridge,self.loop,self.adapter,self.propose=bridge,loop,adapter,propose
+        self.projects=MappingProxyType(selected)
+
+    def selects(self,project):
+        return project in self.projects
+
+    def recover(self):
+        # Exclusive Host initialization only, no replay.
+        self.bridge.ledger.recover()
+        self.loop.recover()
+
+    def execute(self,*,project,repository,mission_id,work_id,branch,base_sha,policy_reader):
+        selected=self.projects.get(project)
+        if (selected is None or selected[0]!=repository or not matches(base_sha,SHA_RE)):
+            raise ValueError("gateway_repository_scope")
+        policy=policy_reader()
+        if policy.projects.get(project)!=repository or policy.execution_enabled is not True:
+            raise ValueError("gateway_policy_denied")
+        binding=self.bridge.claim(mission_id,work_id,selected[1],policy,enabled=True)
+        if type(binding) is not MissionBinding:
+            raise ValueError("gateway_binding_denied")
+        if (binding.grant.repository!=repository or binding.grant.branch!=branch
+                or binding.grant.base_sha!=base_sha):
+            raise ValueError("gateway_binding_mismatch")
+        result=self.loop.run(binding,self.adapter,self.propose,policy_reader,enabled=True)
+        history=self.bridge.ledger.status(binding.grant.authority_id)
+        uncertain=any(r["state"] in ("submitted","uncertain") for r in history)
+        if type(result) is LoopResult and result.state=="commit_observed" and not uncertain:
+            commits=[r["result"] for r in history if r["operation"]=="commit_files" and r["state"]=="observed"]
+            if (len(commits)!=1 or not isinstance(commits[0],dict)
+                    or not matches(result.commit_sha,SHA_RE) or not matches(result.tree_sha,SHA_RE)
+                    or commits[0].get("commit_sha")!=result.commit_sha
+                    or commits[0].get("tree_sha")!=result.tree_sha):
+                raise ValueError("gateway_receipt_mismatch")
+            return RoutedResult(DeveloperReport("ready",repository,branch,result.commit_sha,
+                "Gateway recorded matching mutation response; independent verification pending.",
+                verification=dict(route="cloud",reason="Gateway route permits CI observation only.")),
+                result.tree_sha)
+        return RoutedResult(DeveloperReport("blocked",repository,"","",
+            "Gateway stopped; no independently verified commit. No automatic fallback."),
+            uncertain=uncertain or (type(result) is LoopResult and result.state=="uncertain"))

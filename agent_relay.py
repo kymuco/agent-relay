@@ -673,11 +673,19 @@ class AgentRelay:
     def __init__(self, config: Config, api: Any, client: Any,
                  coordinator_client: Any = None, developer_client: Any = None,
                  image_client: Any = None, mission_client: Any = None, collaboration_cwa_client: Any = None,
-                 intent_client: Any = None):
+                 intent_client: Any = None, *, gateway_factory=None):
         config = namespace_config(config)
         self.profile_lease = None
         try:
             self._initialize(config, api, client, coordinator_client, developer_client, image_client, mission_client, collaboration_cwa_client, intent_client)
+            self._gateway_runtime = None
+            if gateway_factory is not None:
+                from gateway_runtime import GatewayRuntime
+                runtime = gateway_factory(self)
+                if type(runtime) is not GatewayRuntime or runtime.bridge.store is not self.missions:
+                    raise ValueError("invalid Gateway runtime")
+                runtime.recover()
+                self._gateway_runtime = runtime
         except BaseException:
             if self.profile_lease is not None:
                 self.profile_lease.close()
@@ -3708,11 +3716,18 @@ class AgentRelay:
         if not permitted():
             return
         repo = self.work_repos[project]
+        from gateway_runtime import GatewayRuntime
+        route = getattr(self, "_gateway_runtime", None)
+        use_gateway = type(route) is GatewayRuntime and route.selects(project)
+        gateway_result = None
         stage = 'delegation'
         feedback_attempts = 0
         try:
             if delegation not in ('direct', 'coordinated'):
                 raise ValueError('Unknown delegation route')
+            if use_gateway and (mission_id is None or delegation != 'direct' or not fresh_branch
+                    or continuation_base or native_task_no is not None or not branch):
+                raise ValueError('Selected Gateway project requires an eligible first native mission')
             if delegation == 'direct' and (not branch or not human_request.strip()):
                 raise ValueError('Direct delegation requires admitted native scope')
             LOG.info('GitHub-задача #%s · delegation=%s', work_id, delegation)
@@ -3790,22 +3805,32 @@ class AgentRelay:
                         work_id, ('developer' if delegation == 'direct' else 'coordinator')
                         if round_no == 1 else 'revision')
                 stage = 'developer'
-                if mission_id is not None:
-                    started = self.control.admit(generation, lambda: self.missions.begin_worker_turn(
-                        mission_id, work_id, self._mission_policy(generation)))
-                    if not started:
-                        return
-                report = self._background.run(
-                    work_id=work_id, project=project, repo=repo, task=task,
-                    previous_sha=previous_sha, permitted=permitted,
-                    verification_capabilities=caps,
-                    **({'branch': branch, 'human_request': human_request,
-                        'delegation': delegation} if branch else {}),
-                    **({'fresh_branch': True} if fresh_branch else {}),
-                    **({'pinned_base_sha': pinned_base_sha} if pinned_base_sha else {}),
-                    **({'continuation_base': continuation_base} if continuation_base else {}),
-                    on_phase=(lambda phase: self.progress.update(work_id, phase))
-                             if self.progress is not None else None)
+                if use_gateway:
+                    stage = 'gateway developer'
+                    def gateway_policy():
+                        snapshot = self._mission_policy(generation)
+                        return snapshot if permitted() else replace(snapshot, execution_enabled=False)
+                    gateway_result = route.execute(
+                        project=project, repository=repo, mission_id=mission_id, work_id=work_id,
+                        branch=branch, base_sha=pinned_base_sha, policy_reader=gateway_policy)
+                    report = gateway_result.report
+                else:
+                    if mission_id is not None:
+                        started = self.control.admit(generation, lambda: self.missions.begin_worker_turn(
+                            mission_id, work_id, self._mission_policy(generation)))
+                        if not started:
+                            return
+                    report = self._background.run(
+                        work_id=work_id, project=project, repo=repo, task=task,
+                        previous_sha=previous_sha, permitted=permitted,
+                        verification_capabilities=caps,
+                        **({'branch': branch, 'human_request': human_request,
+                            'delegation': delegation} if branch else {}),
+                        **({'fresh_branch': True} if fresh_branch else {}),
+                        **({'pinned_base_sha': pinned_base_sha} if pinned_base_sha else {}),
+                        **({'continuation_base': continuation_base} if continuation_base else {}),
+                        on_phase=(lambda phase: self.progress.update(work_id, phase))
+                                 if self.progress is not None else None)
                 if mission_id is not None and report is not None:
                     self.missions.record_worker_return(mission_id, **(
                         {'task_no':native_task_no} if native_task_no is not None else
@@ -3832,6 +3857,7 @@ class AgentRelay:
                     child = read_commit_identity(repo,report.commit_sha,permitted=permitted)
                     if (not child or child.get('sha') != report.commit_sha
                             or child.get('parents') != [expected_parent]
+                            or (use_gateway and child.get('tree') != gateway_result.tree_sha)
                             or not verify_remote_branch(self.work_projects[project],repo,report.branch,report.commit_sha)):
                         raise ValueError('Mission commit lineage or remote head mismatch')
                     if not permitted():
@@ -4220,6 +4246,9 @@ class AgentRelay:
             if execution is not None and execution['status'] != 'passed':
                 target_status = 'needs_review'
                 title = 'Коммит подтверждён; ' + execution_label(execution, workspace, report.commit_sha)
+            if use_gateway and gateway_result is not None and gateway_result.uncertain:
+                target_status = 'needs_review'
+                title = 'Gateway: неопределённая операция; повтор запрещён'
             if feedback_issue:
                 target_status = 'needs_review'
                 title = 'Коммит подтверждён ранее; Feedback Loop: ' + feedback_issue
