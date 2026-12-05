@@ -214,3 +214,51 @@ class ChainTests(unittest.TestCase):
                 {"offer":{"dependencies":["a"*32]}},{}))
             self.assertIsNone(dependency_base(db,self.a.neg,{"manifest":self.m},
                 {"offer":{"dependencies":["a"*32,"b"*32]}},{}))
+
+
+    def test_sec02f5e2_remote_completion_actual_report_review_and_chain_ack(self):
+        from test_collaboration_dynamic_evidence import remote_completed_fixture
+        self.setup_bridge()
+        self.accepted()
+        self.enable()
+        self.step()
+        m=self.latest()
+        observed,cp,desc=remote_completed_fixture(m,m["shared_origin"])
+        self.ci_run["head_branch"]=m["integration_branch"]
+        # Real projection, native report and peer gate; remote Git and
+        # prior terminal mission evidence are controlled fixtures.
+        with patch("mission_snapshot.candidate",return_value=cp):
+            self.bridge.observe(lambda origin:observed)
+        self.assertTrue(self.report_tick())
+        report=read_message(self.remote.posts[-1]["body"])
+        self.assertEqual(report["kind"],"report")
+        self.assertEqual(report["payload"]["evidence"],desc)
+        self.assertIsNone(desc["test_observation_sha256"])
+        self.review_root()
+        self.job["conclusion"]="failure"
+        self.review_tick()
+        self.assertEqual(self.view(self.b)["commitments"][0]["state"],"reported")
+        self.assertEqual(len(self.remote.posts),3)
+        self.job["conclusion"]="success"
+        self.assertTrue(self.tick(self.b))
+        self.assertEqual(read_message(self.remote.posts[-1]["body"])["kind"],"acknowledge")
+        self.assertEqual(len(self.remote.posts),4)
+        self.assertEqual(self.view(self.b)["commitments"][0]["state"],"acknowledged")
+        self.assertFalse(self.view(self.b)["execution_authorized"])
+
+    def test_sec02f5e2_bad_remote_descriptor_is_not_legacy_success_report(self):
+        from test_collaboration_dynamic_evidence import remote_completed_fixture
+        self.setup_bridge()
+        self.accepted()
+        self.enable()
+        self.step()
+        m=self.latest()
+        observed,cp,_=remote_completed_fixture(m,m["shared_origin"])
+        observed["remote_evidence"]={}
+        with patch("mission_snapshot.candidate",return_value=cp):
+            self.bridge.observe(lambda origin:observed)
+        self.assertTrue(self.report_tick())
+        report=read_message(self.remote.posts[-1]["body"])
+        self.assertEqual(report["kind"],"report")
+        self.assertEqual(report["payload"]["status"],"unknown")
+        self.assertNotIn("evidence",report["payload"])

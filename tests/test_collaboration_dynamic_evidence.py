@@ -152,3 +152,70 @@ class EvidenceTransportTests(unittest.TestCase):
         self.assertEqual(self.view(self.b)["commitments"][0]["report"]["evidence"],descriptor())
         self.assertFalse(self.view(self.b)["execution_authorized"])
         self.assertEqual(len(self.remote.posts),3)
+
+
+
+def remote_completed_fixture(m,origin):
+    """Controlled historical records, not a claim of real worker execution."""
+    from mission_continuation import digest
+    from mission_regression import compare_trees
+    from collaboration_dynamic_evidence import remote_scope_descriptor
+    old={}
+    new={"a.py":dict(path="a.py",type="blob",mode="100644",sha=BLOB)}
+    comparison=compare_trees(old,new)
+    observation=dict(head_state="matched_at_both_reads",head_before=HEAD,head_after=HEAD,
+                     comparison=comparison,required_artifacts=[])
+    cp=dict(task_no=1,commit_sha=HEAD,parent_sha=PARENT,base_sha=PARENT,
+            base_tree=PARENT_TREE,commit_tree=TREE)
+    snap=dict(state="observed",request=cp,observation=observation,observation_sha256=digest(observation))
+    delta=[dict(path="a.py",change="added",before_blob=None,git_blob_sha=BLOB)]
+    desc=remote_scope_descriptor(delta,PARENT,PARENT_TREE,TREE,HEAD,
+                                 snap["observation_sha256"],origin["paths"])
+    basis=dict(base_sha=PARENT,base_tree=PARENT_TREE,head_tree=TREE,
+               assessment_sha256="1"*64,checkpoint_sha256="2"*64,observation_sha256="3"*64,
+               scope_descriptor=desc)
+    record=dict(completion_kind="host_admitted_remote_model_assessment",
+        mission_id=m["mission_id"],repository=m["repository"],branch=m["integration_branch"],
+        head_sha=HEAD,original_goal=m["goal"],original_criteria=m["criteria"],
+        semantic_certification=False,execution_authorized=False,merge_authorized=False,
+        remote_goal_basis=basis,admission=dict(identity=dict(remote_goal=basis,head_sha=HEAD),
+            observed_head=HEAD,checks={k:"pass" for k in ("formal_finish_authority","remote_head",
+                                                        "checkpoint_recheck","remote_evidence_identity")}))
+    return {**m,"status":"completed","shared_origin":origin,"max_tasks":1,"used_tasks":1,
+        "integration":dict(head_sha=HEAD,initial_base_sha=PARENT,base_tree=PARENT_TREE),
+        "completion":{**record,"completion_sha256":digest(record)},
+        "remote_goal":dict(evaluation_sha256=basis["assessment_sha256"]),
+        "remote_evidence":dict(checkpoint_sha256=basis["checkpoint_sha256"],
+                               observation_sha256=basis["observation_sha256"]),
+        "project_snapshots":[snap]},cp,desc
+
+
+class RemoteProjectionTests(unittest.TestCase):
+    def test_remote_descriptor_uses_exact_delta_not_test_claim(self):
+        from collaboration_dynamic_evidence import remote_scope_descriptor
+        changes=[dict(path="a.py",change="added",before_blob=None,git_blob_sha=BLOB)]
+        d=remote_scope_descriptor(changes,PARENT,PARENT_TREE,TREE,HEAD,"f"*64,["a.py"])
+        self.assertEqual(d,{**descriptor(),"test_observation_sha256":None})
+        self.assertIsNone(remote_scope_descriptor(changes,PARENT,PARENT_TREE,TREE,HEAD,"f"*64,["b.py"]))
+        self.assertIsNone(remote_scope_descriptor([{**changes[0],"change":"modified"}],PARENT,PARENT_TREE,TREE,HEAD,"f"*64,["a.py"]))
+
+    def test_remote_projection_revalidates_exact_snapshot_and_no_private_text(self):
+        origin=dict(paths=["a.py"],base=dict(ref="refs/heads/main",sha=PARENT),
+                    dynamic=dict(owner=42,base_tree=PARENT_TREE))
+        m,cp,desc=remote_completed_fixture(dict(mission_id="a"*32,repository=REPO,
+            integration_branch="agentrelay/bot-42/mission-"+"a"*32,goal="Boundary",criteria=["Check"]),origin)
+        with patch("mission_snapshot.candidate",return_value=cp):
+            d=project(m,origin)
+            self.assertEqual(d,desc)
+            self.assertEqual(d["delta_sha256"],manifest_digest(CHANGES))
+            self.assertIsNone(d["test_observation_sha256"])
+            self.assertEqual(set(d),set(descriptor()))
+            self.assertNotIn("owner",json.dumps(d))
+            for field in ("remote_goal","remote_evidence"):
+                self.assertIsNone(project({**m,field:{}},origin))
+            bad=deepcopy(m)
+            bad["project_snapshots"][0]["observation"]["head_after"]="9"*40
+            self.assertIsNone(project(bad,origin))
+            bad=deepcopy(m)
+            bad["completion"]["remote_goal_basis"]["scope_descriptor"]["delta_sha256"]="9"*64
+            self.assertIsNone(project(bad,origin))

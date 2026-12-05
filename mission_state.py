@@ -210,6 +210,8 @@ class MissionStore:
             initialize_snapshot(db)
             from mission_remote_acquisition import initialize as initialize_remote_evidence
             initialize_remote_evidence(db)
+            from mission_remote_goal_state import initialize as initialize_remote_goal
+            initialize_remote_goal(db)
             initialize_source_evidence(db)
             initialize_test_evidence(db)
             initialize_post_verification(db)
@@ -739,6 +741,13 @@ class MissionStore:
                     raw=db.execute("SELECT grant_body FROM missions WHERE mission_id=?",(mission["mission_id"],)).fetchone()
                     if not raw or not valid_post_goal_record(mission,raw[0]):
                         raise ValueError("post goal authority identity mismatch")
+            from mission_remote_goal_state import summary as remote_goal_summary
+            remote_goal=remote_goal_summary(db,mission["mission_id"])
+            if remote_goal:
+                if goal_eval:
+                    raise ValueError("mixed goal evaluation routes")
+                mission["remote_goal"]=remote_goal
+                mission["used_decisions"]+=remote_goal["decision_debits"]
             completion=read_completion(db,mission["mission_id"])
             if bool(completion)!=(mission["status"]=="completed"):
                 raise ValueError("completion lifecycle mismatch")
@@ -768,7 +777,15 @@ class MissionStore:
         row=db.execute("SELECT grant_body,status,ended_at,end_reason FROM missions ORDER BY seq DESC LIMIT 1").fetchone()
         return row,self._with_cognition(db,self._row(row))
 
-    def claim_completion(self,policy,*,idle,mode="manual",mission_id=None,owner_user_id=None,message_id=None):
+    @staticmethod
+    def _completion_preview(db,m,policy,*,owner,mode,idle,now,remote_projects=None):
+        if m.get("remote_goal"):
+            from mission_remote_completion import preview
+            return preview(db,m,policy,owner=owner,mode=mode,idle=idle,now=now,projects=remote_projects)
+        return finish_candidate(m,policy,owner=owner,mode=mode,idle=idle,now=now)
+
+    def claim_completion(self,policy,*,idle,mode="manual",mission_id=None,owner_user_id=None,message_id=None,
+                         remote_projects=None):
         """Persist a one-shot claim before network I/O; never renew development."""
         if mode not in ("manual","automatic") or idle is not True:
             return None
@@ -792,7 +809,8 @@ class MissionStore:
                 mission_id,owner_user_id,message_id=m["mission_id"],m["owner_user_id"],m["message_id"]
             elif m["mission_id"]!=mission_id or m["owner_user_id"]!=owner_user_id:
                 return None
-            p=finish_candidate(m,policy,owner=owner_user_id,mode=mode,idle=idle,now=now)
+            p=self._completion_preview(db,m,policy,owner=owner_user_id,mode=mode,idle=idle,now=now,
+                                       remote_projects=remote_projects)
             if p is None:
                 return None
             if mode=="manual":
@@ -819,7 +837,7 @@ class MissionStore:
                 return None
             return req
 
-    def _completion_current(self,db,req,policy,now,idle):
+    def _completion_current(self,db,req,policy,now,idle,remote_projects=None):
         row,m=self._completion_latest(db)
         if (not m or m["mission_id"]!=req["mission_id"]
                 or m["status"]!=req["source_status"] or m.get("ended_at")!=req["source_ended_at"]
@@ -830,21 +848,22 @@ class MissionStore:
         a=m.get("completion_attempt") or {}
         if a.get("state")!="claimed" or a.get("request")!=req:
             return None,None
-        p=finish_candidate(m,policy,owner=req["owner_user_id"],mode=req["mode"],idle=idle,now=now)
+        p=self._completion_preview(db,m,policy,owner=req["owner_user_id"],mode=req["mode"],idle=idle,now=now,
+                                   remote_projects=remote_projects)
         if not p or p["identity"]!=req["identity"]:
             return None,None
         return m,p
 
-    def completion_claim_live(self,req,policy,*,idle):
+    def completion_claim_live(self,req,policy,*,idle,remote_projects=None):
         with closing(self.journal._connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
             self.journal._check_identity(db)
             now=int(self.clock())
             self._refresh(db,policy,now)
-            m,p=self._completion_current(db,req,policy,now,idle)
+            m,p=self._completion_current(db,req,policy,now,idle,remote_projects)
             return p is not None
 
-    def finish_completion(self,req,policy,*,idle,head=None,observed_at=None,permitted=True):
+    def finish_completion(self,req,policy,*,idle,head=None,observed_at=None,permitted=True,remote_projects=None):
         """Commit the report and lifecycle together, or persist only a blocked attempt."""
         with closing(self.journal._connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
@@ -857,7 +876,7 @@ class MissionStore:
                 return None
             if json.loads(attempt[0])!=req or attempt[1]!=checkpoint_digest(req):
                 raise ValueError("completion claim identity mismatch")
-            m,p=self._completion_current(db,req,policy,now,idle) if permitted is True else (None,None)
+            m,p=self._completion_current(db,req,policy,now,idle,remote_projects) if permitted is True else (None,None)
             reason=None
             if not p:
                 reason="grant_or_checkpoint_changed"
@@ -872,7 +891,11 @@ class MissionStore:
                 db.execute("""UPDATE mission_completion_attempts SET state='blocked',ended_at=?,reason=?
                     WHERE attempt_id=? AND state='claimed'""",(now,reason,req["attempt_id"]))
                 return dict(state="blocked",reason=reason)
-            record=completion_record_body(m,req,p,head=head,observed_at=observed_at,now=now)
+            if "remote_goal" in req["identity"]:
+                from mission_remote_completion import record as remote_record
+                record=remote_record(m,req,p,head=head,observed_at=observed_at,now=now)
+            else:
+                record=completion_record_body(m,req,p,head=head,observed_at=observed_at,now=now)
             checksum=checkpoint_digest(record)
             db.execute("INSERT INTO mission_completion_records VALUES (?,?,?)",
                 (m["mission_id"],json.dumps(record,ensure_ascii=False,sort_keys=True),checksum))

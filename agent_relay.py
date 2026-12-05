@@ -1068,6 +1068,8 @@ class AgentRelay:
             self.missions.recover_snapshot()
             from mission_remote_acquisition import Acquisition
             Acquisition(self.missions).recover()
+            from mission_remote_goal_state import RemoteGoal
+            RemoteGoal(self.missions).recover()
             self.missions.recover_source_evidence()
             self.missions.recover_scope_evidence()
             self.missions.recover_test_evidence()
@@ -3077,6 +3079,9 @@ class AgentRelay:
                 reply=self._start_source_evidence(mid,sender['id'],message['message_id'],generation,recovery=verb=='source-recover')
             elif verb == 'source-evidence' and not argument:
                 reply=source_evidence_status(self.missions.latest(self._mission_policy()))
+            elif verb == 'remote-goal' and not argument:
+                from mission_remote_goal_state import status as remote_goal_status
+                reply=remote_goal_status(self.missions.latest(self._mission_policy()))
             elif verb == 'remote-evidence' and not argument:
                 from mission_remote_acquisition import status as remote_status
                 reply=remote_status(self.missions.latest(self._mission_policy()))
@@ -3283,7 +3288,7 @@ class AgentRelay:
                 reply = 'Разрешение миссии отозвано.' if changed else 'Активная миссия с таким ID не найдена.'
             else:
                 reply = (f'/mission@{self.bot_username} start <проект> <минуты> <решения> <задачи> <ходы исполнителей> '
-                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete / start-autonomous-evidence (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · goal-diagnostics · semantic-repair · evaluate-goal · retry-goal <mission_id> · post-retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · remote-evidence · source-acquire <mission_id> · source-recover <mission_id> · source-evidence · scope-acquire <mission_id> · scope-evidence [page] · auto-evidence · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
+                         '| <цель> | <критерий; критерий> · start-admission / start-execute / start-execute-review / start-integrate / start-autonomous / start-autonomous-complete / start-autonomous-evidence (тот же формат) · review <mission_id> · retry-review <mission_id> · continue-preview <mission_id> · continue-execute <mission_id> · renew <mission_id> <минуты> · review-accumulated <mission_id> · retry-accumulated <mission_id> <task_no> · autonomous-preview · goal-contract · goal-diagnostics · semantic-repair · evaluate-goal · retry-goal <mission_id> · post-retry-goal <mission_id> · goal-recovery · goal-evaluation [C01..C08] · completion-preview · complete <mission_id> · completion · manifest · snapshot · remote-evidence · remote-goal · source-acquire <mission_id> · source-recover <mission_id> · source-evidence · scope-acquire <mission_id> · scope-evidence [page] · auto-evidence · test-acquire <mission_id> · post-test-acquire <mission_id> · post-verification · test-evidence [page] · verification [номер задачи] · regression [номер задачи] · post-commit [номер задачи] · recover-verification <mission_id> <task_no> <sha> | <пути> · ledger [страница] · status · revoke <mission_id>')
         except MissionRejected as exc:
             reply = 'Миссия не изменена: ' + str(exc)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -6040,6 +6045,9 @@ class AgentRelay:
                     self._native_worker_lock.release()
 
     def _tick_auto_evidence(self):
+        from gateway_isolation import isolated
+        if isolated(self):
+            return
         if (self.missions is None or self.work is None or self.mission_cognition is None
                 or not self.config.mission_execution_enabled or self.config.action_mode!='execute'
                 or self.config.work_executor!='github' or self._shutdown.is_set() or self.control.paused):
@@ -6062,7 +6070,97 @@ class AgentRelay:
         except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
             LOG.warning("Automatic evidence deferred (%s)",type(exc).__name__)
 
+    def _remote_goal_route(self):
+        from gateway_isolation import isolated
+        from gateway_cognition import GatewayCognition
+        from gateway_model import ProposalTransport
+        if not isolated(self):
+            return None,{}
+        c=getattr(self,"_gateway_cognition",None)
+        r=getattr(self,"_gateway_runtime",None)
+        projects=self._remote_evidence_projects()
+        if (not projects or type(c) is not GatewayCognition or r is None
+                or type(r.propose) is not ProposalTransport or c._transport is not r.propose
+                or getattr(self.mission_cognition,"stateless",None)!=c.mission_text):
+            return None,{}
+        return c,projects
+
+    def _run_remote_goal(self,req,generation):
+        from mission_remote_goal_state import RemoteGoal
+        lane=RemoteGoal(self.missions)
+        text,reason=None,"turn_failed"
+        try:
+            c,projects=self._remote_goal_route()
+            if c is not None and self._run_permitted(generation) and not self._shutdown.is_set():
+                policy=self._mission_policy(generation)
+                p=self.control.admit(generation,lambda:lane.prompt_for(req,policy,projects))
+                current,current_projects=self._remote_goal_route()
+                if (p is not None and current is c and current_projects==projects
+                        and self._run_permitted(generation) and not self._shutdown.is_set()):
+                    try:
+                        text=c.mission_text(p)
+                    except Exception:
+                        reason="transport_failed"
+        except Exception:
+            LOG.warning("Remote goal assessment unavailable; no replay")
+        finally:
+            try:
+                c,projects=self._remote_goal_route()
+                allowed=bool(c is not None and self._run_permitted(generation)
+                             and not self._shutdown.is_set())
+                policy=self._mission_policy(generation)
+                saved=self.control.admit(generation,lambda:lane.finish(req,policy,projects,
+                    text=text,reason=reason,permitted=allowed))
+                if saved is not True:
+                    lane.finish(req,self._mission_policy(),{},permitted=False)
+                else:
+                    LOG.info("SEC-02f5d2 · remote goal attempt recorded · no completion")
+            except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+                LOG.warning("Remote goal result not recorded (%s); no replay",type(exc).__name__)
+            finally:
+                self._native_worker_lock.release()
+
+    def _tick_remote_goal(self):
+        from mission_remote_goal_state import RemoteGoal
+        if (self.missions is None or self.work is None or self.mission_cognition is None
+                or not self.config.mission_execution_enabled or self.config.action_mode!="execute"
+                or self.config.work_executor!="github" or self._shutdown.is_set() or self.control.paused):
+            return
+        c,projects=self._remote_goal_route()
+        if c is None or (self._mission_thread is not None and self._mission_thread.is_alive()):
+            return
+        if not self._native_worker_lock.acquire(blocking=False):
+            return
+        lane=RemoteGoal(self.missions)
+        req=None
+        launched=False
+        generation=self.control.generation()
+        try:
+            if self.work.admission_snapshot().get("status") in ("queued","running"):
+                return
+            policy=self._mission_policy(generation)
+            req=self.control.admit(generation,lambda:lane.claim(policy,projects))
+            if req is None:
+                return
+            self._mission_thread=threading.Thread(target=self._run_remote_goal,args=(req,generation),
+                daemon=True,name="AgentRelayRemoteGoal")
+            self._start_managed_thread(self._mission_thread)
+            launched=True
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            LOG.warning("Remote goal deferred (%s)",type(exc).__name__)
+        finally:
+            if not launched:
+                try:
+                    if req is not None:
+                        lane.finish(req,self._mission_policy(),{},permitted=False)
+                finally:
+                    self._native_worker_lock.release()
+
     def _tick_goal_evaluation(self):
+        from gateway_isolation import isolated
+        if isolated(self):
+            self._tick_remote_goal()
+            return
         if (self.missions is None or self.work is None or self.mission_cognition is None
                 or not self.config.mission_execution_enabled or self.config.action_mode!='execute'
                 or self.config.work_executor!='github' or self._shutdown.is_set() or self.control.paused):
@@ -6145,17 +6243,32 @@ class AgentRelay:
         mid=req["mission_id"]
         def idle():
             return self.work.admission_snapshot().get("status") not in ("queued","running")
+        cp=req["identity"]
+        remote="remote_goal" in cp
+        def route():
+            if not remote:
+                return {}
+            from github_gateway_mutation import GitHubMutationAdapter
+            c,projects=self._remote_goal_route()
+            runtime=getattr(self,"_gateway_runtime",None)
+            if c is None or runtime is None or type(runtime.adapter) is not GitHubMutationAdapter:
+                return {"remote_projects":{}}
+            return {"remote_projects":projects}
         def permitted():
             return (self._run_permitted(generation) and self.missions.completion_claim_live(
-                req,self._mission_policy(generation),idle=idle()))
+                req,self._mission_policy(generation),idle=idle(),**route()))
         result=None
         try:
-            cp=req["identity"]
-            head=completion_read_head(cp["repository"],cp["branch"],permitted=permitted) if permitted() else None
+            head=None
+            if permitted():
+                if remote:
+                    head=self._gateway_runtime.adapter.completion_head(cp,permitted=permitted)
+                else:
+                    head=completion_read_head(cp["repository"],cp["branch"],permitted=permitted)
             stamp=int(self.missions.clock())
             if self._run_permitted(generation):
                 result=self.control.admit(generation,lambda:self.missions.finish_completion(
-                    req,self._mission_policy(generation),idle=idle(),head=head,observed_at=stamp))
+                    req,self._mission_policy(generation),idle=idle(),head=head,observed_at=stamp,**route()))
             if result is None:
                 result=self.missions.finish_completion(req,self._mission_policy(),idle=False,permitted=False)
         except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
@@ -6195,9 +6308,14 @@ class AgentRelay:
         req=None
         launched=False
         try:
+            from gateway_isolation import isolated
+            options={}
+            if isolated(self):
+                c,projects=self._remote_goal_route()
+                options={"remote_projects":projects if c is not None else {}}
             req=self.control.admit(generation,lambda:self.missions.claim_completion(
                 self._mission_policy(generation),idle=self.work.admission_snapshot().get("status") not in ("queued","running"),
-                mode=mode,mission_id=mission_id,owner_user_id=owner_user_id,message_id=message_id))
+                mode=mode,mission_id=mission_id,owner_user_id=owner_user_id,message_id=message_id,**options))
             if req is None:
                 return "Mission Completion · blocked · admission_not_ready_or_already_claimed"
             self._mission_thread=threading.Thread(target=self._run_mission_completion,args=(req,generation),
@@ -6219,7 +6337,9 @@ class AgentRelay:
         try:
             m=self.missions.latest(self._mission_policy())
             if (not m or m.get("status")!="active" or m.get("completion_policy")!=AUTO_COMPLETION
-                    or m.get("completion_attempt") or (m.get("goal_evaluation") or {}).get("state")!="observed"):
+                    or m.get("completion_attempt")
+                    or ((m.get("goal_evaluation") or {}).get("state")!="observed"
+                        and (m.get("remote_goal") or {}).get("state")!="observed")):
                 return
             self._start_mission_completion(self.control.generation(),mode="automatic")
         except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:

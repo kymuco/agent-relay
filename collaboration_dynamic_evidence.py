@@ -32,8 +32,101 @@ def regular(entry):
             and entry[0]=="blob" and entry[1] in ("100644","100755") and matches(entry[2],SHA_RE))
 
 
+def remote_scope_descriptor(changes,parent,parent_tree,head_tree,head,snapshot_sha256,allowed):
+    """Same wire schema as native scope evidence; no test bundle is asserted.
+
+    The caller supplies a validated complete path delta, not sampled file
+    names. For the remote lane the scope digest identifies the exact
+    project-snapshot observation admitted at completion.
+    """
+    try:
+        if (not isinstance(changes,list) or not changes or not valid_paths(allowed,4)):
+            return None
+        delta=[]
+        for c in changes:
+            if (not isinstance(c,dict) or set(c)!={"path","change","before_blob","git_blob_sha"}
+                    or c["path"] not in allowed or not matches(c["git_blob_sha"],SHA_RE)):
+                return None
+            old=c["before_blob"]
+            new=c["git_blob_sha"]
+            if (c["change"] not in ("added","modified")
+                    or (c["change"]=="added" and old is not None)
+                    or (c["change"]=="modified" and (not matches(old,SHA_RE) or old==new))):
+                return None
+            delta.append(dict(path=c["path"],change=c["change"],
+                before=["blob","100644",old] if old is not None else None,
+                after=["blob","100644",new]))
+        d=dict(schema=SCHEMA,parent_sha=parent,parent_tree=parent_tree,head_tree=head_tree,
+            changed_paths=[r["path"] for r in delta],delta_sha256=manifest_digest(delta),
+            scope_observation_sha256=snapshot_sha256,test_observation_sha256=None)
+        return d if valid_descriptor(d,head) else None
+    except (ValueError,TypeError,KeyError,AttributeError,RecursionError):
+        return None
+
+
+def project_remote(m,origin):
+    """Recheck a remote completion's redacted scope against Host history.
+
+    Neither the remote assessment nor its completion digest is independent
+    proof. Peer source/CI verification still uses the existing chain gate.
+    This projection performs no I/O and never exports source text.
+    """
+    from mission_continuation import digest
+    from mission_remote_evidence import changed_paths
+    from mission_snapshot import candidate
+    try:
+        r=m["completion"]
+        i=m["integration"]
+        head=i["head_sha"]
+        if (m["status"]!="completed" or m["shared_origin"]!=origin
+                or m["max_tasks"]!=1 or m["used_tasks"]!=1
+                or r["completion_kind"]!="host_admitted_remote_model_assessment"
+                or r["completion_sha256"]!=digest({k:v for k,v in r.items() if k!="completion_sha256"})
+                or r["mission_id"]!=m["mission_id"] or r["repository"]!=m["repository"]
+                or r["branch"]!=m["integration_branch"] or r["head_sha"]!=head
+                or r["original_goal"]!=m["goal"] or r["original_criteria"]!=m["criteria"]
+                or any(r[k] is not False for k in ("semantic_certification","execution_authorized","merge_authorized"))):
+            return None
+        basis=r["remote_goal_basis"]
+        adm=r["admission"]
+        if (adm["identity"]["remote_goal"]!=basis or adm["observed_head"]!=head
+                or adm["identity"]["head_sha"]!=head
+                or any(adm["checks"].get(k)!="pass" for k in
+                       ("formal_finish_authority","remote_head","checkpoint_recheck","remote_evidence_identity"))
+                or basis["base_sha"]!=i["initial_base_sha"] or basis["base_tree"]!=i["base_tree"]
+                or basis["assessment_sha256"]!=(m.get("remote_goal") or {}).get("evaluation_sha256")
+                or basis["checkpoint_sha256"]!=(m.get("remote_evidence") or {}).get("checkpoint_sha256")
+                or basis["observation_sha256"]!=(m.get("remote_evidence") or {}).get("observation_sha256")):
+            return None
+        cp=candidate({**m,"status":"active"})
+        snapshots=m.get("project_snapshots",[])
+        if (not cp or len(snapshots)!=1 or cp["task_no"]!=1
+                or cp["commit_sha"]!=head or cp["parent_sha"]!=basis["base_sha"]
+                or cp["base_sha"]!=basis["base_sha"] or cp["base_tree"]!=basis["base_tree"]
+                or cp["commit_tree"]!=basis["head_tree"]):
+            return None
+        row=snapshots[0]
+        o=row["observation"]
+        if (row["state"]!="observed" or row["request"]!=cp
+                or row["observation_sha256"]!=digest(o)
+                or o["head_state"]!="matched_at_both_reads"
+                or o["head_before"]!=head or o["head_after"]!=head):
+            return None
+        if "base" in origin and (origin["base"]["sha"]!=basis["base_sha"]
+                or origin["dynamic"]["base_tree"]!=basis["base_tree"]):
+            return None
+        changes=changed_paths(o["comparison"],origin["paths"])
+        d=remote_scope_descriptor(changes,basis["base_sha"],basis["base_tree"],
+            basis["head_tree"],head,row["observation_sha256"],origin["paths"])
+        return d if d is not None and d==basis["scope_descriptor"] else None
+    except (ValueError,TypeError,KeyError,AttributeError,IndexError,RecursionError):
+        return None
+
+
 def project(m,origin):
     """Produce a redacted projection only from current, validated native bundles."""
+    if (m.get("completion") or {}).get("completion_kind")=="host_admitted_remote_model_assessment":
+        return project_remote(m,origin)
     from mission_scope_evidence import current_bundle as scope_bundle
     from mission_test_evidence import current_bundle as test_bundle
     from mission_regression import candidates

@@ -173,6 +173,42 @@ class GitHubReadAdapter:
             "commit_identity")
         return value["oid"],value["tree"]["oid"]
 
+    def completion_head(self,identity,*,permitted):
+        """One read-only query for a Host-derived remote completion identity.
+
+        No proposal parser, mutation ticket, fallback or new execution grant.
+        The caller owns the live completion claim and its revalidation.
+        """
+        try:
+            b=identity["remote_goal"]
+            owner,name=identity["repository"].split("/")
+            branch=identity["branch"]
+            require(permitted() is True,"authority_changed")
+            data=self._query(SCOPE,dict(owner=owner,name=name,
+                branch="refs/heads/"+branch,base=b["base_sha"]))
+            require(permitted() is True,"authority_changed")
+            repo=data.get("repository")
+            require(isinstance(repo,dict) and type(repo.get("databaseId")) is int
+                and repo["databaseId"]==b["repository_id"]
+                and isinstance(repo.get("nameWithOwner"),str)
+                and repo["nameWithOwner"].lower()==identity["repository"]
+                and node_id(repo.get("id")),"repository_identity")
+            default=repo.get("defaultBranchRef")
+            require(isinstance(default,dict) and isinstance(default.get("name"),str)
+                and default["name"] and default["name"]!=branch,"default_branch_denied")
+            base,tree=self._commit(repo.get("base"),b["base_sha"])
+            require(tree==b["base_tree"],"base_tree_identity")
+            ref=repo.get("ref")
+            require(isinstance(ref,dict) and ref.get("name")==branch
+                and ref.get("prefix")=="refs/heads/" and node_id(ref.get("id")),"branch_identity")
+            head,tree=self._commit(ref.get("target"))
+            if head!=identity["head_sha"]:
+                return head
+            require(tree==b["head_tree"],"head_tree_identity")
+            return head
+        except (ValueError,TypeError,KeyError,AttributeError,RecursionError):
+            return None
+
     def preflight(self,grant,raw,local_facts,*,permitted):
         """Host supplies live local facts/callback; overwrite remote observations."""
         require(type(grant) is Grant and grant.valid() and type(local_facts) is Facts,
