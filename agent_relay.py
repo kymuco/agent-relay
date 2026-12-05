@@ -1504,6 +1504,11 @@ class AgentRelay:
             message, self.bot_username, self.bot_id, self.config.peers,
             self.config.allowed_user_ids, self.config.peer_bot_ids, self.config.bot_aliases,
         )
+        from gateway_isolation import isolated
+        if isolated(self):
+            if addressed and not sender_is_bot:
+                self._gateway_main_reply(message,run_generation)
+            return
         # GIFs can arrive as MP4 documents or Telegram animations. Do not
         # auto-reply or send them to CWA on normal group traffic.
         if unsupported_attachment(message):
@@ -1922,6 +1927,33 @@ class AgentRelay:
             if sender_is_bot:
                 self._stop_peer_reply()
             LOG.error('Ответ не завершён · update=%s · %s · без повтора', update_id, type(exc).__name__)
+
+    def _gateway_main_reply(self,message,generation):
+        """Human-only, one public plain-text reply, outside all action parsers."""
+        from gateway_cognition import GatewayCognition
+        cognition=vars(self).get("_gateway_cognition")
+        if (type(cognition) is not GatewayCognition
+                or not isinstance(message.get("text"),str)
+                or not self._run_permitted(generation)):
+            return
+        now=time.monotonic()
+        if now-self.last_send_time<self.config.min_interval_seconds:
+            return
+        self.last_send_time=now
+        try:
+            text=cognition.main_text(agent_name=self.agent_name,message=message,
+                history=self.group_context.recent_text(exclude_message_id=message.get("message_id")))
+            if not self._run_permitted(generation):
+                return
+            payload=dict(chat_id=self.config.chat_id,text=text,
+                reply_parameters=dict(message_id=message["message_id"],allow_sending_without_reply=True),
+                link_preview_options=dict(is_disabled=True))
+            if message.get("message_thread_id"):
+                payload["message_thread_id"]=message["message_thread_id"]
+            self.api.call("sendMessage",payload)
+            self.group_context.remember_own_reply(self.bot_username,text)
+        except Exception as exc:
+            LOG.warning("Gateway text reply unavailable (%s); no retry",type(exc).__name__)
 
     def _native_recovery_notice(self, message, generation, text):
         if not self._run_permitted(generation):

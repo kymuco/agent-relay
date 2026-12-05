@@ -559,3 +559,20 @@ including main chat, media, legacy collaboration and project cognition.
 No new publication or execution grant is introduced. Source egress remains
 explicitly opted in; context too large for the transport fails closed.
 Provider retention and account isolation remain deployment assumptions.
+
+
+### SEC-02e2b2 — project cognition and public text chat
+
+The exact fresh-text transport allowlist now includes project.intent,
+project.planning, project.knowledge and project.direction. Existing claims,
+parsers, budgets, graph/knowledge settlement and publication policies remain
+unchanged. Local correlation IDs remain local, not provider sessions.
+The protected main group route answers addressed human text using bounded
+recent group context, without entering the legacy action, attachment, voice,
+artifact or peer-handoff pipeline. It sends one plain reply, disables link
+previews, rejects protocol markers and line-leading commands, neutralizes
+ASCII @ mentions and discards responses after stop. No automatic bot-to-bot
+Telegram dialogue, media or catch-up migration is included. Explicit Host
+commands remain separate. The same model-provider egress acknowledgement
+covers group context; this is not a private conversation or tool sandbox.
+All tests use simulated API responses. Legacy profiles are unchanged.
