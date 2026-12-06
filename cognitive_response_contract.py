@@ -9,6 +9,7 @@ from cwa_response import parse_json
 SCHEMA = 'agentrelay.cognitive-turn.v1'
 MODES = {
     'temporary-instant': ('gpt-6-2', None, None, 'stream-only'),
+    'temporary-high': ('gpt-6-2-thinking', 'high', 'extended', 'stream-only'),
     'fresh-persistent-high': ('gpt-6-2-thinking', 'high', 'extended', 'canonical-final'),
     'continuing-persistent-high': ('gpt-6-2-thinking', 'high', 'extended', 'canonical-final'),
 }
@@ -81,8 +82,12 @@ class Intent:
         require(type(self.mode) is str and self.mode in MODES, 'cognitive_mode')
         require(identity(self.bound_conversation_id) if self.mode == 'continuing-persistent-high'
                 else self.bound_conversation_id is None, 'cognitive_conversation_binding')
-        require(type(self.max_chars) is int and 1 <= self.max_chars <= 24000
-                and type(self.max_bytes) is int and 1 <= self.max_bytes <= min(MAX_BYTES, self.max_chars * 4),
+        # Only the protected developer's existing bounded edit envelope can
+        # exceed the ordinary cognition cap. No other lane gets a larger limit.
+        large = self.purpose == 'gateway.developer' and self.mode == 'temporary-high'
+        char_limit, byte_limit = (262144, 262144) if large else (24000, MAX_BYTES)
+        require(type(self.max_chars) is int and 1 <= self.max_chars <= char_limit
+                and type(self.max_bytes) is int and 1 <= self.max_bytes <= min(byte_limit, self.max_chars * 4),
                 'cognitive_limits')
         return self
 
@@ -116,7 +121,7 @@ class DispatchAck:
 
     def verify(self, intent):
         require(type(intent) is Intent and self.intent_sha256 == intent.sha256, 'cognitive_ack_binding')
-        require(type(self.temporary) is bool and self.temporary == (intent.mode == 'temporary-instant'),
+        require(type(self.temporary) is bool and self.temporary == (intent.mode in ('temporary-instant', 'temporary-high')),
                 'cognitive_ack_mode')
         require(identity(self.parent_message_id) and identity(self.user_message_id)
                 and self.parent_message_id != self.user_message_id
@@ -223,9 +228,10 @@ def encode_receipt(intent, ack, receipt, *, forbidden_ids=()):
 
 
 def restore_receipt(intent, ack, stored, *, forbidden_ids=()):
-    require(type(stored) is bytes and 0 < len(stored) <= 600000, 'cognitive_storage_size')
+    limit = 2000000 if intent.purpose == 'gateway.developer' and intent.mode == 'temporary-high' else 600000
+    require(type(stored) is bytes and 0 < len(stored) <= limit, 'cognitive_storage_size')
     try:
-        d = parse_json(stored.decode('utf-8'), max_bytes=600000)
+        d = parse_json(stored.decode('utf-8'), max_bytes=limit)
         require(canonical(d) == stored, 'cognitive_storage_noncanonical')
         require(set(d) == {'schema', 'kind', 'intent_sha256', 'ack_sha256', 'observation', 'raw_sha256', 'receipt_sha256'}
                 and d['schema'] == SCHEMA and d['kind'] == 'stored-receipt'

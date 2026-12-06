@@ -73,3 +73,9 @@ class ProposalTransport:
         except Exception:
             # Never propagate provider bodies, keys, source text or URLs.
             raise ValueError("gateway_model_response_unavailable") from None
+
+
+def is_proposal_transport(value):
+    """Exact allowlist; a callable or compatible-looking client is not enough."""
+    from gateway_cwa import GatewayCwaTransport
+    return type(value) in (ProposalTransport, GatewayCwaTransport)

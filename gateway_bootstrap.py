@@ -53,7 +53,22 @@ def _secret(filename,roots):
 
 def factory_from_env(env,config):
     mode=env.get("GATEWAY_MODE","off").strip().lower()
+    personality_ack=env.get("GATEWAY_TRUSTED_PERSONALITY_ACK","off").strip().lower()
+    if personality_ack not in ("off","on"):
+        raise ValueError("gateway_personality_ack_invalid")
+    native_ack=env.get("GATEWAY_TRUSTED_NATIVE_ACK","off").strip().lower()
+    native_raw=env.get("GATEWAY_TRUSTED_NATIVE_PROJECTS","").strip()
+    if native_ack not in ("off","on") or (native_ack=="on") != bool(native_raw):
+        raise ValueError("gateway_trusted_native_ack_required")
+    native_aliases=tuple(x.strip() for x in native_raw.split(",")) if native_raw else ()
+    if (len(native_aliases)>16 or len(set(native_aliases))!=len(native_aliases)
+            or any(not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}",x) for x in native_aliases)):
+        raise ValueError("gateway_trusted_native_projects")
     if mode=="off":
+        if native_ack=="on":
+            raise ValueError("gateway_trusted_native_requires_cwa_gateway")
+        if personality_ack=="on":
+            raise ValueError("gateway_personality_requires_cwa_gateway")
         return None
     if mode!="experimental":
         raise ValueError("gateway_mode_invalid")
@@ -70,7 +85,31 @@ def factory_from_env(env,config):
     model=env.get("GATEWAY_MODEL","").strip()
     model_file=env.get("GATEWAY_MODEL_KEY_FILE","")
     github_file=env.get("GATEWAY_GITHUB_TOKEN_FILE","")
-    if provider not in ENDPOINTS or not model or not model_file or not github_file:
+    if not github_file:
+        raise ValueError("gateway_provider_configuration")
+    if personality_ack=="on":
+        if (provider!="cwa" or getattr(config,"model",None)!="gpt-6-2-thinking"
+                or getattr(config,"effort",None)!="high"):
+            raise ValueError("gateway_personality_requires_cwa_high")
+        from cognitive_response_contract import identity
+        owners=frozenset(getattr(config,"allowed_user_ids",())) & frozenset(getattr(config,"mission_allowed_user_ids",()))
+        if not owners or not identity(getattr(config,"conversation_id",None)):
+            raise ValueError("gateway_personality_requires_owner_and_chat")
+    if native_aliases:
+        native_owners=(frozenset(getattr(config,"allowed_user_ids",()))
+                       & frozenset(getattr(config,"mission_allowed_user_ids",()))
+                       & frozenset(getattr(config,"work_allowed_user_ids",())))
+        if (provider!="cwa" or getattr(config,"model",None)!="gpt-6-2-thinking"
+                or getattr(config,"effort",None)!="high" or not native_owners
+                or set(native_aliases)&set(ids)
+                or not set(native_aliases).issubset(config.action_auto_projects)):
+            raise ValueError("gateway_trusted_native_scope")
+    if provider == "cwa":
+        if model or model_file:
+            raise ValueError("gateway_cwa_uses_fixed_profiles_no_model_key")
+        if not getattr(config, "auth_file", None):
+            raise ValueError("gateway_cwa_auth_required")
+    elif provider not in ENDPOINTS or not model or not model_file:
         raise ValueError("gateway_provider_configuration")
 
     def build(host):
@@ -85,13 +124,54 @@ def factory_from_env(env,config):
         if any(alias not in selected and repo.casefold() in {
                 name.casefold() for name,_ in selected.values()} for alias,repo in host.work_repos.items()):
             raise ValueError("gateway_repository_alias_bypass")
+        if not set(native_aliases).issubset(set(host.work_projects)&set(host.work_repos)):
+            raise ValueError("gateway_trusted_native_not_configured")
+        native_projects={alias:host.work_repos[alias] for alias in native_aliases}
+        if (len({v.casefold() for v in native_projects.values()})!=len(native_projects)
+                or {v.casefold() for v in native_projects.values()} &
+                   {v.casefold() for v,_ in selected.values()}):
+            raise ValueError("gateway_trusted_native_repository_overlap")
         roots=[Path(path).resolve() for path in host.work_projects.values()]
         roots.append(Path(__file__).resolve().parent)
-        model_path,key=_secret(model_file,roots)
         git_path,token=_secret(github_file,roots)
-        if model_path==git_path or key==token:
-            raise ValueError("gateway_separate_credentials_required")
-        proposer=ProposalTransport(provider,model,key)
+        personality=None
+        native_workers=None
+        if provider == "cwa":
+            from gateway_cwa import GatewayCwaTransport, BrowserlessHTTPClient
+            from agent_relay import ensure_auth_file
+            auth_path = Path(config.auth_file).expanduser().resolve()
+            if auth_path == git_path:
+                raise ValueError("gateway_separate_credentials_required")
+            ensure_auth_file(str(auth_path))
+            registry = getattr(host, "_collaboration_registry", None)
+            def forbidden():
+                ids = {config.conversation_id}
+                if registry is not None:
+                    ids.update(registry.get(lane) for lane in ("coordinator", "developer", "mission"))
+                return {x for x in ids if x}
+            proposer=GatewayCwaTransport(BrowserlessHTTPClient(auth_file=str(auth_path)),
+                host.events,host.control,forbidden=forbidden,
+                shutting_down=host._shutdown.is_set)
+            if personality_ack=="on":
+                from gateway_personality import TrustedPersonality
+                personality=TrustedPersonality(BrowserlessHTTPClient(auth_file=str(auth_path)),
+                    conversation_id=config.conversation_id,owners=owners,chat_id=config.chat_id,
+                    permitted=host._run_permitted)
+            if native_projects:
+                from gateway_trusted_workers import TrustedNativeWorkers
+                developer_path=Path(getattr(config,"work_developer_auth_file",None) or auth_path).expanduser().resolve()
+                if developer_path==git_path:
+                    raise ValueError("gateway_separate_credentials_required")
+                ensure_auth_file(str(developer_path))
+                native_workers=TrustedNativeWorkers(
+                    BrowserlessHTTPClient(auth_file=str(auth_path)),
+                    BrowserlessHTTPClient(auth_file=str(developer_path)),
+                    registry,native_projects,native_owners)
+        else:
+            model_path,key=_secret(model_file,roots)
+            if model_path==git_path or key==token:
+                raise ValueError("gateway_separate_credentials_required")
+            proposer=ProposalTransport(provider,model,key)
         adapter=GitHubMutationAdapter(token,opener=build_opener(ProxyHandler({}),NoRedirect()))
         ledger=GatewayLedger(host.events,host.control)
         from project_commitment_execution import allowed_in_transaction
@@ -100,5 +180,6 @@ def factory_from_env(env,config):
         bridge=MissionGateway(host.missions,ledger,local_guard=lambda db,origin,policy,now:
             allowed_in_transaction(db,getattr(host,"project_shared_direction",None),origin,policy,now),
             remote_guard=remote.refresh)
-        return GatewayRuntime(bridge,DeveloperLoop(bridge),adapter,proposer,selected)
+        return GatewayRuntime(bridge,DeveloperLoop(bridge),adapter,proposer,selected,
+                              personality=personality,native_workers=native_workers)
     return build

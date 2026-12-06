@@ -509,6 +509,15 @@ class WorkState:
             records = [self.record] + list(reversed(self.record.get("history", [])))
             return [snapshot(item) for item in records if item["id"] > 0]
 
+    def native_binding(self, work_id: int) -> dict[str, Any] | None:
+        """Exact active work binding for an already-admitted Native route."""
+        with self._lock:
+            if (type(work_id) is not int or self.record["id"] != work_id
+                    or self.record["status"] not in self.ACTIVE or self._cancel.is_set()):
+                return None
+            return {k:self.record.get(k) for k in (
+                "id","project","repository","branch","proposal_id","delegation","mission_id","task")}
+
     def admission_snapshot(self) -> dict[str, Any]:
         """Atomic read-only facts for NA-02; not a reservation or grant."""
         with self._lock:

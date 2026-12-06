@@ -726,8 +726,8 @@ class AgentRelay:
             if self._gateway_runtime is not None:
                 self._gateway_runtime.recover()
                 from gateway_cognition import GatewayCognition
-                from gateway_model import ProposalTransport
-                if type(self._gateway_runtime.propose) is ProposalTransport:
+                from gateway_model import is_proposal_transport
+                if is_proposal_transport(self._gateway_runtime.propose):
                     self._gateway_cognition = GatewayCognition(self._gateway_runtime.propose)
                     if self.mission_cognition is not None:
                         self.mission_cognition.stateless = self._gateway_cognition.mission_text
@@ -1243,10 +1243,13 @@ class AgentRelay:
             from collaboration_cognitive_runtime import route_allowed as collaboration_route_allowed
             if not collaboration_route_allowed(self,purpose,client,params):
                 raise ValueError('cwa_collaboration_dispatch_route_denied')
-        elif "on_dispatch_identity" in params and (isolated(self)
-                or self.config.cwa_decision_mode != 'temporary-instant'
-                or purpose != 'collaboration.dynamic_negotiation'):
-            raise ValueError('cwa_dispatch_route_denied')
+        elif "on_dispatch_identity" in params:
+            from gateway_cognition import protected_temporary_decisions
+            decision_route = (protected_temporary_decisions(self) if isolated(self)
+                              else self.config.cwa_decision_mode == 'temporary-instant')
+            if (not decision_route or purpose != 'collaboration.dynamic_negotiation'
+                    or (isolated(self) and client is not self._collaboration_cwa_client)):
+                raise ValueError('cwa_dispatch_route_denied')
         if isolated(self):
             from gateway_cognition import GatewayCognition
             cognition = vars(self).get("_gateway_cognition")
@@ -2017,8 +2020,24 @@ class AgentRelay:
             return
         self.last_send_time=now
         try:
-            text=cognition.main_text(agent_name=self.agent_name,message=message,
-                history=self.group_context.recent_text(exclude_message_id=message.get("message_id")))
+            from gateway_runtime import GatewayRuntime
+            from gateway_personality import TrustedPersonality
+            runtime=vars(self).get("_gateway_runtime")
+            personality=runtime.personality if type(runtime) is GatewayRuntime else None
+            if personality is not None:
+                if (type(personality) is not TrustedPersonality
+                        or personality.conversation_id!=self.config.conversation_id
+                        or cognition._transport is not runtime.propose):
+                    raise ValueError("gateway_personality_route_denied")
+                if personality.accepts(message):
+                    text=personality.reply(message,generation)
+                else:
+                    # Ineligible input does not enter the trusted persistent chat.
+                    text=cognition.main_text(agent_name=self.agent_name,message=message,
+                        history=self.group_context.recent_text(exclude_message_id=message.get("message_id")))
+            else:
+                text=cognition.main_text(agent_name=self.agent_name,message=message,
+                    history=self.group_context.recent_text(exclude_message_id=message.get("message_id")))
             if not self._run_permitted(generation):
                 return
             payload=dict(chat_id=self.config.chat_id,text=text,
@@ -2557,13 +2576,13 @@ class AgentRelay:
             # This is admission, not a test pass or completion certificate.
             from gateway_runtime import GatewayRuntime
             from gateway_cognition import GatewayCognition
-            from gateway_model import ProposalTransport
+            from gateway_model import is_proposal_transport
             from collaboration_tasks import valid_origin
             route=getattr(self,"_gateway_runtime",None)
             cognition=getattr(self,"_gateway_cognition",None)
             if (not isolated(self) or type(route) is not GatewayRuntime
                     or route.bridge.store is not self.missions
-                    or type(route.propose) is not ProposalTransport
+                    or not is_proposal_transport(route.propose)
                     or type(cognition) is not GatewayCognition
                     or cognition._transport is not route.propose
                     or getattr(self.mission_cognition,"stateless",None)!=cognition.mission_text):
@@ -2866,11 +2885,14 @@ class AgentRelay:
                         # decides whether to release or change this commitment.
                         self.control.admit(generation,lambda:bridge.observe(self.missions.by_shared_origin))
                     if dynamic is not None and turn("dynamic"):
+                        from gateway_cognition import protected_temporary_decisions
+                        temporary_decisions = (self.config.cwa_decision_mode == "temporary-instant"
+                                               or protected_temporary_decisions(self))
                         progressed=dynamic.tick(self.control,self._collaboration_cwa_client,self._cwa_send,
                             generation=generation,owners=self.config.mission_allowed_user_ids,
                             permitted=permitted,forbidden_ids=forbidden,native=bridge,
                             **({'host':self} if getattr(self.config,'cwa_collaboration_cognition_mode','legacy')=='durable-high' else {}),
-                            **({"temporary_decisions":True} if self.config.cwa_decision_mode=="temporary-instant" else {}))
+                            **({"temporary_decisions":True} if temporary_decisions else {}))
                     if bridge is not None and turn("dynamic"):
                         from collaboration_dynamic_native import tick as dynamic_native_tick
                         dynamic_native_tick(self,bridge,generation)
@@ -3770,6 +3792,18 @@ class AgentRelay:
                     ' start <проект> <direct|coordinated> <задача> '
                     'или /execute@' + self.bot_username + ' amend <id> <уточнение> в Reply на карточку.')
         starting = observation.action == 'start_work'
+        from gateway_isolation import isolated
+        native_admission = None
+        if isolated(self):
+            from gateway_runtime import GatewayRuntime
+            from gateway_trusted_workers import TrustedNativeWorkers
+            runtime = getattr(self, "_gateway_runtime", None)
+            workers = runtime.native_workers if type(runtime) is GatewayRuntime else None
+            if not starting or type(workers) is not TrustedNativeWorkers:
+                return 'Host: в защищённом профиле ручное Native-исполнение недоступно для этого действия.'
+            native_admission = workers.authorize(self, observation, decision, source, message)
+            if native_admission is None:
+                return 'Host: ручная Native-задача не допущена; защищённые проекты используют Gateway.'
         task = observation.arguments['task']
         branch = 'agentrelay/bot-' + str(self.bot_id) + '/' + uuid.uuid4().hex
         # Card lookup can wait for Telegram UI; never do it under the stop lock.
@@ -3788,6 +3822,7 @@ class AgentRelay:
                              executor=self.config.work_executor,
                              work=self.work.admission_snapshot(), bound_card=card)
             if (fresh.decision != 'allow' or fresh.proposal_id != decision.proposal_id
+                    or (native_admission is not None and not workers.allowed(self,fresh.project,fresh.repository))
                     or not self.action_claims.claim(source, fresh.proposal_id)):
                 return None
             if starting:
@@ -3841,7 +3876,8 @@ class AgentRelay:
                 self._run_github_work((work_id, decision.project, task),
                                       source.generation, branch=branch,
                                       human_request=message['text'],
-                                      delegation=decision.delegation or 'coordinated')
+                                      delegation=decision.delegation or 'coordinated',
+                                      **({'native_admission':native_admission} if native_admission is not None else {}))
             finally:
                 self._native_worker_lock.release()
 
@@ -3871,7 +3907,8 @@ class AgentRelay:
                          *, branch: str | None = None, human_request: str = '',
                          delegation: str = 'coordinated', mission_id: str | None = None,
                          fresh_branch: bool = False, continuation_base: str = "",
-                         predecessor: dict | None = None, native_task_no: int | None = None) -> None:
+                         predecessor: dict | None = None, native_task_no: int | None = None,
+                         native_admission=None) -> None:
         """Background GitHub work, bounded amendments, and verified remote SHA."""
         if self.work is None or self._background is None:
             return
@@ -3915,7 +3952,20 @@ class AgentRelay:
             if delegation not in ('direct', 'coordinated'):
                 raise ValueError('Unknown delegation route')
             from gateway_isolation import isolated
-            if (gateway_required or isolated(self)) and not use_gateway:
+            background=self._background
+            if native_admission is not None:
+                from gateway_trusted_workers import TrustedNativeWorkers
+                workers=route.native_workers if type(route) is GatewayRuntime else None
+                if (not isolated(self) or gateway_required or use_gateway
+                        or mission_id is not None or fresh_branch or continuation_base
+                        or predecessor is not None or native_task_no is not None
+                        or type(workers) is not TrustedNativeWorkers):
+                    raise ValueError('Trusted Native route denied')
+                background=workers.background(self,native_admission,work_id=work_id,
+                    project=project,repo=repo,task=original_task,generation=generation,
+                    branch=branch,delegation=delegation,human_request=human_request,
+                    permitted=permitted)
+            elif (gateway_required or isolated(self)) and not use_gateway:
                 raise ValueError('Gateway profile requires controlled route; legacy fallback denied')
             if use_gateway and (mission_id is None or delegation != 'direct' or not fresh_branch
                     or continuation_base or native_task_no is not None or not branch):
@@ -4012,7 +4062,7 @@ class AgentRelay:
                             mission_id, work_id, self._mission_policy(generation)))
                         if not started:
                             return
-                    report = self._background.run(
+                    report = background.run(
                         work_id=work_id, project=project, repo=repo, task=task,
                         previous_sha=previous_sha, permitted=permitted,
                         verification_capabilities=caps,
@@ -4308,7 +4358,7 @@ class AgentRelay:
                 scope = original_task
                 if authorized_amendments:
                     scope += '\nHuman-authorized amendments: ' + json.dumps(authorized_amendments, ensure_ascii=False)
-                candidate = self._background.repair(
+                candidate = background.repair(
                     work_id=work_id, repo=repo, branch=report.branch,
                     previous_sha=report.commit_sha, authorized_task=scope,
                     human_request=human_request or original_task, feedback=context,
@@ -4416,7 +4466,7 @@ class AgentRelay:
                     return
                 if self.progress is not None:
                     self.progress.update(work_id, 'review')
-                message = self._background.review(
+                message = background.review(
                     work_id=work_id, project=project, repo=repo, task=original_task,
                     report=review_data, permitted=permitted)
             else:
@@ -6161,14 +6211,14 @@ class AgentRelay:
     def _remote_goal_route(self):
         from gateway_isolation import isolated
         from gateway_cognition import GatewayCognition
-        from gateway_model import ProposalTransport
+        from gateway_model import is_proposal_transport
         if not isolated(self):
             return None,{}
         c=getattr(self,"_gateway_cognition",None)
         r=getattr(self,"_gateway_runtime",None)
         projects=self._remote_evidence_projects()
         if (not projects or type(c) is not GatewayCognition or r is None
-                or type(r.propose) is not ProposalTransport or c._transport is not r.propose
+                or not is_proposal_transport(r.propose) or c._transport is not r.propose
                 or getattr(self.mission_cognition,"stateless",None)!=c.mission_text):
             return None,{}
         return c,projects
