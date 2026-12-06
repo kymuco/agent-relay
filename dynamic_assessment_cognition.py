@@ -99,6 +99,8 @@ def exchange(host,lane,purpose,q,source,prompt,client,*,generation,owners,verifi
     with transaction(lane) as db:
         require(not lane.neg._identity_used(db,receipt.observation.conversation_id),
                 "dynamic_assessment_identity_reused")
-    decode_receipt(intent,ack,receipt,forbidden_ids=forbidden_ids)
-    return SimpleNamespace(text=receipt.observation.raw,
+    data=decode_receipt(intent,ack,receipt,forbidden_ids=forbidden_ids)
+    # The lane parser receives strict decoded JSON, not presentation wrappers.
+    # Raw canonical-readback evidence remains unchanged in the durable receipt.
+    return SimpleNamespace(text=encode(data).decode("utf-8"),
         conversation=SimpleNamespace(conversation_id=receipt.observation.conversation_id))
