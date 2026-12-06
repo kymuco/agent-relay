@@ -1,0 +1,206 @@
+"""Mixed Native/Gateway route regressions using real local work/claim state."""
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event, Lock
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from action_dispatch import DispatchClaims
+from action_policy import Source, explicit_write, evaluate, request_digest
+from agent_control import ControlState
+from agent_relay import AgentRelay
+from gateway_bootstrap import factory_from_env
+from gateway_cwa import GatewayCwaTransport, BrowserlessHTTPClient
+from gateway_runtime import GatewayRuntime
+from gateway_trusted_workers import TrustedNativeWorkers
+from github_work import ChatRegistry
+from local_codex import WorkState
+
+
+class MixedWorkersTests(TestCase):
+    def setUp(self):
+        folder=TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root=Path(folder.name)
+        self.root=root
+        self.control=ControlState(str(root/"control.json"))
+        self.registry=ChatRegistry(str(root/"chats.json"),main_id="main")
+        self.registry.remember("coordinator","old-controller")
+        self.registry.remember("developer","old-developer")
+        self.coordinator=object.__new__(BrowserlessHTTPClient)
+        self.developer=object.__new__(BrowserlessHTTPClient)
+        self.workers=TrustedNativeWorkers(self.coordinator,self.developer,self.registry,
+            {"native":"owner/native"},frozenset({10}))
+        self.work=WorkState(str(root/"work.json"))
+        self.claims=DispatchClaims(str(root/"claims.sqlite3"))
+        self.config=SimpleNamespace(chat_id=-123,allowed_user_ids=frozenset({10,11}),
+            mission_allowed_user_ids=frozenset({10}),work_allowed_user_ids=frozenset({10,11}),
+            action_auto_projects=frozenset({"native","protected"}),work_executor="github",
+            work_github_login="",peers=frozenset(),peer_bot_ids=frozenset(),bot_aliases=())
+        runtime=object.__new__(GatewayRuntime)
+        runtime.native_workers=self.workers
+        self.host=SimpleNamespace(config=self.config,bot_id=5,bot_username="ragna",
+            agent_name="Ragna",work=self.work,work_repos={"native":"owner/native","protected":"owner/protected"},
+            work_projects={"native":root,"protected":root},action_claims=self.claims,
+            _gateway_runtime=runtime,_gateway_cwa_blocked=True,
+            _gateway_required_projects={"protected":("owner/protected",55)},
+            _run_permitted=self.control.permits)
+        self.request="/execute@ragna start native coordinated implement feature"
+        self.message={"text":self.request,"from":{"id":10,"is_bot":False},
+                      "chat":{"id":-123,"type":"supergroup"},"message_id":6}
+        self.source=Source(5,-123,1,6,10,self.control.generation(),request_digest(self.request))
+        self.observation=explicit_write(self.request,"ragna")
+        self.decision=evaluate(self.observation,source=self.source,authorized=True,
+            generation_current=True,projects=self.host.work_repos,
+            auto_projects=self.config.action_auto_projects,executor="github",
+            work=self.work.admission_snapshot(),bound_card=None)
+        self.branch="agentrelay/bot-5/"+uuid4().hex
+        self.calls=[]
+
+    def admit(self):
+        return self.workers.authorize(self.host,self.observation,self.decision,self.source,self.message)
+
+    def reserve(self):
+        self.assertTrue(self.claims.claim(self.source,self.decision.proposal_id))
+        return self.work.start("native",branch=self.branch,proposal_id=self.decision.proposal_id,
+            repository="owner/native",task="implement feature",delegation="coordinated")
+
+    def background(self, admission, wid, **changes):
+        args=dict(work_id=wid,project="native",repo="owner/native",task="implement feature",
+                  generation=self.source.generation,branch=self.branch,delegation="coordinated",
+                  human_request=self.request,permitted=lambda:True)
+        args.update(changes)
+        return self.workers.background(self.host,admission,**args)
+
+    def fake_send(self, *, wrong=False, no_ack=False, stop_before_ack=False):
+        def fake(client,prompt,**kw):
+            self.calls.append((client,prompt,kw))
+            cid="old-controller" if client is self.coordinator else "old-developer"
+            self.assertEqual((kw["conversation"],kw["model"],kw["reasoning_effort"],
+                              kw["temporary"],kw["verify_final_text"]),
+                             (cid,"gpt-6-2-thinking","high",False,True))
+            if stop_before_ack:
+                self.control.stop()
+                self.control.resume()
+            if not no_ack:
+                kw["on_dispatch_identity"](dict(conversation_id=cid,
+                    parent_message_id="parent",user_message_id="user",temporary=False))
+            result_cid="other" if wrong else cid
+            return SimpleNamespace(text='{"action":"delegate","instruction":"implement feature"}',
+                submitted_user_message_id="user",
+                request=SimpleNamespace(conversation_id=result_cid,parent_message_id="parent",
+                    requested_model="gpt-6-2-thinking",sent_model="gpt-6-2-thinking",
+                    observed_model="gpt-6-2-thinking",requested_reasoning_effort="high",
+                    sent_reasoning_effort="extended",observed_reasoning_effort="extended",
+                    temporary=False,is_continuation=True,has_media=False,handoff_recovery_mode=None),
+                conversation=SimpleNamespace(conversation_id=result_cid,
+                    message_id="assistant",finish_reason="stop"))
+        return patch.object(BrowserlessHTTPClient,"send",fake)
+
+    def test_existing_chats_only_after_exact_durable_claim_and_work(self):
+        admission=self.admit()
+        self.assertIsNotNone(admission)
+        with patch.object(BrowserlessHTTPClient,"send") as send:
+            with self.assertRaises(ValueError):
+                self.background(admission,1)
+            send.assert_not_called()
+        wid=self.reserve()
+        worker=self.background(admission,wid)
+        with self.fake_send():
+            for lane,client in (("coordinator",self.coordinator),("developer",self.developer)):
+                worker._turn(lane,client,"test",work_id=wid)
+        self.assertEqual([c[2]["conversation"] for c in self.calls],["old-controller","old-developer"])
+        self.assertFalse(self.claims.claim(self.source,self.decision.proposal_id))
+
+    def test_owner_peer_forward_protected_alias_and_wrong_task_denied(self):
+        for changes in ({"from":{"id":11,"is_bot":False}},
+                        {"from":{"id":10,"is_bot":True}},{"forward_origin":{}},
+                        {"reply_to_message":{}},{"text":self.request+" changed"}):
+            self.assertIsNone(self.workers.authorize(self.host,self.observation,self.decision,
+                self.source,{**self.message,**changes}))
+        self.assertIsNone(self.workers.authorize(self.host,self.observation,
+            replace(self.decision,project="protected",repository="owner/protected"),
+            self.source,self.message))
+        self.host._gateway_required_projects={"renamed":("OWNER/NATIVE",55)}
+        self.assertIsNone(self.admit())
+
+    def test_work_rebind_and_restart_deny_before_send(self):
+        admission=self.admit()
+        wid=self.reserve()
+        worker=self.background(admission,wid)
+        with patch.object(BrowserlessHTTPClient,"send") as send:
+            for changes in ({"task":"other"},{"project":"protected"},{"generation":999}):
+                with self.assertRaises(ValueError):
+                    self.background(admission,wid,**changes)
+            self.host.work=WorkState(str(self.root/"work.json"))
+            with self.assertRaises(ValueError):
+                worker._turn("developer",self.developer,"test",work_id=wid)
+            send.assert_not_called()
+
+    def test_stop_resume_missing_ack_wrong_chat_and_no_fallback(self):
+        admission=self.admit()
+        wid=self.reserve()
+        worker=self.background(admission,wid)
+        for opts in (dict(wrong=True),dict(no_ack=True),dict(stop_before_ack=True)):
+            with self.fake_send(**opts),self.assertRaises(ValueError):
+                worker._turn("developer",self.developer,"test",work_id=wid)
+        self.assertEqual(len(self.calls),3)
+        with patch.object(BrowserlessHTTPClient,"send") as send:
+            with self.assertRaises(ValueError):
+                worker._turn("developer",self.developer,"test",work_id=wid)
+            send.assert_not_called()
+
+    def test_real_host_admission_uses_existing_one_shot_dispatch(self):
+        h=self.host
+        h._background=Mock()
+        h._native_worker_lock=Lock()
+        h._shutdown=Event()
+        h.control=self.control
+        h.progress=None
+        h._start_managed_thread=lambda thread:thread.run()
+        h._run_github_work=Mock()
+        reply=AgentRelay._dispatch_native_action(h,self.observation,self.decision,self.source,
+            self.message,h.work_repos)
+        self.assertIn("принята",reply)
+        self.assertEqual(h._run_github_work.call_count,1)
+        bound=h._run_github_work.call_args.kwargs["native_admission"]
+        self.assertEqual(bound.source,self.source)
+        self.assertEqual(bound.decision,self.decision)
+        AgentRelay._dispatch_native_action(h,self.observation,self.decision,self.source,
+            self.message,h.work_repos)
+        self.assertEqual(h._run_github_work.call_count,1)
+
+    def test_missing_persistent_chat_and_overlapping_runtime_rejected(self):
+        empty=ChatRegistry(str(self.root/"empty.json"),main_id="main")
+        with self.assertRaises(ValueError):
+            TrustedNativeWorkers(self.coordinator,self.developer,empty,
+                {"native":"owner/native"},frozenset({10}))
+        bridge=Mock()
+        loop=Mock(bridge=bridge)
+        propose=object.__new__(GatewayCwaTransport)
+        propose._client=object.__new__(BrowserlessHTTPClient)
+        with self.assertRaises(ValueError):
+            GatewayRuntime(bridge,loop,Mock(),propose,{"other":("owner/native",55)},
+                native_workers=self.workers)
+        propose._client=self.coordinator
+        with self.assertRaises(ValueError):
+            GatewayRuntime(bridge,loop,Mock(),propose,{"protected":("owner/protected",55)},
+                native_workers=self.workers)
+
+    def test_explicit_configuration_and_scope_required(self):
+        cfg=SimpleNamespace(**vars(self.config),agent_profile="ragna",work_enabled=True,
+            mission_execution_enabled=True,mission_cognition_enabled=True,action_mode="execute",
+            work_ci_verify=True,auth_file="auth.json",model="gpt-6-2-thinking",effort="high")
+        env=dict(GATEWAY_MODE="experimental",GATEWAY_EXPERIMENTAL_ACK="on",
+            GATEWAY_SOURCE_EGRESS_ACK="on",GATEWAY_PROJECTS="protected=55",
+            GATEWAY_MODEL_PROVIDER="cwa",GATEWAY_GITHUB_TOKEN_FILE="token",
+            GATEWAY_TRUSTED_NATIVE_ACK="on",GATEWAY_TRUSTED_NATIVE_PROJECTS="native")
+        self.assertTrue(callable(factory_from_env(env,cfg)))
+        for key,value in (("GATEWAY_TRUSTED_NATIVE_ACK","off"),
+            ("GATEWAY_TRUSTED_NATIVE_PROJECTS","protected"),("GATEWAY_TRUSTED_NATIVE_PROJECTS","other"),
+            ("GATEWAY_MODEL_PROVIDER","groq"),("GATEWAY_MODE","off")):
+            with self.assertRaises(ValueError):
+                factory_from_env({**env,key:value},cfg)
