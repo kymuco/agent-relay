@@ -3792,6 +3792,18 @@ class AgentRelay:
                     ' start <проект> <direct|coordinated> <задача> '
                     'или /execute@' + self.bot_username + ' amend <id> <уточнение> в Reply на карточку.')
         starting = observation.action == 'start_work'
+        from gateway_isolation import isolated
+        native_admission = None
+        if isolated(self):
+            from gateway_runtime import GatewayRuntime
+            from gateway_trusted_workers import TrustedNativeWorkers
+            runtime = getattr(self, "_gateway_runtime", None)
+            workers = runtime.native_workers if type(runtime) is GatewayRuntime else None
+            if not starting or type(workers) is not TrustedNativeWorkers:
+                return 'Host: в защищённом профиле ручное Native-исполнение недоступно для этого действия.'
+            native_admission = workers.authorize(self, observation, decision, source, message)
+            if native_admission is None:
+                return 'Host: ручная Native-задача не допущена; защищённые проекты используют Gateway.'
         task = observation.arguments['task']
         branch = 'agentrelay/bot-' + str(self.bot_id) + '/' + uuid.uuid4().hex
         # Card lookup can wait for Telegram UI; never do it under the stop lock.
@@ -3810,6 +3822,7 @@ class AgentRelay:
                              executor=self.config.work_executor,
                              work=self.work.admission_snapshot(), bound_card=card)
             if (fresh.decision != 'allow' or fresh.proposal_id != decision.proposal_id
+                    or (native_admission is not None and not workers.allowed(self,fresh.project,fresh.repository))
                     or not self.action_claims.claim(source, fresh.proposal_id)):
                 return None
             if starting:
@@ -3863,7 +3876,8 @@ class AgentRelay:
                 self._run_github_work((work_id, decision.project, task),
                                       source.generation, branch=branch,
                                       human_request=message['text'],
-                                      delegation=decision.delegation or 'coordinated')
+                                      delegation=decision.delegation or 'coordinated',
+                                      **({'native_admission':native_admission} if native_admission is not None else {}))
             finally:
                 self._native_worker_lock.release()
 
@@ -3893,7 +3907,8 @@ class AgentRelay:
                          *, branch: str | None = None, human_request: str = '',
                          delegation: str = 'coordinated', mission_id: str | None = None,
                          fresh_branch: bool = False, continuation_base: str = "",
-                         predecessor: dict | None = None, native_task_no: int | None = None) -> None:
+                         predecessor: dict | None = None, native_task_no: int | None = None,
+                         native_admission=None) -> None:
         """Background GitHub work, bounded amendments, and verified remote SHA."""
         if self.work is None or self._background is None:
             return
@@ -3937,7 +3952,20 @@ class AgentRelay:
             if delegation not in ('direct', 'coordinated'):
                 raise ValueError('Unknown delegation route')
             from gateway_isolation import isolated
-            if (gateway_required or isolated(self)) and not use_gateway:
+            background=self._background
+            if native_admission is not None:
+                from gateway_trusted_workers import TrustedNativeWorkers
+                workers=route.native_workers if type(route) is GatewayRuntime else None
+                if (not isolated(self) or gateway_required or use_gateway
+                        or mission_id is not None or fresh_branch or continuation_base
+                        or predecessor is not None or native_task_no is not None
+                        or type(workers) is not TrustedNativeWorkers):
+                    raise ValueError('Trusted Native route denied')
+                background=workers.background(self,native_admission,work_id=work_id,
+                    project=project,repo=repo,task=original_task,generation=generation,
+                    branch=branch,delegation=delegation,human_request=human_request,
+                    permitted=permitted)
+            elif (gateway_required or isolated(self)) and not use_gateway:
                 raise ValueError('Gateway profile requires controlled route; legacy fallback denied')
             if use_gateway and (mission_id is None or delegation != 'direct' or not fresh_branch
                     or continuation_base or native_task_no is not None or not branch):
@@ -4034,7 +4062,7 @@ class AgentRelay:
                             mission_id, work_id, self._mission_policy(generation)))
                         if not started:
                             return
-                    report = self._background.run(
+                    report = background.run(
                         work_id=work_id, project=project, repo=repo, task=task,
                         previous_sha=previous_sha, permitted=permitted,
                         verification_capabilities=caps,
@@ -4330,7 +4358,7 @@ class AgentRelay:
                 scope = original_task
                 if authorized_amendments:
                     scope += '\nHuman-authorized amendments: ' + json.dumps(authorized_amendments, ensure_ascii=False)
-                candidate = self._background.repair(
+                candidate = background.repair(
                     work_id=work_id, repo=repo, branch=report.branch,
                     previous_sha=report.commit_sha, authorized_task=scope,
                     human_request=human_request or original_task, feedback=context,
@@ -4438,7 +4466,7 @@ class AgentRelay:
                     return
                 if self.progress is not None:
                     self.progress.update(work_id, 'review')
-                message = self._background.review(
+                message = background.review(
                     work_id=work_id, project=project, repo=repo, task=original_task,
                     report=review_data, permitted=permitted)
             else:
