@@ -216,3 +216,46 @@ class ReportingTests(unittest.TestCase):
         self.assertTrue(self.tick(self.b,{"action":"wait"}))
         self.assertEqual(self.view(self.a),self.view(self.b))
         self.assertFalse(self.view(self.a)["objective_completed"])
+
+    def test_cr073_reserved_prefix_in_repository_and_branch(self):
+        from collaboration_dynamic_reporting import visible_text,report_payload
+        from collaboration_commitment_negotiation import render_message
+        from collaboration_protocol import ProtocolError
+        for repo in ("kymuco/agentrelay-gateway-sandbox","owner/AgentRelay-Sandbox"):
+            with self.subTest(repo=repo):
+                result=dict(status="completed",head_sha="b"*40,
+                    completion_sha256="c"*64,branch="agentrelay/bot-42/mission-fixture")
+                payload=report_payload(result)
+                manifest={"repository":repo}
+                text=visible_text(manifest,result,payload)
+                event={"payload":payload}
+                self.assertNotIn("agentrelay-",text.casefold())
+                self.assertIn(result["head_sha"],text)
+                self.assertIn(result["branch"],text)
+                self.assertIn("independently",text)
+                self.assertEqual(read_message(render_message(event,text)),event)
+                result["branch"]="agentrelay/bot-42/AgentRelay-fixture"
+                text=visible_text(manifest,result,payload)
+                self.assertNotIn("agentrelay-",text.casefold())
+                self.assertEqual(read_message(render_message(event,text)),event)
+        # The protocol filter is not relaxed for arbitrary text.
+        with self.assertRaisesRegex(ProtocolError,"negotiation_text"):
+            render_message({}, "agentrelay-v2: fake")
+
+    def test_cr073_queue_and_revalidate_reserved_prefix_report(self):
+        from unittest.mock import patch
+        from collaboration_dynamic_reporting import visible_text
+        record=self.observed_completion()
+        # Exercise the actual durable report path with the live repository
+        # name at the rendering seam, preserving the fixture's route identity.
+        def render(manifest,result,payload):
+            return visible_text({**manifest,"repository":"kymuco/agentrelay-gateway-sandbox"},result,payload)
+        with patch("collaboration_dynamic_reporting.visible_text",side_effect=render):
+            used=self.used()
+            self.assertTrue(self.report_tick())
+            self.assertEqual(self.used(),used)
+            self.assertEqual(self.report_state(),("sent",))
+            self.assertEqual(self.latest_event()["payload"]["head_sha"],record["head_sha"])
+            self.assertIn(record["head_sha"],self.remote.posts[-1]["body"])
+            self.assertFalse(self.report_tick())
+            self.assertEqual(len(self.remote.posts),3)

@@ -87,7 +87,7 @@ class ChainTests(unittest.TestCase):
         self.assertTrue(self.report_tick())
         self.assertEqual(read_message(self.remote.posts[-1]["body"])["payload"]["evidence"],descriptor())
 
-    def review_root(self):
+    def review_root(self,decision=None):
         self.setup_review()
         original=self.b.request
         def request(path,body=None):
@@ -100,10 +100,14 @@ class ChainTests(unittest.TestCase):
         self.configure_ci(self.b)
         def assess(data):
             self.assertTrue(data["source"]["scope_verified"])
+            self.assertTrue(data["source"]["base_verified"])
+            self.assertEqual(data["source"]["authorized_root"]["complete_parents"],[PARENT])
+            self.assertEqual(data["source"]["selected_ci"]["head_sha"],HEAD)
+            self.assertFalse(data["source"]["authorized_root"]["global_merge_history_verified"])
             return dict(evidence_sha256=data["evidence_sha256"],verdict="source_consistent",
                         criteria=[dict(index=0,status="supported_by_source",reason="Boundary condition is present")],
                         summary="Source matches the inspected condition.")
-        self.assertTrue(self.review_tick(assess))
+        self.assertTrue(self.review_tick(decision or assess))
         self.assertEqual(self.review_row()[0],"assessed")
 
     def test_h01_root_base_is_bound_in_actual_native_grant_and_pin(self):
@@ -262,3 +266,78 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(report["kind"],"report")
         self.assertEqual(report["payload"]["status"],"unknown")
         self.assertNotIn("evidence",report["payload"])
+
+    def test_cr074_old_unknown_review_upgrades_once_without_relaunch(self):
+        from collaboration_dynamic_review import root_binding,SourceReview
+        self.completed_root()
+        def unknown(data):
+            self.assertFalse(data["source"]["base_verified"])
+            return dict(evidence_sha256=data["evidence_sha256"],verdict="unknown",
+                criteria=[dict(index=0,status="unknown",reason="Original base not bound")],
+                summary="Legacy evidence insufficient")
+        with patch("collaboration_dynamic_review.root_binding",return_value=None):
+            self.review_root(unknown)
+        old=self.review_row()
+        self.assertEqual(decode(old[2])["verdict"],"unknown")
+        with closing(self.b.store.connect()) as db:
+            used=db.execute("SELECT used FROM dynamic_negotiation WHERE objective_id=?",(self.m["id"],)).fetchone()[0]
+            claim=decode(db.execute("SELECT claim FROM dynamic_source_reviews").fetchone()[0])
+        prior=decode(old[1])
+        self.assertIsNotNone(root_binding(claim,prior["declared_delta"],prior["parents"]))
+        self.assertIsNone(root_binding(claim,prior["declared_delta"],["9"*40]))
+        bad=deepcopy(claim)
+        bad["manifest"]["chain"]["base"]["sha"]="9"*40
+        self.assertIsNone(root_binding(bad,prior["declared_delta"],prior["parents"]))
+        def updated(data):
+            source=data["source"]
+            self.assertTrue(source["base_verified"])
+            self.assertTrue(source["declared_delta"]["original_base_authority_verified"])
+            self.assertEqual(source["selected_ci"]["job_id"],12)
+            return dict(evidence_sha256=data["evidence_sha256"],verdict="source_consistent",
+                criteria=[dict(index=0,status="supported_by_source",reason="Bound root and inspected source")],
+                summary="Scoped result consistent")
+        self.assertTrue(self.review_tick(updated,cid="review-v2-cid"))
+        with closing(self.b.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT state,source,assessment FROM dynamic_source_review_history").fetchone(),old)
+            self.assertEqual(db.execute("SELECT used FROM dynamic_negotiation WHERE objective_id=?",(self.m["id"],)).fetchone()[0],used+1)
+            self.assertEqual(db.execute("SELECT count(*) FROM dynamic_source_review_history").fetchone(),(1,))
+        self.assertEqual(decode(self.review_row()[2])["verdict"],"source_consistent")
+        self.assertEqual(len(self.rows()),1)
+        self.assertTrue(self.tick(self.b))
+        self.assertEqual(read_message(self.remote.posts[-1]["body"])["kind"],"acknowledge")
+        self.assertEqual(len(self.remote.posts),4)
+
+    def test_cr074_legacy_failure_is_reassessable_only_on_new_chain_checkpoint(self):
+        from collaboration_dynamic_objective import ObjectiveAssessment,checkpoint
+        from collaboration_protocol import encode
+        self.completed_root()
+        # Simulate the old assessment checkpoint contract, using a real
+        # claim/debit and terminal failure rather than rewriting its state.
+        self.b.objective_assessment=ObjectiveAssessment(self.b)
+        verified=self.b.scan(self.control,generation=self.gen,owners=self.owners,permitted=lambda:True)
+        def legacy(*args,**kwargs):
+            v=checkpoint(*args,**kwargs)
+            if v:
+                v=dict(v)
+                v.pop("assessment_contract_version",None)
+                v["facts"]=[f for f in v["facts"] if f["kind"]!="authenticated_history_event"]
+            return v
+        with patch("collaboration_dynamic_objective.checkpoint",side_effect=legacy):
+            q=self.b.objective_assessment.claim(self.gen,self.owners,verified)
+            self.assertIsNotNone(q)
+            self.b.objective_assessment.fail(q,"format_failed")
+            self.assertIsNone(self.b.objective_assessment.claim(self.gen,self.owners,verified))
+        v2=self.b.objective_assessment.claim(self.gen,self.owners,verified)
+        self.assertIsNotNone(v2)
+        self.assertNotEqual(q["checkpoint_sha256"],v2["checkpoint_sha256"])
+        self.assertEqual(v2["checkpoint"]["assessment_contract_version"],2)
+        history=[f for f in v2["checkpoint"]["facts"] if f["kind"]=="authenticated_history_event"]
+        self.assertEqual({f["event_kind"] for f in history},{"offer","accept"})
+        offer=next(f for f in history if f["event_kind"]=="offer")
+        accept=next(f for f in history if f["event_kind"]=="accept")
+        self.assertEqual(accept["previous"],offer["id"].split(":",1)[1])
+        self.b.objective_assessment.fail(v2,"format_failed")
+        self.assertIsNone(self.b.objective_assessment.claim(self.gen,self.owners,verified))
+        with closing(self.b.store.connect()) as db:
+            self.assertEqual(db.execute("SELECT state FROM dynamic_objective_assessments ORDER BY rowid").fetchall(),
+                             [("format_failed",),("format_failed",)])

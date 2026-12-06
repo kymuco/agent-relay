@@ -27,6 +27,14 @@ SCOPE = """query GatewayScope($owner:String!,$name:String!,$branch:String!,$base
   base:object(oid:$base) { __typename oid ... on Commit { tree { oid } } }
  }
 }"""
+COMPLETION_SCOPE = """query GatewayCompletionScope($owner:String!,$name:String!,$branch:String!,$base:GitObjectID!,$baseRef:String!) {
+ repository(owner:$owner,name:$name) {
+  id databaseId nameWithOwner defaultBranchRef { name }
+  ref(qualifiedName:$branch) { id name prefix target { __typename oid ... on Commit { tree { oid } } } }
+  base:object(oid:$base) { __typename oid ... on Commit { tree { oid } } }
+  pinnedRef:ref(qualifiedName:$baseRef) { id name prefix target { __typename oid ... on Commit { tree { oid } } } }
+ }
+}"""
 TREE = """query GatewayTree($repo:ID!,$oid:GitObjectID!) {
  node(id:$repo) { ... on Repository { id databaseId nameWithOwner
   object(oid:$oid) { __typename oid ... on Tree { entries { nameRaw mode oid } } }
@@ -138,7 +146,7 @@ class GitHubReadAdapter:
         self._opener=opener if opener is not None else build_opener(NoRedirect())
 
     def _query(self, query, variables):
-        require(query in (SCOPE,TREE,BLOB),"query_denied")
+        require(query in (SCOPE,TREE,BLOB,COMPLETION_SCOPE),"query_denied")
         request=HttpRequest(API,data=encode(dict(query=query,variables=variables)),headers={
             "Authorization":"Bearer "+self._token,"Content-Type":"application/json",
             "Accept":"application/json","User-Agent":"AgentRelay-Gateway"})
@@ -184,8 +192,13 @@ class GitHubReadAdapter:
             owner,name=identity["repository"].split("/")
             branch=identity["branch"]
             require(permitted() is True,"authority_changed")
-            data=self._query(SCOPE,dict(owner=owner,name=name,
-                branch="refs/heads/"+branch,base=b["base_sha"]))
+            variables=dict(owner=owner,name=name,branch="refs/heads/"+branch,base=b["base_sha"])
+            base_ref=b.get("base_ref")
+            if base_ref is not None:
+                require(isinstance(base_ref,str) and base_ref.startswith("refs/heads/")
+                    and base_ref!=variables["branch"],"base_ref_identity")
+                variables["baseRef"]=base_ref
+            data=self._query(COMPLETION_SCOPE if base_ref is not None else SCOPE,variables)
             require(permitted() is True,"authority_changed")
             repo=data.get("repository")
             require(isinstance(repo,dict) and type(repo.get("databaseId")) is int
@@ -198,6 +211,13 @@ class GitHubReadAdapter:
                 and default["name"] and default["name"]!=branch,"default_branch_denied")
             base,tree=self._commit(repo.get("base"),b["base_sha"])
             require(tree==b["base_tree"],"base_tree_identity")
+            if base_ref is not None:
+                pinned=repo.get("pinnedRef")
+                require(isinstance(pinned,dict) and pinned.get("prefix")=="refs/heads/"
+                    and pinned.get("name")==base_ref[len("refs/heads/"):]
+                    and node_id(pinned.get("id")),"base_ref_identity")
+                _,pinned_tree=self._commit(pinned.get("target"),b["base_sha"])
+                require(pinned_tree==b["base_tree"],"base_ref_tree_identity")
             ref=repo.get("ref")
             require(isinstance(ref,dict) and ref.get("name")==branch
                 and ref.get("prefix")=="refs/heads/" and node_id(ref.get("id")),"branch_identity")
