@@ -14,10 +14,12 @@ class NativeNegotiationReceiptTests(unittest.TestCase):
     def setUp(self):
         self.f=fixtures.NegotiationTests(); self.addCleanup(self.f.doCleanups); self.f.setUp()
         self.sends=0
+        self.prompts=[]
 
     def turn(self,n,raw=None,*,interrupt=False):
         def send(prompt,**kw):
             self.sends+=1
+            self.prompts.append(prompt)
             kw['on_dispatch_identity'](dict(conversation_id=None,parent_message_id=f'root-{self.sends}',
                 user_message_id=f'user-{self.sends}',temporary=True))
             if interrupt: raise KeyboardInterrupt()
@@ -101,3 +103,39 @@ class NativeNegotiationReceiptTests(unittest.TestCase):
         self.assertTrue(self.turn(f.a,'<escape>{"action":"wait","action":"offer"}</escape>'))
         self.assertFalse(self.turn(f.a,'{"action":"wait"}'))
         self.assertEqual(self.sends,1); self.assertIsNone(f.reserve(f.a))
+
+    def test_cr07_typed_offer_contract_and_invalid_array_denial(self):
+        f=self.f
+        # Live experiment 11 used a valid JSON object with an invalid
+        # supersedes array; keep the real ledger validator fail-closed.
+        bad=f.offer(supersedes=[])
+        bad["offer"].update(mode="development",paths=["a.py"])
+        raw='<escape>'+json.dumps(bad)+'</escape>'
+        self.assertTrue(self.turn(f.a,raw))
+        self.assertIn('"dependencies":[],"supersedes":null',self.prompts[0])
+        self.assertIn('supersedes is null for a new offer, never []',self.prompts[0])
+        self.assertEqual(f.states(f.a),[("initial","format_failed")])
+        self.assertIsNone(f.reserve(f.a))
+        self.assertFalse(self.turn(f.a,'{"action":"wait"}'))
+        self.assertEqual(self.sends,1)
+        with closing(f.a.ledger.connect()) as db:
+            self.assertEqual(db.execute('SELECT raw FROM dynamic_cwa_responses').fetchone(),(raw.encode(),))
+        good=f.offer(performer="ragna",supersedes=None)
+        good["offer"].update(mode="development",paths=["a.py"])
+        self.assertTrue(self.turn(f.b,'<escape>'+json.dumps(good)+'</escape>'))
+        p=f.reserve(f.b)
+        self.assertIsNotNone(p)
+        self.assertIsNone(f.reserve(f.b))
+
+    def test_cr07_pre_upgrade_receipt_still_recovers_exactly_once(self):
+        f=self.f
+        raw='<escape>'+json.dumps(f.offer())+'</escape>'
+        with patch("collaboration_commitment_negotiation.OFFER_CONTRACT",""), \
+                patch.object(f.a,'finish',side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.turn(f.a,raw)
+        n=f.node('ragna')
+        self.assertTrue(self.turn(n,'unexpected resend'))
+        self.assertEqual(self.sends,1)
+        self.assertIsNotNone(f.reserve(n))
+        self.assertIsNone(f.reserve(n))
