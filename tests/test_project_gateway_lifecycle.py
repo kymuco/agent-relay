@@ -21,11 +21,17 @@ class AgencyLoopFixture(TestCase):
     run_loop=loop_fixture.DeveloperLoopTests.run_loop
 
     def make_mission(self):
-        a=agency_fixture.RemoteAgencyTests()
-        self.addCleanup(a.doCleanups)
-        a.setUp()
-        a.start()
-        a.tick()
+        a=getattr(self,"existing_agency",None)
+        if a is None:
+            a=agency_fixture.RemoteAgencyTests()
+            self.addCleanup(a.doCleanups)
+            a.setUp()
+            if getattr(self,"two_tasks",False):
+                a.f.g.revise(a.f.oid,dict(base_revision=2,ops=[dict(op="add",key="b",
+                    title="B",description="Work b",criteria=["Check"],priority=40,
+                    depends_on=[],gateway_paths=["src/b.py"])]),owner=10,policy=a.f.p,message_id=15)
+            a.start()
+        self.assertIsNotNone(a.tick())
         self.agency=a
         store=a.f.m
         policy=a.f.p
@@ -34,8 +40,9 @@ class AgencyLoopFixture(TestCase):
         store.finish_cognition(mid,policy,decision=dict(action="propose_task",reason="Fixture",task="Work a"))
         m=store.reserve_dispatch(policy,AdmissionFacts(True,False,{"status":"idle","id":0}))
         self.assertIsNotNone(m)
-        self.assertTrue(store.bind_dispatch(mid,m["dispatch"]["branch"],42))
-        self.assertTrue(store.pin_initial_base(mid,42,policy,base_ref="refs/heads/main",
+        wid=getattr(self,"work_id",42)
+        self.assertTrue(store.bind_dispatch(mid,m["dispatch"]["branch"],wid))
+        self.assertTrue(store.pin_initial_base(mid,wid,policy,base_ref="refs/heads/main",
                                               base_sha="a"*40,base_tree="b"*40))
         control=ControlState(str(a.f.j.path.parent/"control.json"))
         ledger=GatewayLedger(a.f.j,control)
@@ -43,7 +50,7 @@ class AgencyLoopFixture(TestCase):
             local_guard=lambda *args: self.fail("shared guard used for agency"),
             remote_guard=lambda *args: self.fail("shared remote guard used for agency"))
         return SimpleNamespace(store=store,policy=policy,bridge=bridge,ledger=ledger,
-            host=SimpleNamespace(control=control),claim=lambda **kw:bridge.claim(mid,42,99,policy,**kw))
+            host=SimpleNamespace(control=control),claim=lambda **kw:bridge.claim(mid,wid,99,policy,**kw))
 
     def setUp(self):
         loop_fixture.DeveloperLoopTests.setUp(self)
@@ -54,6 +61,13 @@ class AgencyLoopFixture(TestCase):
                 base_tree=base_tree,repository_node_id="R_fixture",ref_node_id="REF_main",
                 root_observed=True,execution_authorized=False)
         self.adapter.project_root.side_effect=root
+        if getattr(self,"work_id",42)!=42:
+            from dataclasses import replace
+            original=self.adapter.execute.side_effect
+            def execute(*args,**kwargs):
+                r=original(*args,**kwargs)
+                return replace(r,commit_sha="7"*40) if r.state=="observed" and r.commit_sha=="e"*40 else r
+            self.adapter.execute.side_effect=execute
 
 
 class AgencyGatewayTests(TestCase):
@@ -147,3 +161,67 @@ class AgencyRemoteLifecycleTests(TestCase):
             observed_at=int(self.store.clock()),remote_projects=self.projects)
         self.assertNotEqual(self.store.latest(self.policy)["status"],"completed")
         self.assertEqual(a.f.g.snapshot(a.f.oid,owner=10,policy=self.policy)["tasks"][0]["state"],"open")
+
+
+class AgencyContinuousTests(TestCase):
+    claim=lifecycle_fixture.RemoteLifecycleTests.claim
+
+    def make_loop(self):
+        f=AgencyLoopFixture()
+        self.addCleanup(f.doCleanups)
+        f.two_tasks=True
+        f.existing_agency=getattr(self,"existing_agency",None)
+        f.work_id=43 if f.existing_agency is not None else 42
+        f.setUp()
+        return f
+
+    def complete(self):
+        req=self.claim()
+        result=self.store.finish_completion(req,self.policy,idle=True,head=self.head,
+            observed_at=int(self.store.clock()),remote_projects=self.projects)
+        self.assertEqual(result["state"],"completed")
+        return result
+
+    def test_d01_two_independent_results_under_one_parent(self):
+        lifecycle_fixture.RemoteLifecycleTests.setUp(self)
+        first=self.complete()
+        self.existing_agency=self.f.agency
+        a=self.existing_agency
+        gid=a.f.gid
+        first_mid=self.mid
+        first_branch=self.b.grant.branch
+        self.assertEqual(a.f.used(),1)
+        # Second scheduler tick: no owner message, renewal or new parent.
+        lifecycle_fixture.RemoteLifecycleTests.setUp(self)
+        self.assertNotEqual(self.mid,first_mid)
+        self.assertNotEqual(self.b.grant.branch,first_branch)
+        self.assertEqual(self.b.grant.paths,("src/b.py",))
+        self.assertEqual(self.store.latest(self.policy)["agency_origin"]["grant_id"],gid)
+        second=self.complete()
+        self.assertNotEqual(second["completion_sha256"],first["completion_sha256"])
+        self.assertEqual(a.f.used(),2)
+        graph=a.f.g.snapshot(a.f.oid,owner=10,policy=self.policy)
+        self.assertEqual({t["key"]:t["state"] for t in graph["tasks"]},{"a":"accepted","b":"accepted"})
+        self.assertIsNone(a.tick())
+        with a.f.k.transaction() as db:
+            ctx=a.f.l._context(db,a.f.oid,10,self.policy)
+        self.assertEqual(ctx["task_results"]["total"],2)
+        self.assertEqual({r["remote_result"]["head_sha"] for r in ctx["task_results"]["items"]},
+                         {"e"*40,"7"*40})
+        self.assertTrue(all(not r["remote_result"]["integrated_into_base"] for r in ctx["task_results"]["items"]))
+
+    def test_d02_blocked_completion_releases_slot_without_acceptance(self):
+        lifecycle_fixture.RemoteLifecycleTests.setUp(self)
+        req=self.claim()
+        result=self.store.finish_completion(req,self.policy,idle=True,head="9"*40,
+            observed_at=int(self.store.clock()),remote_projects=self.projects)
+        self.assertEqual(result["state"],"blocked")
+        outcome=self.store.settle_agency_mission(self.policy,idle=True)
+        self.assertEqual(outcome["reason"],"agency_remote_completion_unavailable")
+        a=self.f.agency
+        graph=a.f.g.snapshot(a.f.oid,owner=10,policy=self.policy)
+        self.assertEqual({t["key"]:t["state"] for t in graph["tasks"]},{"a":"open","b":"open"})
+        next_m=a.tick()
+        self.assertEqual(next_m["kind"],"mission")
+        self.assertEqual(self.store.latest(self.policy)["agency_origin"]["task_key"],"b")
+        self.assertEqual(a.f.used(),2)
