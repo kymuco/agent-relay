@@ -68,11 +68,20 @@ def parent_reason(db,grant,now=None):
     if runtime!=origin.get("runtime_policy") or runtime not in (None,RUNTIME_POLICY):
         return "agency_runtime_authority"
     mode=g.get("settlement_policy")
-    if (mode!=origin.get("settlement_policy") or (mode is not None and mode!=SETTLEMENT_POLICY)
+    from project_gateway_scope import REMOTE_SETTLEMENT_POLICY, task_contract
+    if (mode!=origin.get("settlement_policy") or mode not in (None,SETTLEMENT_POLICY,REMOTE_SETTLEMENT_POLICY)
             or (mode is None and (grant.get("completion_policy") is not None or grant.get("evidence_policy") is not None))
             or (mode is not None and (grant.get("completion_policy")!=AUTO_COMPLETION
                 or grant.get("evidence_policy")!=AUTO_EVIDENCE))):
         return "agency_settlement_authority"
+    if "gateway_scope_sha256" in g:
+        try:
+            if origin.get("gateway_contract")!=task_contract(db,g,origin["task_key"]):
+                return "agency_gateway_task_contract"
+        except (ValueError,TypeError,KeyError,AttributeError,RecursionError):
+            return "agency_gateway_task_contract"
+    elif "gateway_contract" in origin:
+        return "agency_gateway_authority"
     if not exists(db,"project_task_mission_bindings"):
         return "agency_binding_missing"
     b=db.execute("""SELECT objective_id,task_key,fingerprint FROM project_task_mission_bindings
@@ -92,10 +101,14 @@ def validate_creation(db,origin,request,owner,policy,now,agent_id,*,auto_complet
     require(runtime==origin.get("runtime_policy") and runtime in (None,RUNTIME_POLICY)
         and (runtime is None or policy.agency_runtime_enabled),"agency_runtime_authority")
     mode=g.get("settlement_policy")
+    from project_gateway_scope import REMOTE_SETTLEMENT_POLICY, route_live, task_contract
+    remote="gateway_scope_sha256" in g
     require(mode==origin.get("settlement_policy")
-        and (mode is None or mode==SETTLEMENT_POLICY)
+        and mode in (None,SETTLEMENT_POLICY,REMOTE_SETTLEMENT_POLICY)
+        and (mode==REMOTE_SETTLEMENT_POLICY)==remote
         and auto_completion is (mode is not None) and auto_evidence is (mode is not None)
-        and (mode is None or request.project in policy.agency_evidence_projects),"agency_settlement_authority")
+        and (mode is None or (route_live(db,g,policy) if remote else
+            request.project in policy.agency_evidence_projects)),"agency_settlement_authority")
     require(r[1] is None and g["created_at"]<=r[6]<=now<g["expires_at"]
         and now+request.minutes*60<=g["expires_at"] and request.minutes<=MISSION_LIMITS["max_minutes"]
         and g["owner"]==owner and g["chat"]==policy.chat_id and g["generation"]==policy.generation
@@ -106,10 +119,12 @@ def validate_creation(db,origin,request,owner,policy,now,agent_id,*,auto_complet
     from project_task_graph import TaskGraph
     rev,tasks=TaskGraph._load(db,origin["objective_id"])
     t=tasks.get(origin["task_key"])
-    require(t is not None and "gateway_paths" not in t and rev==origin["graph_revision"]
+    require(t is not None and ("gateway_paths" in t)==remote and rev==origin["graph_revision"]
         and fingerprint(db,origin["objective_id"],origin["task_key"])==origin["fingerprint"]
         and t["description"]==request.goal and tuple(t["criteria"])==request.criteria,
         "agency_task_contract")
+    require((origin.get("gateway_contract")==task_contract(db,g,origin["task_key"])) if remote
+            else "gateway_contract" not in origin,"agency_gateway_task_contract")
     expected=digest(dict(schema="project.mission.opportunity.v1",objective_id=origin["objective_id"],
         task_key=origin["task_key"],fingerprint=origin["fingerprint"]))
     require(expected==origin["opportunity"],"agency_opportunity")
@@ -151,6 +166,8 @@ class AgencyAdmission:
             origin=dict(grant_id=gid,grant_sha256=digest(g),debit_id=debit["id"],
                 objective_id=oid,task_key=t["key"],fingerprint=c["fingerprint"],
                 graph_revision=rev,opportunity=opportunity,context_sha256=context_sha)
+            if "gateway_contract" in c:
+                origin["gateway_contract"]=c["gateway_contract"]
             if g.get("runtime_policy") is not None:
                 origin["runtime_policy"]=g["runtime_policy"]
             auto=g.get("settlement_policy") is not None
