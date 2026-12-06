@@ -25,10 +25,14 @@ import test_mission_gateway_loop as fixture
 
 
 class RemoteLifecycleTests(TestCase):
-    def setUp(self):
+    def make_loop(self):
         f=fixture.DeveloperLoopTests()
         self.addCleanup(f.doCleanups)
         f.setUp()
+        return f
+
+    def setUp(self):
+        f=self.make_loop()
         self.f=f
         self.store=f.f.store
         self.policy=f.f.policy
