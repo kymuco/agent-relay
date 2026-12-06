@@ -2020,8 +2020,24 @@ class AgentRelay:
             return
         self.last_send_time=now
         try:
-            text=cognition.main_text(agent_name=self.agent_name,message=message,
-                history=self.group_context.recent_text(exclude_message_id=message.get("message_id")))
+            from gateway_runtime import GatewayRuntime
+            from gateway_personality import TrustedPersonality
+            runtime=vars(self).get("_gateway_runtime")
+            personality=runtime.personality if type(runtime) is GatewayRuntime else None
+            if personality is not None:
+                if (type(personality) is not TrustedPersonality
+                        or personality.conversation_id!=self.config.conversation_id
+                        or cognition._transport is not runtime.propose):
+                    raise ValueError("gateway_personality_route_denied")
+                if personality.accepts(message):
+                    text=personality.reply(message,generation)
+                else:
+                    # Ineligible input does not enter the trusted persistent chat.
+                    text=cognition.main_text(agent_name=self.agent_name,message=message,
+                        history=self.group_context.recent_text(exclude_message_id=message.get("message_id")))
+            else:
+                text=cognition.main_text(agent_name=self.agent_name,message=message,
+                    history=self.group_context.recent_text(exclude_message_id=message.get("message_id")))
             if not self._run_permitted(generation):
                 return
             payload=dict(chat_id=self.config.chat_id,text=text,
