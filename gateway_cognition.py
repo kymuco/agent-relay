@@ -52,6 +52,9 @@ class GatewayCognition:
         return self._transport(prompt)
 
     def collaboration(self,prompt,*,purpose,**params):
+        if type(self._transport) is GatewayCwaTransport and purpose == "collaboration.dynamic_negotiation":
+            # No unbound Instant fallback in the protected route.
+            return self._transport.decision(prompt, params)
         if (purpose not in DYNAMIC_PURPOSES | PROJECT_PURPOSES
                 or set(params)!={"conversation","temporary","verify_final_text"}
                 or params["conversation"] is not None
@@ -89,3 +92,17 @@ class GatewayCognition:
                 or len(text.encode("utf-16-le"))//2>3900):
             raise ValueError("gateway_main_reply_denied")
         return text.replace("@","＠")
+
+
+def protected_temporary_decisions(host):
+    """Opt in only through the exact constructed CWA Gateway runtime."""
+    from gateway_isolation import isolated
+    from gateway_runtime import GatewayRuntime
+    if not isolated(host):
+        return False
+    cognition = getattr(host, "_gateway_cognition", None)
+    runtime = getattr(host, "_gateway_runtime", None)
+    return (type(cognition) is GatewayCognition
+            and type(runtime) is GatewayRuntime
+            and type(runtime.propose) is GatewayCwaTransport
+            and cognition._transport is runtime.propose)
