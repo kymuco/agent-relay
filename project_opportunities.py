@@ -134,10 +134,16 @@ class OpportunityDiscovery:
         holds=ctx["steering"]["holds"]
         ordered=sorted(tasks.values(),key=lambda t:(-t["priority"],t["created_revision"],t["key"]))
         ready=0
+        gateway_pending=0
         for t in ordered:
             if readiness(t,tasks,holds)!="ready":
                 continue
             ready+=1
+            if "gateway_paths" in t:
+                # PA-01a prepares metadata only. Never fall back to a worker
+                # whose authority does not enforce the exact path fence.
+                gateway_pending+=1
+                continue
             fp=fingerprint(db,oid,t["key"])
             require(fp is not None,"opportunity_fingerprint")
             op=digest(dict(schema="project.mission.opportunity.v1",objective_id=oid,
@@ -158,7 +164,8 @@ class OpportunityDiscovery:
             result.update(reason="ready_task",candidate=dict(kind="mission",opportunity=op,
                 task_key=t["key"],fingerprint=fp,graph_revision=rev,context_sha256=context_sha))
             return result
-        result["reason"]="ready_tasks_already_attempted" if ready else "no_ready_tasks"
+        result["reason"]=("gateway_task_route_not_admitted" if gateway_pending else
+            "ready_tasks_already_attempted" if ready else "no_ready_tasks")
         return result
 
     def preview(self,gid,*,owner,policy):
