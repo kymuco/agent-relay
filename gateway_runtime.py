@@ -32,7 +32,7 @@ class RoutedResult:
 
 
 class GatewayRuntime:
-    def __init__(self,bridge,loop,adapter,propose,projects,*,personality=None):
+    def __init__(self,bridge,loop,adapter,propose,projects,*,personality=None,native_workers=None):
         if personality is not None:
             from gateway_personality import TrustedPersonality
             from gateway_cwa import GatewayCwaTransport
@@ -50,6 +50,20 @@ class GatewayRuntime:
             selected[alias]=value
         self.bridge,self.loop,self.adapter,self.propose=bridge,loop,adapter,propose
         self.projects=MappingProxyType(selected)
+        if native_workers is not None:
+            from gateway_cwa import GatewayCwaTransport
+            from gateway_trusted_workers import TrustedNativeWorkers
+            if type(native_workers) is not TrustedNativeWorkers or type(propose) is not GatewayCwaTransport:
+                raise ValueError("trusted_native_runtime")
+            clients=[propose._client,native_workers.coordinator,native_workers.developer]
+            if personality is not None:
+                clients.append(personality._client)
+            if (len({id(c) for c in clients})!=len(clients)
+                    or set(native_workers.projects)&set(selected)
+                    or {r.casefold() for r in native_workers.projects.values()} &
+                       {r.casefold() for r,_ in selected.values()}):
+                raise ValueError("trusted_native_runtime_overlap")
+        self.native_workers=native_workers
 
     def selects(self,project):
         return project in self.projects
