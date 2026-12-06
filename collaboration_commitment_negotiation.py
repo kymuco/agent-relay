@@ -362,7 +362,7 @@ class Negotiation:
                 return True
         return any(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone()
                    and db.execute(f"SELECT 1 FROM {table} WHERE conversation_id=?",(cid,)).fetchone()
-                   for table in ("dynamic_turns","natural_turns","project_objectives","dynamic_source_reviews","dynamic_objective_assessments"))
+                   for table in ("dynamic_turns","natural_turns","project_objectives","dynamic_source_reviews","dynamic_source_review_history","dynamic_objective_assessments"))
 
     def format_failure(self,claim,cid,generation,owners,*,reason=None):
         """Record a validated model identity for a pre-effect format failure.

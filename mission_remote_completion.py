@@ -9,7 +9,7 @@ import json
 from mission_continuation import digest
 from mission_manifest import build_manifest
 from mission_finish import AUTO_COMPLETION, record_body
-from mission_remote_goal import candidate as goal_candidate, parse
+from mission_remote_goal import candidate_for_request, parse
 from mission_remote_goal_state import read as read_goal
 from mission_remote_acquisition import read as read_acquisition
 
@@ -37,7 +37,7 @@ def preview(db,m,policy,*,owner,mode,idle,now,projects):
             return None
         basis={k:v for k,v in m.items() if k not in ("remote_goal","completion_attempt")}
         basis["used_decisions"]-=1
-        eligible=goal_candidate(db,basis,policy,projects,now)
+        eligible=candidate_for_request(db,basis,policy,projects,now,req)
         if eligible is None or eligible[0]!=req:
             return None
         c=eligible[1]
@@ -81,6 +81,8 @@ def preview(db,m,policy,*,owner,mode,idle,now,projects):
                 checkpoint_sha256=rb["checkpoint_sha256"],observation_sha256=rb["observation_sha256"],
                 remote_basis_sha256=digest(rb),assessment_sha256=row["evaluation_sha256"],
                 scope_descriptor=descriptor))
+        if rb.get("evidence_version")==2:
+            identity["remote_goal"]["base_ref"]=rb["base_ref"]
         return dict(local_ready=True,identity=identity,evaluation=evaluation,
                     checks=dict(owner="pass",live_grant="pass",executor_idle="pass",
                         remote_evidence_identity="pass",evaluation_identity="pass",

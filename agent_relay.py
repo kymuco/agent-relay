@@ -3175,9 +3175,14 @@ class AgentRelay:
                 reply=self._start_source_evidence(mid,sender['id'],message['message_id'],generation,recovery=verb=='source-recover')
             elif verb == 'source-evidence' and not argument:
                 reply=source_evidence_status(self.missions.latest(self._mission_policy()))
-            elif verb == 'remote-goal' and not argument:
-                from mission_remote_goal_state import status as remote_goal_status
-                reply=remote_goal_status(self.missions.latest(self._mission_policy()))
+            elif verb == 'remote-goal':
+                from mission_remote_goal_state import RemoteGoal,status as remote_goal_status
+                criterion=argument.strip().upper()
+                if criterion and not re.fullmatch(r'C0[1-8]',criterion):
+                    raise MissionRejected('remote_goal_requires_criterion_id')
+                mission=self.missions.latest(self._mission_policy())
+                reply=(RemoteGoal(self.missions).criterion_status(mission,sender['id'],criterion)
+                       if criterion else remote_goal_status(mission))
             elif verb == 'remote-evidence' and not argument:
                 from mission_remote_acquisition import status as remote_status
                 reply=remote_status(self.missions.latest(self._mission_policy()))
