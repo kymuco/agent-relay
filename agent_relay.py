@@ -1243,10 +1243,13 @@ class AgentRelay:
             from collaboration_cognitive_runtime import route_allowed as collaboration_route_allowed
             if not collaboration_route_allowed(self,purpose,client,params):
                 raise ValueError('cwa_collaboration_dispatch_route_denied')
-        elif "on_dispatch_identity" in params and (isolated(self)
-                or self.config.cwa_decision_mode != 'temporary-instant'
-                or purpose != 'collaboration.dynamic_negotiation'):
-            raise ValueError('cwa_dispatch_route_denied')
+        elif "on_dispatch_identity" in params:
+            from gateway_cognition import protected_temporary_decisions
+            decision_route = (protected_temporary_decisions(self) if isolated(self)
+                              else self.config.cwa_decision_mode == 'temporary-instant')
+            if (not decision_route or purpose != 'collaboration.dynamic_negotiation'
+                    or (isolated(self) and client is not self._collaboration_cwa_client)):
+                raise ValueError('cwa_dispatch_route_denied')
         if isolated(self):
             from gateway_cognition import GatewayCognition
             cognition = vars(self).get("_gateway_cognition")
@@ -2866,11 +2869,14 @@ class AgentRelay:
                         # decides whether to release or change this commitment.
                         self.control.admit(generation,lambda:bridge.observe(self.missions.by_shared_origin))
                     if dynamic is not None and turn("dynamic"):
+                        from gateway_cognition import protected_temporary_decisions
+                        temporary_decisions = (self.config.cwa_decision_mode == "temporary-instant"
+                                               or protected_temporary_decisions(self))
                         progressed=dynamic.tick(self.control,self._collaboration_cwa_client,self._cwa_send,
                             generation=generation,owners=self.config.mission_allowed_user_ids,
                             permitted=permitted,forbidden_ids=forbidden,native=bridge,
                             **({'host':self} if getattr(self.config,'cwa_collaboration_cognition_mode','legacy')=='durable-high' else {}),
-                            **({"temporary_decisions":True} if self.config.cwa_decision_mode=="temporary-instant" else {}))
+                            **({"temporary_decisions":True} if temporary_decisions else {}))
                     if bridge is not None and turn("dynamic"):
                         from collaboration_dynamic_native import tick as dynamic_native_tick
                         dynamic_native_tick(self,bridge,generation)
