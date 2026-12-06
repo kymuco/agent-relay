@@ -10,7 +10,7 @@ import json
 import sqlite3
 
 from cognitive_response_contract import (
-    DispatchAck, Observation, bind_intent, bind_dispatch, capture_receipt,
+    Intent, DispatchAck, Observation, bind_intent, bind_dispatch, capture_receipt,
     canonical as record_bytes, decode_receipt, encode_receipt, restore_receipt,
     require,
 )
@@ -26,6 +26,9 @@ LANES = {
     "project.knowledge": ("project_consolidation", "project_consolidation_attempts", "id", "claim_body", 6000),
     "project.direction": ("project_direction_cognition", "project_direction_attempts", "proposal_id", "claim_body", 6000),
 }
+
+
+MISSION_CHAT_PURPOSES = frozenset(('mission.observe', 'mission.review'))
 
 
 def mode(value):
@@ -62,6 +65,11 @@ def install(db):
         CHECK(receipt IS NULL OR ack IS NOT NULL))""")
     db.execute("""CREATE TABLE IF NOT EXISTS project_cognitive_identities(
         identity TEXT PRIMARY KEY, purpose TEXT NOT NULL, attempt_id TEXT NOT NULL,
+        FOREIGN KEY(purpose,attempt_id) REFERENCES project_cognitive_responses(purpose,attempt_id))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS cognitive_mission_edges(
+        assistant_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL,
+        purpose TEXT NOT NULL, attempt_id TEXT NOT NULL,
+        UNIQUE(purpose,attempt_id),
         FOREIGN KEY(purpose,attempt_id) REFERENCES project_cognitive_responses(purpose,attempt_id))""")
 
 
@@ -134,7 +142,7 @@ def _row(db, intent):
 
 
 def _encoded(obj):
-    return record_bytes(asdict(obj))
+    return record_bytes(obj.payload() if type(obj) is Intent else asdict(obj))
 
 
 def _insert_identity(db, intent, value):
@@ -152,6 +160,31 @@ def _restore_ack(intent, raw):
         raise ValueError("project_cognition_ack_invalid") from exc
 
 
+def _identity_owner(db, value):
+    return db.execute("SELECT purpose,attempt_id FROM project_cognitive_identities WHERE identity=?",
+                      (value,)).fetchone()
+
+
+def _chat_owner(db, cid):
+    owner = _identity_owner(db, cid)
+    if owner is not None:
+        require(owner[0] in MISSION_CHAT_PURPOSES and db.execute(
+            "SELECT 1 FROM cognitive_mission_edges WHERE conversation_id=? AND purpose=? AND attempt_id=?",
+            (cid, *owner)).fetchone() == (1,), "mission_chat_identity_conflict")
+    return owner
+
+
+def _parent_allowed(db, intent, parent):
+    owner = _identity_owner(db, parent)
+    if owner is None:
+        return True
+    if intent.bound_conversation_id is None:
+        return False
+    return db.execute("""SELECT conversation_id,purpose,attempt_id FROM cognitive_mission_edges
+                        WHERE assistant_id=?""", (parent,)).fetchone() == (
+                            intent.bound_conversation_id, *owner)
+
+
 def _load(db, intent, known):
     row = _row(db, intent)
     require(row is not None and row[0] == _encoded(intent) and row[2] is not None,
@@ -159,10 +192,19 @@ def _load(db, intent, known):
     ack = _restore_ack(intent, row[1])
     receipt = restore_receipt(intent, ack, row[2], forbidden_ids=known)
     observed = receipt.observation
-    for value in (observed.conversation_id, observed.user_message_id, observed.assistant_message_id):
-        require(db.execute("SELECT purpose,attempt_id FROM project_cognitive_identities WHERE identity=?",
-                           (value,)).fetchone() == (intent.purpose, intent.attempt_id),
-                "project_cognition_identity_changed")
+    owner = (intent.purpose, intent.attempt_id)
+    for value in (observed.user_message_id, observed.assistant_message_id):
+        require(_identity_owner(db, value) == owner, "project_cognition_identity_changed")
+    if intent.purpose in MISSION_CHAT_PURPOSES:
+        require(_chat_owner(db, observed.conversation_id) is not None and db.execute(
+            "SELECT conversation_id,purpose,attempt_id FROM cognitive_mission_edges WHERE assistant_id=?",
+            (observed.assistant_message_id,)).fetchone() == (observed.conversation_id, *owner),
+            "mission_chat_edge_changed")
+        if intent.bound_conversation_id is None:
+            require(_identity_owner(db, observed.conversation_id) == owner, "mission_chat_identity_changed")
+        require(_parent_allowed(db, intent, ack.parent_message_id), "mission_chat_parent_changed")
+    else:
+        require(_identity_owner(db, observed.conversation_id) == owner, "project_cognition_identity_changed")
     return ack, receipt
 
 
@@ -208,7 +250,10 @@ def fresh_exchange(host, transaction, intent, known, wire_prompt, client, *,
     Host supplies exact live-claim and source checks in its existing database.
     """
     purpose, generation = intent.purpose, intent.generation
+    continuation = intent.bound_conversation_id
+    require(continuation is None or purpose in MISSION_CHAT_PURPOSES, "continuation_route_denied")
     extra = {} if extra is None else extra
+    require(continuation is None or not extra and not media_expected, "continuation_media_denied")
     check_media()
     def reserve():
         if host._shutdown.is_set():
@@ -244,9 +289,13 @@ def fresh_exchange(host, transaction, intent, known, wire_prompt, client, *,
                 require(live(db, policy)
                         and _row(db, intent) == (_encoded(intent), None, None),
                         "project_cognition_ack_stale")
-                require(not db.execute("SELECT 1 FROM project_cognitive_identities WHERE identity=?",
-                                       (ack.parent_message_id,)).fetchone(),
-                        "project_cognition_parent_reused")
+                require(_parent_allowed(db, intent, ack.parent_message_id), "project_cognition_parent_reused")
+                if continuation is not None:
+                    _chat_owner(db, continuation)
+                    for _, table, _, _, _ in LANES.values():
+                        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                            require(not db.execute(f"SELECT 1 FROM {table} WHERE conversation_id=?",
+                                                   (continuation,)).fetchone(), "mission_chat_project_reuse")
                 _insert_identity(db, intent, ack.user_message_id)
                 changed = db.execute("""UPDATE project_cognitive_responses SET ack=?
                     WHERE purpose=? AND attempt_id=? AND ack IS NULL AND receipt IS NULL""",
@@ -259,13 +308,17 @@ def fresh_exchange(host, transaction, intent, known, wire_prompt, client, *,
 
     # Actual production route requires the exact BrowserlessHTTPClient,
     # with canonical verification, not a synthetic Gateway text result.
+    if continuation is not None:
+        extra = {**extra, "reconcile_stalled_stream": True}
     result = host._cwa_send(wire_prompt, purpose=purpose, client=client,
-                            conversation=None, temporary=False, verify_final_text=True,
+                            conversation=continuation, temporary=False, verify_final_text=True,
                             on_dispatch_identity=acknowledge, **extra)
     r = result.request
     c = result.conversation
     require(r.requested_reasoning_effort == "high" and r.conversation_id == c.conversation_id
-            and not r.handoff_recovery_mode and r.has_media is media_expected,
+            and (not r.handoff_recovery_mode or (continuation is not None
+                 and r.handoff_recovery_mode == 'stalled_stream_canonical'))
+            and r.has_media is media_expected,
             "project_cognition_transport_diagnostics")
     observed = Observation(c.conversation_id, result.submitted_user_message_id, c.message_id,
                            result.text, r.requested_model, r.sent_model, r.observed_model,
@@ -289,8 +342,12 @@ def fresh_exchange(host, transaction, intent, known, wire_prompt, client, *,
                 require(not db.execute(f"SELECT 1 FROM {table} WHERE conversation_id=?",
                                        (observed.conversation_id,)).fetchone(),
                         "project_cognition_conversation_reused")
-        _insert_identity(db, intent, observed.conversation_id)
+        if continuation is None or _chat_owner(db, observed.conversation_id) is None:
+            _insert_identity(db, intent, observed.conversation_id)
         _insert_identity(db, intent, observed.assistant_message_id)
+        if purpose in MISSION_CHAT_PURPOSES:
+            db.execute("INSERT INTO cognitive_mission_edges VALUES (?,?,?,?)",
+                       (observed.assistant_message_id, observed.conversation_id, purpose, intent.attempt_id))
         changed = db.execute("""UPDATE project_cognitive_responses SET receipt=?
             WHERE purpose=? AND attempt_id=? AND receipt IS NULL""",
             (encode_receipt(intent, ack, receipt, forbidden_ids=known), purpose, intent.attempt_id)).rowcount

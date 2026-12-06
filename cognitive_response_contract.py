@@ -10,6 +10,7 @@ SCHEMA = 'agentrelay.cognitive-turn.v1'
 MODES = {
     'temporary-instant': ('gpt-6-2', None, None, 'stream-only'),
     'fresh-persistent-high': ('gpt-6-2-thinking', 'high', 'extended', 'canonical-final'),
+    'continuing-persistent-high': ('gpt-6-2-thinking', 'high', 'extended', 'canonical-final'),
 }
 MAX_BYTES = 96000
 
@@ -64,12 +65,22 @@ class Intent:
     mode: str
     max_chars: int
     max_bytes: int
+    bound_conversation_id: str | None = None
+
+    def payload(self):
+        # Preserve the exact prior fresh/temporary intent serialization.
+        data = asdict(self)
+        if self.bound_conversation_id is None:
+            del data['bound_conversation_id']
+        return data
 
     def validate(self):
         require(identity(self.attempt_id) and purpose_valid(self.purpose), 'cognitive_intent_identity')
         require(type(self.generation) is int and self.generation >= 0, 'cognitive_generation')
         require(digest(self.snapshot_sha256) and digest(self.prompt_sha256), 'cognitive_intent_digest')
         require(type(self.mode) is str and self.mode in MODES, 'cognitive_mode')
+        require(identity(self.bound_conversation_id) if self.mode == 'continuing-persistent-high'
+                else self.bound_conversation_id is None, 'cognitive_conversation_binding')
         require(type(self.max_chars) is int and 1 <= self.max_chars <= 24000
                 and type(self.max_bytes) is int and 1 <= self.max_bytes <= min(MAX_BYTES, self.max_chars * 4),
                 'cognitive_limits')
@@ -78,7 +89,7 @@ class Intent:
     @property
     def sha256(self):
         self.validate()
-        return sha(canonical(dict(schema=SCHEMA, kind='intent', **asdict(self))))
+        return sha(canonical(dict(schema=SCHEMA, kind='intent', **self.payload())))
 
     def verify_binding(self, *, attempt_id, purpose, generation, snapshot_bytes, wire_prompt):
         self.validate()
@@ -89,11 +100,11 @@ class Intent:
         return self
 
 
-def bind_intent(*, attempt_id, purpose, generation, snapshot_bytes, wire_prompt, mode, max_chars, max_bytes):
+def bind_intent(*, attempt_id, purpose, generation, snapshot_bytes, wire_prompt, mode, max_chars, max_bytes, bound_conversation_id=None):
     require(type(snapshot_bytes) is bytes and bool(snapshot_bytes), 'cognitive_snapshot_empty')
     require(type(wire_prompt) is str and bool(wire_prompt.strip()), 'cognitive_prompt_empty')
     return Intent(attempt_id, purpose, generation, sha(snapshot_bytes), sha(text_bytes(wire_prompt)),
-                  mode, max_chars, max_bytes).validate()
+                  mode, max_chars, max_bytes, bound_conversation_id).validate()
 
 
 @dataclass(frozen=True)
@@ -108,7 +119,9 @@ class DispatchAck:
         require(type(self.temporary) is bool and self.temporary == (intent.mode == 'temporary-instant'),
                 'cognitive_ack_mode')
         require(identity(self.parent_message_id) and identity(self.user_message_id)
-                and self.parent_message_id != self.user_message_id, 'cognitive_ack_identity')
+                and self.parent_message_id != self.user_message_id
+                and intent.bound_conversation_id not in (self.parent_message_id, self.user_message_id),
+                'cognitive_ack_identity')
         return self
 
     @property
@@ -120,7 +133,8 @@ def bind_dispatch(intent, prepared, *, forbidden_ids=()):
     require(type(intent) is Intent, 'cognitive_intent_type')
     require(type(prepared) is dict and set(prepared) == {'conversation_id', 'parent_message_id', 'user_message_id', 'temporary'},
             'cognitive_ack_shape')
-    require(prepared['conversation_id'] is None, 'cognitive_fresh_only')
+    intent.validate()
+    require(prepared['conversation_id'] == intent.bound_conversation_id, 'cognitive_ack_conversation')
     ack = DispatchAck(intent.sha256, prepared['parent_message_id'], prepared['user_message_id'], prepared['temporary']).verify(intent)
     require(ack.parent_message_id not in forbidden_ids and ack.user_message_id not in forbidden_ids,
             'cognitive_ack_forbidden_identity')
@@ -150,7 +164,10 @@ def _check_observation(intent, ack, observed, forbidden_ids):
     model, _, effort, evidence = MODES[intent.mode]
     require((observed.requested_model, observed.sent_model, observed.observed_model) == (model, model, model)
             and (observed.sent_effort, observed.observed_effort) == (effort, effort), 'cognitive_model_route')
-    require(observed.temporary is ack.temporary and observed.continuation is False, 'cognitive_response_mode')
+    require(observed.temporary is ack.temporary
+            and observed.continuation is (intent.mode == 'continuing-persistent-high'), 'cognitive_response_mode')
+    require(intent.bound_conversation_id is None or observed.conversation_id == intent.bound_conversation_id,
+            'cognitive_response_conversation')
     require(observed.evidence == evidence and observed.finish_reason == 'stop', 'cognitive_response_evidence')
     ids = (observed.conversation_id, observed.user_message_id, observed.assistant_message_id)
     require(all(identity(x) for x in ids) and len(set(ids)) == 3 and observed.user_message_id == ack.user_message_id

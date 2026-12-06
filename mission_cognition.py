@@ -60,7 +60,7 @@ def failure_code(exc: Exception) -> str:
 
 
 
-def mission_prompt(mission: dict, agent_name: str) -> str:
+def mission_prompt(mission: dict, agent_name: str, *, canonical_context=False) -> str:
     context = {key: mission[key] for key in (
         "mission_id", "project", "repository", "goal", "criteria", "expires_at",
         "max_decisions", "max_tasks", "max_worker_turns", "used_decisions")}
@@ -83,10 +83,10 @@ def mission_prompt(mission: dict, agent_name: str) -> str:
         "reason (nonempty, <=1000 characters) and task (a concrete proposed bounded task "
         "of <=1600 characters for propose_task, otherwise empty string). "
         "Use the human's language. No action will execute. Context JSON:\n"
-        + json.dumps(context, ensure_ascii=False))
+        + json.dumps(context, ensure_ascii=False, sort_keys=canonical_context))
 
 
-def review_prompt(mission: dict, agent_name: str, *, remote_evidence=None) -> str:
+def review_prompt(mission: dict, agent_name: str, *, remote_evidence=None, canonical_context=False) -> str:
     context = {key: mission[key] for key in (
         "mission_id","project","repository","goal","criteria","expires_at",
         "max_decisions","max_tasks","max_worker_turns","used_decisions",
@@ -146,7 +146,7 @@ def review_prompt(mission: dict, agent_name: str, *, remote_evidence=None) -> st
         "Do not claim the mission has been formally completed. No new task or finish will execute in this stage. "
         "Return exactly one JSON object with action (propose_task, wait, propose_finish, escalate), "
         "reason (nonempty, <=1000 characters), task (<=1600 characters, aim under 1000; empty string unless propose_task). "
-        "Use the human's language. Context JSON:\n" + json.dumps(context,ensure_ascii=False))
+        "Use the human's language. Context JSON:\n" + json.dumps(context,ensure_ascii=False,sort_keys=canonical_context))
 
 
 def accumulated_review_prompt(mission: dict, agent_name: str) -> str:
