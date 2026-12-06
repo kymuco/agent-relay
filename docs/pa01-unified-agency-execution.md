@@ -123,3 +123,46 @@ authority, exact child creation, one debit, rollback, stale path and
 route, revoke, pin mismatch, legacy/unfinished Gateway worker denial
 and the independent fixed-query observation. Existing bounded
 deadlines and one native mission slot remain until later PA stages.
+
+
+## PA-01c — protected execution and remote result projection (controlled lifecycle)
+
+The existing MissionGateway has a separate explicit agency enablement
+seam, default false. A valid child derives the same immutable Gateway
+binding as the shared lane, with exact parent/debit, task fingerprint,
+repository ID and root/path contract checked in the original journal
+transaction. Shared-origin local and remote guards remain mandatory on
+their own lane and are not substituted for agency authority.
+
+Each agency mutation submission requires a fresh read-only project root
+observation, valid for at most 30 seconds and accompanied by live local
+authority checks. No network I/O under the write or control lock. A
+changed, missing or unconfirmed root blocks submission. This is not a
+remote lock, and cannot exclude unrelated concurrent changes. Source
+reads use the existing immutable commit and exact path scope.
+
+The remote checkpoint, acquisition, goal and completion lanes now
+recognize typed agency children separately from shared origins. They
+retain the complete Gateway operation receipts, exact snapshot/delta,
+source blobs, matching cloud CI and model assessment requirements. The
+agency lane requires the v2 goal contract; no legacy v1 reassessment is
+available to new agency children. Formal completion continues to require
+a fresh Host observation of the remote head and pinned base ref.
+Remote completion and exact task acceptance use the same transaction.
+Historical project context includes a bounded assessment summary and
+isolated result branch/SHA; no invented local unittest output and no
+claim that the result is already integrated into the base.
+
+The new test_project_gateway_lifecycle.py exercises real local journals
+from automatic admission through controlled Developer and remote CI
+observations, remote assessment and completion, then task acceptance.
+Negative cases cover a changed root, revocation during root read, wrong
+completion head and revocation before completion. External observations
+are fixtures, not live network or model evidence.
+
+**Activation remains off.** PA-01d must wire the production capability
+projection, explicit scoped parent consent, trusted initial root read,
+and automatic blocked-result settlement. It must demonstrate successive
+independent tasks before any live claim of continuous execution. No
+automatic merge, dependency composition, permanent authority, or
+multiple Developer slots yet.
