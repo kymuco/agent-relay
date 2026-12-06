@@ -122,6 +122,12 @@ class AgencyRemoteLifecycleTests(TestCase):
         self.assertEqual(t["acceptance"]["evidence_kind"],"remote_workflow_status_only")
         self.assertFalse(t["acceptance"]["semantic_certification"])
         self.assertEqual(a.f.used(),1)
+        with a.f.k.transaction() as db:
+            ctx=a.f.l._context(db,a.f.oid,10,self.policy)
+        item=ctx["task_results"]["items"][0]
+        self.assertEqual(item["assessment"]["source"],"historical_remote_model_assessment")
+        self.assertEqual(item["remote_result"]["head_sha"],self.head)
+        self.assertFalse(item["remote_result"]["integrated_into_base"])
         self.assertIsNone(a.tick())
 
     def test_c05_wrong_head_does_not_accept_task(self):
