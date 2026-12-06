@@ -25,8 +25,13 @@ AUTHORITY_SCHEMA="project.standing_authority.v1"
 EFFECTS={"plan":"project.plan","mission":"mission.create_isolated"}
 
 
-def authority_contract(limits):
-    """Derive the exact typed ceiling from the owner's existing budget."""
+def authority_contract(limits,gateway_scope_sha256=None):
+    """Derive the typed ceiling; remote authority is never inferred from v1."""
+    if gateway_scope_sha256 is not None:
+        return dict(schema="project.gateway-standing-authority.v1",
+            effects=[("mission.create_gateway_isolated" if k=="mission" else EFFECTS[k])
+                     for k in KINDS if limits[k]>0],
+            gateway_scope_sha256=gateway_scope_sha256)
     return dict(schema=AUTHORITY_SCHEMA,
         effects=[EFFECTS[k] for k in KINDS if limits[k]>0])
 
@@ -48,6 +53,16 @@ def authority_valid(g):
             or g.get("scope")!="isolated_branches_only"
             or any(g.get(k) is not False for k in
                 ("merge_allowed","peer_delegation_allowed","auto_renew"))):
+        return False
+    if "gateway_scope_sha256" in g:
+        from project_gateway_scope import REMOTE_SETTLEMENT_POLICY
+        sha=g["gateway_scope_sha256"]
+        return (isinstance(sha,str) and HEX64.fullmatch(sha) is not None
+            and limits["mission"]>0 and g.get("runtime_policy")==RUNTIME_POLICY
+            and g.get("settlement_policy")==REMOTE_SETTLEMENT_POLICY
+            and canonical(g.get("authority_contract"))==canonical(authority_contract(limits,sha)))
+    from project_gateway_scope import REMOTE_SETTLEMENT_POLICY
+    if g.get("settlement_policy")==REMOTE_SETTLEMENT_POLICY:
         return False
     return ("authority_contract" not in g
         or canonical(g["authority_contract"])==canonical(authority_contract(limits)))
@@ -116,6 +131,10 @@ class AgencyStore:
                 if str(exc) not in ("agency_objective","project_not_found","project_scope_changed"):
                     raise
                 state="scope_changed"
+            if state=="live" and "gateway_scope_sha256" in g:
+                from project_gateway_scope import route_live
+                if not route_live(db,g,policy):
+                    state="gateway_route_unavailable"
             if state=="live":
                 if not any(remaining.values()):
                     state="exhausted"
@@ -135,7 +154,8 @@ class AgencyStore:
         return db.execute("""SELECT id,objective_id,owner,chat,body,revoked_at,revoked_message_id
             FROM project_agency_grants WHERE id=?""",(gid,)).fetchone()
 
-    def start(self,oid,minutes,plans,missions,*,owner,policy,message_id,automatic=False):
+    def start(self,oid,minutes,plans,missions,*,owner,policy,message_id,automatic=False,
+              gateway_scope_sha256=None):
         oid=ident(oid)
         require(type(minutes) is int and 1<=minutes<=MAX_MINUTES
             and type(plans) is int and 0<=plans<=MAX_PLANS
@@ -145,6 +165,10 @@ class AgencyStore:
         request=dict(objective_id=oid,minutes=minutes,plans=plans,missions=missions)
         if automatic:
             request["runtime_policy"]=RUNTIME_POLICY
+        if gateway_scope_sha256 is not None:
+            require(automatic and missions>0 and isinstance(gateway_scope_sha256,str)
+                    and HEX64.fullmatch(gateway_scope_sha256),"agency_gateway_authority")
+            request["gateway_scope_sha256"]=gateway_scope_sha256
         def apply(db,now):
             p,o=self._objective(db,oid,owner,policy,writable=True)
             require(not missions or policy.execution_enabled,"agency_execution_disabled")
@@ -152,8 +176,13 @@ class AgencyStore:
             require(not missions or not mapped(db,oid),"mapped_commitment_execution_not_admitted")
             if automatic:
                 require(policy.agency_runtime_enabled,"agency_runtime_disabled")
-                require(not missions or p["alias"] in policy.agency_evidence_projects,
-                    "agency_runtime_requires_evidence_project")
+                require(gateway_scope_sha256 is not None or not missions
+                    or p["alias"] in policy.agency_evidence_projects,"agency_runtime_requires_evidence_project")
+            if gateway_scope_sha256 is not None:
+                from project_gateway_scope import route_live
+                require(route_live(db,dict(project=p,owner=owner,chat=policy.chat_id,
+                    agent_id=self.kernel.journal.agent_id,generation=policy.generation,
+                    gateway_scope_sha256=gateway_scope_sha256),policy),"agency_gateway_route_unavailable")
             require(not paused(db,owner,policy.chat_id,p["alias"],p["repository"]),"agency_project_paused")
             # No implicit replacement of a live allowance. Retain all expired,
             # exhausted and revoked grants. The cap includes paused grants.
@@ -173,10 +202,14 @@ class AgencyStore:
                 limits=dict(plan=plans,mission=missions),
                 per_mission=dict(MISSION_LIMITS),scope="isolated_branches_only",
                 merge_allowed=False,peer_delegation_allowed=False,auto_renew=False)
-            g["authority_contract"]=authority_contract(g["limits"])
+            g["authority_contract"]=authority_contract(g["limits"],gateway_scope_sha256)
             if automatic:
                 g["runtime_policy"]=RUNTIME_POLICY
-            if missions and p["alias"] in policy.agency_evidence_projects:
+            if gateway_scope_sha256 is not None:
+                from project_gateway_scope import REMOTE_SETTLEMENT_POLICY
+                g["gateway_scope_sha256"]=gateway_scope_sha256
+                g["settlement_policy"]=dict(REMOTE_SETTLEMENT_POLICY)
+            elif missions and p["alias"] in policy.agency_evidence_projects:
                 from project_agency_settlement import SETTLEMENT_POLICY
                 g["settlement_policy"]=dict(SETTLEMENT_POLICY)
             db.execute("""INSERT INTO project_agency_grants(id,objective_id,owner,chat,body)
