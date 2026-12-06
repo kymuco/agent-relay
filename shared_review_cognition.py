@@ -51,6 +51,10 @@ class Scope:
                 and self.candidate[6] in getattr(cfg,"mission_allowed_user_ids",())
                 and self._current(db))
 
+    def authorize(self):
+        with transaction(self.lane) as db:
+            require(self._authorized(db),"shared_cognition_stale")
+
     def attempt(self,purpose,kind):
         return self.candidate[0]+":"+kind
 

@@ -217,6 +217,9 @@ def complete(dialogues,pid,m,cp,*,generation,sid):
 
 
 def assess(store,pid,m,cp,source,git,execution,send,cwa_client,forbidden_ids,*,cognition=None,fresh=None):
+    if cognition is not None:
+        cognition.authorize()
+        require(fresh(),"completion_head_changed")
     evidence=dict(manifest=m,checkpoint=cp,local_test_observation=execution,reviews=source["reviews"],
                   files=[dict(path=p,text=git.blob(e)) for p,e in source["files"].items()])
     raw=encode(evidence)
@@ -309,6 +312,8 @@ def tick(dialogues,client,generation,owners,*,permitted,verify,send,cwa_client,f
             v=assess(store,pid,m,cp,source,git,test_record["execution"],send,cwa_client,forbidden_ids,
                 **({'cognition':cognition,'fresh':fresh} if cognition is not None else {}))
             require(live() and git.ref(cp["branch"])==cp["head_sha"],"completion_head_changed")
+            if cognition is not None:
+                cognition.authorize()
             save_local(dialogues,pid,m,cp,v,generation=generation,sid=sid)
         accept_peer(dialogues,pid,m,cp,generation=generation,sid=sid)
         require(live() and git.ref(cp["branch"])==cp["head_sha"],"completion_head_changed")

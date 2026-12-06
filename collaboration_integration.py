@@ -290,6 +290,15 @@ def review_peer(git,store,pid,m,plan,item,number,send,cwa_client,forbidden_ids,*
     ident=review_identity(m,plan,item,number,store.agent)
     suffix=(":"+item["head"]) if m.get("revision_limit") else ""
     model_key,post_key="review_model"+suffix,"review_post"+suffix
+    def fresh():
+        base='agentrelay/shared-base-'+m['mission_id']
+        rows=git.prs(item['branch'],base)
+        return (git.permitted() and git.ref(base)==m['base']['sha'] and git.ref(item['branch'])==item['head']
+            and len(rows)==1 and rows[0].get('number')==number and pr_identity(rows[0],git,item['branch'],item['head'],base,
+            m['base']['sha'],git.client.accounts[item['task']['agent']]))
+    if cognition is not None:
+        cognition.authorize()
+        require(fresh(),"review_head_changed")
     observed=find_review(git,number,ident,store.agent)
     if observed:
         saved=get_op(store,pid,model_key)[1]
@@ -309,12 +318,6 @@ def review_peer(git,store,pid,m,plan,item,number,send,cwa_client,forbidden_ids,*
         new_claim=state is None
         if new_claim and not reserve(store,pid,model_key):
             return None
-        def fresh():
-            base='agentrelay/shared-base-'+m['mission_id']
-            rows=git.prs(item['branch'],base)
-            return (git.permitted() and git.ref(base)==m['base']['sha'] and git.ref(item['branch'])==item['head']
-                and len(rows)==1 and rows[0].get('number')==number and pr_identity(rows[0],git,item['branch'],item['head'],base,
-                m['base']['sha'],git.client.accounts[item['task']['agent']]))
         require(git.permitted(),"integration_stopped")
         with tempfile.TemporaryDirectory(prefix="agentrelay-review-") as td:
             path=Path(td)/"peer_review.txt"
@@ -338,6 +341,9 @@ def review_peer(git,store,pid,m,plan,item,number,send,cwa_client,forbidden_ids,*
             record(store,pid,model_key,body)
         saved=get_op(store,pid,model_key)[1]
     require(saved and saved.get("identity")==ident,"review_model_unresolved")
+    if cognition is not None:
+        cognition.authorize()
+        require(fresh(),"review_head_changed")
     if reserve(store,pid,post_key):
         git.post(f"/pulls/{number}/reviews",dict(commit_id=item["head"],body=review_body(ident,saved["decision"]),event="COMMENT"))
     observed=find_review(git,number,ident,store.agent)
