@@ -21,7 +21,6 @@ from cwa_response import parse_json, ResponseError
 from capability_gateway import MAX_REQUEST_BYTES
 
 MAX_PROMPT_BYTES = 196608 + 4096
-INSTANT = frozenset(("gateway.collaboration_dynamic_negotiation",))
 HIGH = frozenset((
     "gateway.developer", "gateway.mission", "gateway.main",
     "gateway.collaboration_dynamic_source_review",
@@ -71,9 +70,62 @@ class GatewayCwaTransport:
     def __call__(self, prompt):
         return self.turn(prompt, purpose="gateway.developer").text
 
+    def decision(self, prompt, params):
+        """Reuse the dynamic claim's existing durable ACK and stream receipt.
+
+        The owning negotiation ledger, not this generic transport journal,
+        binds the exact claim, generation, prompt and restart recovery.
+        """
+        from cwa_cognitive_profiles import temporary_decision
+        from cognitive_response_contract import identity
+        try:
+            require(type(prompt) is str and bool(prompt.strip())
+                    and len(prompt.encode("utf-8")) <= MAX_PROMPT_BYTES,
+                    "gateway_cwa_prompt_size")
+            require(set(params) == {"conversation", "temporary", "verify_final_text",
+                                     "on_dispatch_identity"}
+                    and callable(params["on_dispatch_identity"]), "gateway_cwa_decision_context")
+            callback = params["on_dispatch_identity"]
+            prepared = None
+            known = set(self._forbidden())
+
+            def acknowledge(value):
+                nonlocal prepared
+                require(prepared is None and type(value) is dict
+                        and set(value) == {"conversation_id", "parent_message_id", "user_message_id", "temporary"}
+                        and value["conversation_id"] is None and value["temporary"] is True,
+                        "gateway_cwa_decision_ack")
+                parent, user = value["parent_message_id"], value["user_message_id"]
+                require(identity(parent) and identity(user) and parent != user
+                        and not ({parent, user} & (known | set(self._forbidden()))),
+                        "gateway_cwa_decision_identity")
+                # The original Host callback commits the claim-bound ACK.
+                require(not self._shutting_down(), "gateway_cwa_shutdown")
+                require(callback(dict(value)) is None, "gateway_cwa_decision_ack_denied")
+                prepared = dict(value)
+                return None
+
+            with self._lock:
+                require(not self._shutting_down(), "gateway_cwa_shutdown")
+                result = temporary_decision(self._client, prompt,
+                    {**params, "on_dispatch_identity": acknowledge})
+                r, c = result.request, result.conversation
+                ids = (c.conversation_id, result.submitted_user_message_id, c.message_id)
+                require(prepared is not None
+                        and result.submitted_user_message_id == prepared["user_message_id"]
+                        and r.parent_message_id == prepared["parent_message_id"]
+                        and r.requested_reasoning_effort is None and r.has_media is False
+                        and all(identity(x) for x in ids) and len(set(ids)) == 3
+                        and prepared["parent_message_id"] not in ids
+                        and not (set(ids) & (known | set(self._forbidden()))),
+                        "gateway_cwa_decision_response")
+                return result
+        except Exception:
+            raise ValueError("gateway_model_response_unavailable") from None
+
     def turn(self, prompt, *, purpose):
         try:
-            require(purpose in INSTANT | HIGH, "gateway_cwa_purpose_denied")
+            require(purpose in HIGH, "gateway_cwa_purpose_denied")
             require(type(prompt) is str and bool(prompt.strip())
                     and len(prompt.encode("utf-8")) <= MAX_PROMPT_BYTES,
                     "gateway_cwa_prompt_size")
@@ -84,7 +136,7 @@ class GatewayCwaTransport:
             raise ValueError("gateway_model_response_unavailable") from None
 
     def _turn(self, prompt, purpose, generation):
-        mode = "temporary-instant" if purpose in INSTANT else "temporary-high"
+        mode = "temporary-high"
         model, effort, _, _ = MODES[mode]
         plain = purpose == "gateway.main"
         wire = prompt if plain else render_prompt(prompt)
