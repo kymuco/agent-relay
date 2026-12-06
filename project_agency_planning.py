@@ -34,6 +34,10 @@ def live(db,origin,c,policy,now):
     if parent is None:
         return False
     g,r=parent
+    if "gateway_scope_sha256" in g:
+        from project_gateway_scope import route_live
+        if not route_live(db,g,policy):
+            return False
     ctx=c["context"]
     runtime=g.get("runtime_policy")
     if runtime!=origin.get("runtime_policy") or runtime not in (None,RUNTIME_POLICY) or (
