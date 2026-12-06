@@ -34,7 +34,9 @@ class DynamicAssessmentCognitionTests(TestCase):
     def transport(self,f,host,source,*,interrupt=False,wrong_model=False):
         calls=[]
         def send(prompt,**params):
-            data=json.loads(prompt.split("Data JSON:\n",1)[1])
+            from cwa_decision_receipts import PROMPT_SUFFIX
+            self.assertTrue(prompt.endswith(PROMPT_SUFFIX))
+            data=json.loads(prompt.removesuffix(PROMPT_SUFFIX).split("Data JSON:\n",1)[1])
             d=f.assessment(data) if source else f.evaluate(data)
             params["on_dispatch_identity"](dict(conversation_id=None,parent_message_id="root",
                 user_message_id="user",temporary=False))
