@@ -2221,9 +2221,10 @@ class AgentRelay:
                                  getattr(self.config,"project_agency_settlement_enabled",False)
                                  and getattr(self,"artifact_projects",None)) else frozenset(),
                              agency_runtime_enabled=getattr(self.config,"project_agency_runtime_enabled",False) is True)
-        remote=self._agency_gateway_projects()
-        if remote:
-            policy=replace(policy,agency_gateway_projects=remote)
+        if policy.project_agency_enabled and policy.agency_runtime_enabled:
+            remote=AgentRelay._agency_gateway_projects(self)
+            if remote:
+                policy=replace(policy,agency_gateway_projects=remote)
         if bridge is not None:
             from collaboration_protocol import decode
             from project_commitment_execution import allowed
