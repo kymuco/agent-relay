@@ -115,6 +115,21 @@ class DynamicAssessmentCognitionTests(TestCase):
         self.assertEqual(len(calls),1)
         self.assertEqual(len(f.remote.posts),3)
 
+    def test_frozen_objective_rejects_saved_assessment(self):
+        f,host,lane=self.fixture(False)
+        calls=self.transport(f,host,False)
+        with patch.object(lane,"finish",side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_lane(f,host,lane)
+        with closing(f.b.store.connect()) as db,db:
+            db.execute("INSERT INTO dynamic_completion_intents VALUES (?,?,?)",
+                       (f.m["id"],"fixture-frozen",b"{}"))
+        lane=ObjectiveAssessment(f.b,durable=True)
+        self.assertTrue(self.run_lane(f,host,lane))
+        self.assertNotEqual(self.state(f,False),"assessed")
+        self.assertEqual(len(calls),1)
+        self.assertEqual(len(f.remote.posts),3)
+
     def test_wrong_model_never_establishes_assessment(self):
         f,host,lane=self.fixture(False)
         calls=self.transport(f,host,False,wrong_model=True)

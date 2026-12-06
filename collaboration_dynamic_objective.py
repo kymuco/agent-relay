@@ -185,6 +185,10 @@ class ObjectiveAssessment:
     def finish(self,q,d,cid,generation,owners,verified):
         with closing(self.store.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
+            if self.durable:
+                from collaboration_dynamic_completion import frozen
+                if frozen(db,q["objective_id"]) or self.neg._identity_used(db,cid):
+                    return False
             s=self.neg._scope(db,q["objective_id"],generation,owners)
             if not s or s["manifest"]["repository"] not in self.store.repositories or available(self.neg,db,s,verified)!=q["checkpoint"]:
                 return False

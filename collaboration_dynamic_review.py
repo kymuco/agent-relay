@@ -174,6 +174,10 @@ class SourceReview:
     def finish(self,q,source,d,cid,generation,owners,verified):
         with closing(self.store.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
+            if self.durable:
+                from collaboration_dynamic_completion import frozen
+                if frozen(db,q["manifest"]["id"]) or self.neg._identity_used(db,cid):
+                    return False
             if not self.current(db,q,generation,owners,verified):
                 return False
             row=db.execute("SELECT claim,source,state FROM dynamic_source_reviews WHERE report_event_id=?",
