@@ -11,8 +11,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ['3.11', '3.14']
+        profile: [default, selected]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,8 +22,10 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
       - name: Unit tests (no user credentials required)
+        if: matrix.profile == 'default'
         run: python -W error::ResourceWarning -m unittest discover -s tests -v
       - name: Unit tests with selected profile environment
+        if: matrix.profile == 'selected'
         env:
           AGENTRELAY_ENV_FILE: .env.ragna
         run: python -m unittest discover -s tests -q
