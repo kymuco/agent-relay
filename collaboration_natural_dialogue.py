@@ -145,8 +145,9 @@ def project_claimed(db,repo,number):
 
 
 class NaturalDialogue:
-    def __init__(self,store,*,clock=time.time):
+    def __init__(self,store,*,clock=time.time,durable=False):
         self.store,self.clock=store,clock
+        self.durable=durable
         with closing(store.connect()) as db,db:
             db.execute("""CREATE TABLE IF NOT EXISTS natural_grants (
                 id TEXT PRIMARY KEY,repo TEXT NOT NULL,owner INTEGER NOT NULL,
@@ -169,7 +170,8 @@ class NaturalDialogue:
                 turn_id TEXT PRIMARY KEY,related BLOB NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS natural_post_routes (
                 post_id TEXT PRIMARY KEY,target_revision TEXT NOT NULL,reason TEXT NOT NULL)""")
-            db.execute("UPDATE natural_turns SET state='interrupted' WHERE state='claimed'")
+            from collaboration_cognitive_runtime import startup
+            startup(db,"collaboration.natural",durable)
             # Claimed POST remains an uncertain effect for exact reconciliation.
 
     def start(self,repo,minutes,turns,replies,goal,*,owner,message_id,generation):
@@ -273,9 +275,13 @@ class NaturalDialogue:
                         (tid,gid,repo,rid,number,latest[0],encode(latest[1]),now))
                     db.execute("INSERT INTO natural_turn_context VALUES (?,?)",(tid,encode(related)))
                     db.execute("UPDATE natural_grants SET used_turns=used_turns+1 WHERE id=?",(gid,))
-                    return dict(id=tid,grant_id=gid,repo=repo,number=number,remote_id=rid,
+                    claim=dict(id=tid,grant_id=gid,repo=repo,number=number,remote_id=rid,
                         revision=latest[0],trigger=latest[1],goal=goal,context=ctx["observations"],related=related,
                         remaining_turns=turns-used-1,remaining_replies=replies-posted)
+                    if self.durable:
+                        from collaboration_cognitive_runtime import save_claim
+                        save_claim(db,"collaboration.natural",claim)
+                    return claim
         return None
 
     def fail(self,claim,state):
@@ -428,16 +434,22 @@ class NaturalDialogue:
         return "\n".join(lines)
 
 
-def run_turn(dialogue,control,client,send,*,generation,owners,permitted,forbidden_ids=()):
-    claim=control.admit(generation,lambda:dialogue.claim(generation,owners)) if permitted() else None
+def run_turn(dialogue,control,client,send,*,generation,owners,permitted,forbidden_ids=(),host=None):
+    from collaboration_cognitive_runtime import enabled, claim_or_pending, exchange
+    durable=enabled(host)
+    claim=control.admit(generation,lambda:claim_or_pending(host,dialogue,"collaboration.natural",generation,owners)
+        if durable else dialogue.claim(generation,owners)) if permitted() else None
     if not claim:
         return False
     if not permitted():
         dialogue.fail(claim,"discarded")
         return True
     try:
-        result=send(prompt(claim,dialogue.store.agent),purpose="collaboration.natural",client=client,
-                    conversation=None,temporary=False,verify_final_text=True)
+        wire=prompt(claim,dialogue.store.agent)
+        result=(exchange(host,dialogue,"collaboration.natural",claim,wire,client,
+                         generation=generation,owners=owners,forbidden_ids=forbidden_ids) if durable else
+                send(wire,purpose="collaboration.natural",client=client,
+                     conversation=None,temporary=False,verify_final_text=True))
     except Exception:
         dialogue.fail(claim,"transport_failed")
         return True

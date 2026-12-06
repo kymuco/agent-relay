@@ -53,8 +53,9 @@ def parse(text,candidates,create):
 
 
 class ProjectContext:
-    def __init__(self,store,*,clock=time.time):
+    def __init__(self,store,*,clock=time.time,durable=False):
         self.store,self.clock=store,clock
+        self.durable=durable
         with closing(store.connect()) as db,db:
             db.execute("""CREATE TABLE IF NOT EXISTS project_objectives (
                 id TEXT PRIMARY KEY,repo TEXT NOT NULL,owner INTEGER NOT NULL,
@@ -72,7 +73,8 @@ class ProjectContext:
                 surface_kind TEXT NOT NULL,effect_id TEXT UNIQUE NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS project_decisions (
                 objective_id TEXT PRIMARY KEY,decision BLOB NOT NULL)""")
-            db.execute("UPDATE project_objectives SET state='interrupted' WHERE state='claimed'")
+            from collaboration_cognitive_runtime import startup
+            startup(db,"collaboration.project",durable)
 
     def start(self,repo,minutes,create,goal,*,owner,message_id,generation):
         repo=self.store.allowed(repo)
@@ -328,8 +330,11 @@ class ProjectContext:
         return "\n".join(lines)
 
 
-def run_once(project,control,client,send,*,generation,owners,permitted,forbidden_ids=()):
-    claim=control.admit(generation,lambda:project.claim(generation,owners)) if permitted() else None
+def run_once(project,control,client,send,*,generation,owners,permitted,forbidden_ids=(),host=None):
+    from collaboration_cognitive_runtime import enabled, claim_or_pending, exchange
+    durable=enabled(host)
+    claim=control.admit(generation,lambda:claim_or_pending(host,project,"collaboration.project",generation,owners)
+        if durable else project.claim(generation,owners)) if permitted() else None
     if not claim:
         return False
     if not permitted():
@@ -348,8 +353,10 @@ def run_once(project,control,client,send,*,generation,owners,permitted,forbidden
         "or {action:'wait',reason} when no useful action. One publication maximum. Data JSON:\n"
         +encode(claim).decode("utf-8"))
     try:
-        result=send(prompt,purpose="collaboration.project",client=client,
-                    conversation=None,temporary=False,verify_final_text=True)
+        result=(exchange(host,project,"collaboration.project",claim,prompt,client,
+                         generation=generation,owners=owners,forbidden_ids=forbidden_ids) if durable else
+                send(prompt,purpose="collaboration.project",client=client,
+                     conversation=None,temporary=False,verify_final_text=True))
     except Exception:
         project.fail(claim["id"],"transport_failed")
         return True
