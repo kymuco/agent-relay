@@ -22,8 +22,55 @@ def _pending(m):
     return False
 
 
+def remote_stopped_reason(m,policy):
+    from project_gateway_scope import child_contract
+    c=child_contract(m)
+    if (c is None or not policy.project_agency_enabled or not policy.execution_enabled
+            or (m["project"],m["repository"],c["repository_id"]) not in policy.agency_gateway_projects
+            or _pending(m)):
+        return None
+    ev=m.get("remote_evidence") or {}
+    goal=m.get("remote_goal") or {}
+    if any(x.get("state")=="claimed" for x in (ev,goal)):
+        return None
+    cognition=m.get("cognition") or {}
+    dispatch=m.get("dispatch") or {}
+    if not dispatch:
+        if cognition.get("state") in ("failed","interrupted","discarded"):
+            return "agency_remote_initial_unavailable"
+        if cognition.get("state")=="observed" and (cognition.get("decision") or {}).get("action") in ("wait","escalate","propose_finish"):
+            return "agency_remote_initial_stop"
+        return None
+    if dispatch.get("state")=="interrupted":
+        return "agency_remote_dispatch_interrupted"
+    if dispatch.get("state")!="returned" or not m.get("work_result"):
+        return None
+    review=m.get("review") or {}
+    if review.get("state") in ("failed","interrupted","discarded"):
+        return "agency_remote_review_unavailable"
+    if review.get("state")!="observed":
+        return None
+    action=(review.get("decision") or {}).get("action")
+    if action in ("wait","escalate","propose_task"):
+        return "agency_remote_review_stop"
+    if action!="propose_finish":
+        return None
+    if (m.get("completion_attempt") or {}).get("state") in ("blocked","interrupted"):
+        return "agency_remote_completion_unavailable"
+    if ev.get("state") in ("unavailable","discarded","interrupted"):
+        return "agency_remote_evidence_unavailable"
+    if goal.get("state") in ("failed","discarded","interrupted"):
+        return "agency_remote_assessment_unavailable"
+    if goal.get("state")=="observed" and (not goal.get("criteria")
+            or any(x["status"]!="satisfied" for x in goal["criteria"])):
+        return "agency_remote_criteria_not_satisfied"
+    return None
+
+
 def stopped_reason(m,policy,now):
     """Only conclusive stops; ambiguous readiness stays live until deadline."""
+    if m and m.get("status")=="active" and "gateway_contract" in (m.get("agency_origin") or {}):
+        return remote_stopped_reason(m,policy)
     if (not m or m["status"]!="active" or not policy.project_agency_enabled
             or not policy.execution_enabled or m["project"] not in policy.agency_evidence_projects
             or (m.get("agency_origin") or {}).get("settlement_policy")!=SETTLEMENT_POLICY
