@@ -106,7 +106,7 @@ def validate_creation(db,origin,request,owner,policy,now,agent_id,*,auto_complet
     from project_task_graph import TaskGraph
     rev,tasks=TaskGraph._load(db,origin["objective_id"])
     t=tasks.get(origin["task_key"])
-    require(t is not None and rev==origin["graph_revision"]
+    require(t is not None and "gateway_paths" not in t and rev==origin["graph_revision"]
         and fingerprint(db,origin["objective_id"],origin["task_key"])==origin["fingerprint"]
         and t["description"]==request.goal and tuple(t["criteria"])==request.criteria,
         "agency_task_contract")
