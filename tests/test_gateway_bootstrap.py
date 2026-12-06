@@ -3,7 +3,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from threading import Event
+from gateway_cwa import GatewayCwaTransport, BrowserlessHTTPClient
 import io
 import json
 
@@ -21,7 +23,7 @@ class ModelTests(TestCase):
         message.update(kw)
         return dict(choices=[dict(index=0,finish_reason="stop",message=message)])
 
-    def transport(self,payload,provider="groq"):
+    def transport(self,payload,provider="openai"):
         opener=Mock()
         opener.open.return_value=io.BytesIO(json.dumps(payload).encode())
         return ProposalTransport(provider,"test-model","k"*32,opener=opener),opener
@@ -64,7 +66,8 @@ class ModelTests(TestCase):
         self.assertEqual(opener.open.call_count,1)
 
     def test_arbitrary_endpoint_and_compound_disallowed(self):
-        for provider,model in (("https://evil.invalid","x"),("groq","groq/compound")):
+        for provider,model in (("https://evil.invalid","x"),("groq","test-model"),
+                               ("openai","groq/compound")):
             with self.assertRaises(ValueError):
                 ProposalTransport(provider,model,"k"*32)
 
@@ -74,23 +77,24 @@ class BootstrapTests(TestCase):
         self.tmp=TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root=Path(self.tmp.name)
-        self.key=root/"model.key"
-        self.key.write_text("m"*32)
+        self.auth=root/"auth.json"
+        self.auth.write_text(json.dumps(dict(accessToken="fixture",sessionToken="fixture")))
         self.token=root/"github.key"
         self.token.write_text("g"*32)
         self.repo=root/"repo"
         self.repo.mkdir()
         self.config=SimpleNamespace(agent_profile="ragna",work_enabled=True,
             work_executor="github",mission_execution_enabled=True,mission_cognition_enabled=True,
-            action_mode="execute",work_ci_verify=True,action_auto_projects=frozenset({"demo"}))
+            action_mode="execute",work_ci_verify=True,action_auto_projects=frozenset({"demo"}),
+            auth_file=str(self.auth),conversation_id="persistent-main")
         self.env=dict(GATEWAY_MODE="experimental",GATEWAY_EXPERIMENTAL_ACK="on",
-            GATEWAY_SOURCE_EGRESS_ACK="on",GATEWAY_PROJECTS="demo=55",GATEWAY_MODEL_PROVIDER="groq",
-            GATEWAY_MODEL="test-model",GATEWAY_MODEL_KEY_FILE=str(self.key),
+            GATEWAY_SOURCE_EGRESS_ACK="on",GATEWAY_PROJECTS="demo=55",GATEWAY_MODEL_PROVIDER="cwa",
             GATEWAY_GITHUB_TOKEN_FILE=str(self.token))
         journal=EventJournal(root/"events.sqlite3","bot-5")
         self.host=SimpleNamespace(missions=MissionStore(journal),events=journal,
             control=ControlState(str(root/"control.json")),
-            work_projects={"demo":self.repo},work_repos={"demo":"owner/repo"})
+            work_projects={"demo":self.repo},work_repos={"demo":"owner/repo"},
+            _shutdown=Event())
 
     def test_default_off_and_explicit_acks(self):
         self.assertIsNone(factory_from_env({},self.config))
@@ -99,8 +103,13 @@ class BootstrapTests(TestCase):
                 factory_from_env({**self.env,name:"off"},self.config)
 
     def test_configured_runtime_no_network(self):
-        runtime=factory_from_env(self.env,self.config)(self.host)
+        with patch.object(BrowserlessHTTPClient,"__init__",return_value=None) as init, \
+                patch.object(BrowserlessHTTPClient,"send") as send:
+            runtime=factory_from_env(self.env,self.config)(self.host)
+            init.assert_called_once_with(auth_file=str(self.auth.resolve()))
+            send.assert_not_called()
         self.assertIs(type(runtime),GatewayRuntime)
+        self.assertIs(type(runtime.propose),GatewayCwaTransport)
         self.assertEqual(runtime.projects["demo"],("owner/repo",55))
         self.assertFalse(runtime.selects("other"))
 
@@ -112,12 +121,23 @@ class BootstrapTests(TestCase):
             factory_from_env(self.env,self.config)(self.host)
 
     def test_secrets_separate_and_outside_workspace(self):
-        with self.assertRaises(ValueError):
-            factory_from_env({**self.env,"GATEWAY_MODEL_KEY_FILE":str(self.token)},self.config)(self.host)
+        for key in ("GATEWAY_MODEL","GATEWAY_MODEL_KEY_FILE"):
+            with self.assertRaisesRegex(ValueError,"gateway_cwa_uses_fixed_profiles_no_model_key"):
+                factory_from_env({**self.env,key:str(self.token)},self.config)
         bad=self.repo/"secret"
         bad.write_text("m"*32)
         with self.assertRaises(ValueError):
-            factory_from_env({**self.env,"GATEWAY_MODEL_KEY_FILE":str(bad)},self.config)(self.host)
+            factory_from_env({**self.env,"GATEWAY_GITHUB_TOKEN_FILE":str(bad)},self.config)(self.host)
+        with self.assertRaisesRegex(ValueError,"gateway_separate_credentials_required"):
+            factory_from_env(self.env,SimpleNamespace(**{**vars(self.config),"auth_file":str(self.token)}))(self.host)
+
+    def test_retired_providers_denied_before_credentials_or_network(self):
+        with patch.object(BrowserlessHTTPClient,"__init__") as init:
+            for provider in ("groq","openai","","other"):
+                with self.assertRaisesRegex(ValueError,"gateway_cwa_provider_required"):
+                    factory_from_env({**self.env,"GATEWAY_MODEL_PROVIDER":provider,
+                        "GATEWAY_MODEL":"test-model","GATEWAY_MODEL_KEY_FILE":"legacy.key"},self.config)
+            init.assert_not_called()
 
     def test_no_ci_or_mission_execution_denied(self):
         self.config.work_ci_verify=False
