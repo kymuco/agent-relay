@@ -151,9 +151,10 @@ def candidate(db,m,policy,projects,now,*,version=2):
                 or m.get("goal_evaluation") or m.get("remote_goal") or m.get("completion_attempt")
                 or m.get("continuation_preview")):
             return None
-        origin=m.get("shared_origin")
-        if (not isinstance(origin,dict) or not origin.get("dynamic")
-                or encode(origin).decode("utf-8") not in policy.dynamic_origins):
+        from project_gateway_scope import remote_origin_live
+        if not remote_origin_live(db,m,policy,now):
+            return None
+        if m.get("agency_origin") is not None and version!=2:
             return None
         c=read_contract(db,m,version=version)
         if c is None or projects.get(m["project"])!=(m["repository"],c["remote_basis"]["repository_id"]):
