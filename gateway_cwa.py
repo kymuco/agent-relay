@@ -1,0 +1,198 @@
+"""CR-05 temporary CWA proposal transport.
+
+The common Intent/ACK/Receipt contract records each transport attempt.
+Existing Host claims and Gateway admission still authorize every effect.
+Temporary-chat plugin isolation is an operator trust assumption, not an
+attestation from SSE. No continuation, media, fallback or automatic replay.
+An interrupted caller lifecycle is not resumed by this transport.
+"""
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, asdict
+from threading import Lock
+from uuid import uuid4
+
+from chatgpt_web_adapter import BrowserlessHTTPClient
+from cognitive_response_contract import (
+    MODES, bind_intent, bind_dispatch, capture_receipt, restore_receipt,
+    encode_receipt, canonical, require, Observation, DispatchAck,
+)
+from cwa_decision_receipts import render_prompt, syntax_only
+from cwa_response import parse_json, ResponseError
+from capability_gateway import MAX_REQUEST_BYTES
+
+MAX_PROMPT_BYTES = 196608 + 4096
+INSTANT = frozenset(("gateway.collaboration_dynamic_negotiation",))
+HIGH = frozenset((
+    "gateway.developer", "gateway.mission", "gateway.main",
+    "gateway.collaboration_dynamic_source_review",
+    "gateway.collaboration_dynamic_objective_assessment",
+    "gateway.project_intent", "gateway.project_planning",
+    "gateway.project_knowledge", "gateway.project_direction",
+))
+
+
+@dataclass(frozen=True)
+class GatewayReply:
+    text: str
+    conversation_id: str
+
+
+class GatewayCwaTransport:
+    def __init__(self, client, journal, control, *, forbidden=lambda: (),
+                 shutting_down=lambda: False):
+        require(type(client) is BrowserlessHTTPClient, "gateway_cwa_client_denied")
+        self._client, self._journal, self._control = client, journal, control
+        self._forbidden, self._shutting_down = forbidden, shutting_down
+        self._lock = Lock()
+        with self._transaction() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS gateway_cwa_turns(
+                id TEXT PRIMARY KEY, intent BLOB NOT NULL,
+                ack BLOB, receipt BLOB)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS gateway_cwa_identities(
+                identity TEXT PRIMARY KEY, attempt_id TEXT NOT NULL)""")
+
+    @contextmanager
+    def _transaction(self):
+        with closing(self._journal._connect()) as db, db:
+            db.execute("PRAGMA synchronous=FULL")
+            require(db.execute("PRAGMA synchronous").fetchone()[0] >= 2
+                    and db.execute("PRAGMA journal_mode").fetchone()[0].lower()
+                    in ("delete", "truncate", "persist", "wal"), "gateway_cwa_not_durable")
+            db.execute("BEGIN IMMEDIATE")
+            self._journal._check_identity(db)
+            yield db
+
+    def _admit(self, generation, fn):
+        def guarded():
+            require(not self._shutting_down(), "gateway_cwa_shutdown")
+            return fn()
+        require(self._control.admit(generation, guarded) is True, "gateway_cwa_stopped")
+
+    def __call__(self, prompt):
+        return self.turn(prompt, purpose="gateway.developer").text
+
+    def turn(self, prompt, *, purpose):
+        try:
+            require(purpose in INSTANT | HIGH, "gateway_cwa_purpose_denied")
+            require(type(prompt) is str and bool(prompt.strip())
+                    and len(prompt.encode("utf-8")) <= MAX_PROMPT_BYTES,
+                    "gateway_cwa_prompt_size")
+            generation = self._control.generation()
+            with self._lock:
+                return self._turn(prompt, purpose, generation)
+        except Exception:
+            raise ValueError("gateway_model_response_unavailable") from None
+
+    def _turn(self, prompt, purpose, generation):
+        mode = "temporary-instant" if purpose in INSTANT else "temporary-high"
+        model, effort, _, _ = MODES[mode]
+        plain = purpose == "gateway.main"
+        wire = prompt if plain else render_prompt(prompt)
+        max_chars, max_bytes = ((MAX_REQUEST_BYTES, MAX_REQUEST_BYTES)
+                               if purpose == "gateway.developer" else (16000, 64000))
+        intent = bind_intent(attempt_id=uuid4().hex, purpose=purpose,
+            generation=generation, snapshot_bytes=prompt.encode("utf-8"),
+            wire_prompt=wire, mode=mode, max_chars=max_chars, max_bytes=max_bytes)
+        record = canonical(intent.payload())
+        known = set(self._forbidden())
+
+        def reserve():
+            with self._transaction() as db:
+                db.execute("INSERT INTO gateway_cwa_turns(id,intent) VALUES (?,?)",
+                           (intent.attempt_id, record))
+            return True
+
+        self._admit(generation, reserve)
+        chunks, size, done, bad = [], 0, False, False
+
+        def token(value):
+            nonlocal size, bad
+            if type(value) is not str or done:
+                bad = True
+                return
+            size += len(value)
+            if size > max_chars:
+                bad = True
+            elif value:
+                chunks.append(value)
+
+        def event(value):
+            nonlocal done, bad
+            if type(value) is not dict:
+                bad = True
+                return
+            kind = value.get("type")
+            if kind == "raw_sse_done":
+                if done:
+                    bad = True
+                done = True
+            elif isinstance(kind, str) and kind.startswith(("stream_handoff", "stream_recovery")):
+                bad = True
+
+        def acknowledge(prepared):
+            ack = bind_dispatch(intent, prepared, forbidden_ids=known | set(self._forbidden()))
+            def commit():
+                with self._transaction() as db:
+                    require(not db.execute("SELECT 1 FROM gateway_cwa_identities WHERE identity=?",
+                        (ack.parent_message_id,)).fetchone(), "gateway_cwa_parent_reused")
+                    db.execute("INSERT INTO gateway_cwa_identities VALUES (?,?)",
+                               (ack.user_message_id, intent.attempt_id))
+                    require(db.execute("""UPDATE gateway_cwa_turns SET ack=?
+                        WHERE id=? AND intent=? AND ack IS NULL AND receipt IS NULL""",
+                        (canonical(asdict(ack)), intent.attempt_id, record)).rowcount == 1,
+                        "gateway_cwa_ack_conflict")
+                return True
+            self._admit(generation, commit)
+            return None
+
+        result = self._client.send(wire, model=model, reasoning_effort=effort,
+            conversation=None, temporary=True, on_token=token, on_event=event,
+            on_dispatch_identity=acknowledge)
+        r, c = result.request, result.conversation
+        require(not bad and done and result.text == "".join(chunks)
+                and r.requested_reasoning_effort == effort
+                and r.has_media is False and not r.handoff_recovery_mode
+                and r.conversation_id == c.conversation_id, "gateway_cwa_stream_unverified")
+        obs = Observation(c.conversation_id, result.submitted_user_message_id,
+            c.message_id, result.text, r.requested_model, r.sent_model,
+            r.observed_model, r.sent_reasoning_effort, r.observed_reasoning_effort,
+            r.temporary, r.is_continuation, c.finish_reason, "stream-only")
+        known |= set(self._forbidden())
+        with self._transaction() as db:
+            row = db.execute("SELECT intent,ack,receipt FROM gateway_cwa_turns WHERE id=?",
+                             (intent.attempt_id,)).fetchone()
+            require(row is not None and row[0] == record and row[1] is not None
+                    and row[2] is None, "gateway_cwa_receipt_conflict")
+            ack = DispatchAck(**parse_json(row[1].decode("utf-8")))
+            require(r.parent_message_id == ack.parent_message_id
+                    and db.execute("SELECT attempt_id FROM gateway_cwa_identities WHERE identity=?",
+                        (ack.user_message_id,)).fetchone() == (intent.attempt_id,),
+                    "gateway_cwa_edge_mismatch")
+            receipt = capture_receipt(intent, ack, obs, forbidden_ids=known)
+            for identifier in (obs.conversation_id, obs.assistant_message_id):
+                db.execute("INSERT INTO gateway_cwa_identities VALUES (?,?)",
+                           (identifier, intent.attempt_id))
+            require(db.execute("""UPDATE gateway_cwa_turns SET receipt=? WHERE id=?
+                AND receipt IS NULL""", (encode_receipt(intent, ack, receipt,
+                forbidden_ids=known), intent.attempt_id)).rowcount == 1,
+                "gateway_cwa_receipt_conflict")
+
+        # Consume only committed evidence. A stale response may be recorded,
+        # but it is never returned to a stopped caller.
+        with self._transaction() as db:
+            raw = db.execute("SELECT receipt FROM gateway_cwa_turns WHERE id=?",
+                             (intent.attempt_id,)).fetchone()[0]
+            receipt = restore_receipt(intent, ack, raw, forbidden_ids=known)
+        require(not self._shutting_down() and self._control.permits(generation),
+                "gateway_cwa_stopped")
+        text = receipt.observation.raw
+        if not plain:
+            try:
+                text = canonical(parse_json(text, max_bytes=max_bytes)).decode("utf-8")
+            except ResponseError as exc:
+                # Only real syntax errors can reach the caller's existing
+                # bounded format repair. Other decoder violations are terminal.
+                if not syntax_only(exc):
+                    raise
+            require(len(text.encode("utf-8")) <= max_bytes, "gateway_cwa_decoded_size")
+        return GatewayReply(text, obs.conversation_id)
