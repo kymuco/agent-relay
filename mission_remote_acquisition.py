@@ -83,8 +83,8 @@ class Acquisition:
                 or m.get("goal_evaluation") or m.get("renewal")
                 or m.get("execution_grant") is not True):
             return None
-        origin=m.get("shared_origin")
-        if not isinstance(origin,dict) or not origin.get("dynamic") or encode(origin).decode("utf-8") not in policy.dynamic_origins:
+        from project_gateway_scope import remote_origin_live
+        if not remote_origin_live(db,m,policy,now):
             return None
         cp=read_checkpoint(db,m)
         if cp is None or projects.get(m["project"])!=(m["repository"],cp["repository_id"]):
