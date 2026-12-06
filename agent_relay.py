@@ -2221,6 +2221,9 @@ class AgentRelay:
                                  getattr(self.config,"project_agency_settlement_enabled",False)
                                  and getattr(self,"artifact_projects",None)) else frozenset(),
                              agency_runtime_enabled=getattr(self.config,"project_agency_runtime_enabled",False) is True)
+        remote=self._agency_gateway_projects()
+        if remote:
+            policy=replace(policy,agency_gateway_projects=remote)
         if bridge is not None:
             from collaboration_protocol import decode
             from project_commitment_execution import allowed
@@ -2347,7 +2350,7 @@ class AgentRelay:
                             return "Project Opportunities отключён."
                         from project_opportunities import command as opportunity_command
                         return opportunity_command(discovery,arg,owner=owner,policy=policy)
-                    if verb in ("agency-start","agency-run","agency-revoke","agency","agency-show"):
+                    if verb in ("agency-start","agency-run","agency-gateway-run","agency-revoke","agency","agency-show"):
                         agency=getattr(self,"project_agency",None)
                         if agency is None:
                             return "Project Agency отключён."
@@ -2408,6 +2411,8 @@ class AgentRelay:
                         reply+="\nagency-run OBJECTIVE_ID MINUTES PLANS MISSIONS"
                     if verb=="help" and getattr(self,"project_gateway_scope",None) is not None:
                         reply+="\ngateway-scope PROJECT_ID | JSON (metadata only)\ngateway-scope-show PROJECT_ID"
+                        if policy.agency_gateway_projects:
+                            reply+="\nagency-gateway-run OBJECTIVE_ID MINUTES PLANS MISSIONS SCOPE_SHA256"
                     if verb=="help" and getattr(self,"project_shared_direction",None) is not None:
                         reply+="\ndirection-prepare PROJECT_ID | JSON\ndirection-revise PROJECT_ID | JSON\ndirection-show PROJECT_ID\ndirection-vote PROJECT_ID\ndirection-publish PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-propose PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-proposals PROJECT_ID\ndirection-proposal PROJECT_ID EVENT_ID [criteria]\ndirection-adopt PROJECT_ID EVENT_ID MANIFEST_SHA256 MINUTES\ndirection-negotiate PROJECT_ID MINUTES COUNT | boundaries\ndirection-negotiate-stop GRANT_ID\ndirection-negotiation PROJECT_ID\ndirection-negotiate-counter PROJECT_ID MINUTES COUNT | boundaries\ndirection-conflict PROJECT_ID\ndirection-resolve PROJECT_ID LOCAL_SHA PEER_EVENT_ID PEER_SHA MINUTES\ndirection-map PROJECT_ID DIRECTION_SHA DYNAMIC_OBJECTIVE_ID DYNAMIC_SHA COMMITMENT_ID ACCEPT_EVENT_ID\ndirection-mappings PROJECT_ID\ndirection-mapping OBJECTIVE_ID\ndirection-execute OBJECTIVE_ID ACCEPT_EVENT_ID\ndirection-execution OBJECTIVE_ID\ndirection-activity PROJECT_ID DIRECTION_SHA DYNAMIC_OBJECTIVE_ID DYNAMIC_SHA MINUTES COUNT\ndirection-activity-stop GRANT_ID\ndirection-activity-show DYNAMIC_OBJECTIVE_ID"
                     return reply
@@ -4034,12 +4039,32 @@ class AgentRelay:
                 current = self.missions.latest(self._mission_policy(generation))
                 if current and current.get('base_required') is True:
                     stage = 'mission base pin'
+                    from project_gateway_scope import child_contract
+                    gateway_child=child_contract(current)
                     shared_base=(current.get("shared_origin") or {}).get("base")
-                    if shared_base:
-                        base_ref,base_sha=shared_base["ref"],shared_base["sha"]
+                    if gateway_child is not None:
+                        if (not use_gateway or not route.bridge.agency_enabled
+                                or route.projects.get(project)!=(repo,gateway_child["repository_id"])):
+                            raise ValueError("Agency Gateway route denied")
+                        root=route.adapter.project_root(repo,gateway_child["repository_id"],
+                            gateway_child["base"],gateway_child["base_tree"],permitted=permitted)
+                        if (not root or root.get("base")!=gateway_child["base"]
+                                or root.get("base_tree")!=gateway_child["base_tree"]
+                                or root.get("repository")!=repo
+                                or root.get("repository_id")!=gateway_child["repository_id"]
+                                or root.get("root_observed") is not True
+                                or root.get("execution_authorized") is not False):
+                            raise ValueError("Agency Gateway root unavailable")
+                        base_ref,base_sha=root["base"]["ref"],root["base"]["sha"]
+                        base_identity=dict(sha=base_sha,tree=root["base_tree"])
                     else:
-                        base_ref,base_sha = remote_default_base(self.work_projects[project],repo)
-                    base_identity = read_commit_identity(repo,base_sha,permitted=permitted)
+                        if (current.get("agency_origin") or {}).get("gateway_contract") is not None:
+                            raise ValueError("Agency Gateway child invalid")
+                        if shared_base:
+                            base_ref,base_sha=shared_base["ref"],shared_base["sha"]
+                        else:
+                            base_ref,base_sha = remote_default_base(self.work_projects[project],repo)
+                        base_identity = read_commit_identity(repo,base_sha,permitted=permitted)
                     if not base_identity or base_identity.get('sha') != base_sha:
                         raise ValueError('Pinned base metadata unavailable')
                     if not permitted():
@@ -6029,6 +6054,27 @@ class AgentRelay:
                         self.missions.finish_snapshot(cp,self._mission_policy(),permitted=False)
                 finally:
                     self._native_worker_lock.release()
+
+    def _agency_gateway_projects(self):
+        """No capability unless the entire protected execution lane is selected."""
+        from gateway_isolation import isolated
+        from gateway_runtime import GatewayRuntime
+        from gateway_cognition import GatewayCognition
+        from gateway_model import is_proposal_transport
+        route=getattr(self,"_gateway_runtime",None)
+        cognition=getattr(self,"_gateway_cognition",None)
+        if (not isolated(self) or type(route) is not GatewayRuntime
+                or not route.bridge.agency_enabled
+                or not all(getattr(self.config,k,False) is True for k in
+                    ("project_agency_enabled","project_agency_runtime_enabled",
+                     "project_agency_settlement_enabled","mission_execution_enabled"))
+                or getattr(self,"project_agency_runtime",None) is None
+                or getattr(self,"project_gateway_scope",None) is None
+                or not is_proposal_transport(route.propose)
+                or type(cognition) is not GatewayCognition or cognition._transport is not route.propose
+                or getattr(getattr(self,"mission_cognition",None),"stateless",None)!=cognition.mission_text):
+            return frozenset()
+        return frozenset((alias,repo,rid) for alias,(repo,rid) in self._remote_evidence_projects().items())
 
     def _remote_evidence_projects(self):
         from gateway_isolation import isolated
