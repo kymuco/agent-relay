@@ -86,16 +86,18 @@ class ProtectedCwaTests(TestCase):
         self.assertEqual(self.calls[0]["model"], "gpt-6-2-thinking")
         self.assertEqual(self.calls[0]["reasoning_effort"], "high")
 
-    def test_negotiation_instant_and_complex_review_high(self):
+    def test_unbound_negotiation_denied_and_complex_review_high(self):
         c = GatewayCognition(self.transport)
         params = dict(conversation=None, temporary=False, verify_final_text=True)
-        for purpose, model in (("collaboration.dynamic_negotiation", "gpt-6-2"),
-                               ("collaboration.dynamic_source_review", "gpt-6-2-thinking")):
-            with self.send('{"action":"wait"}'):
-                result = c.collaboration("snapshot", purpose=purpose, **params)
-            self.assertEqual(json.loads(result.text), {"action":"wait"})
-            self.assertEqual(self.calls[-1]["model"], model)
-        self.assertEqual(len(self.rows()), 2)
+        with patch.object(BrowserlessHTTPClient, "send") as send:
+            with self.assertRaises(ValueError):
+                c.collaboration("snapshot", purpose="collaboration.dynamic_negotiation", **params)
+            send.assert_not_called()
+        with self.send('{"action":"wait"}'):
+            result = c.collaboration("snapshot", purpose="collaboration.dynamic_source_review", **params)
+        self.assertEqual(json.loads(result.text), {"action":"wait"})
+        self.assertEqual(self.calls[-1]["model"], "gpt-6-2-thinking")
+        self.assertEqual(len(self.rows()), 1)
 
     def test_stop_before_ack_and_no_retry_after_ambiguous_send(self):
         with self.send("{}", before_ack=self.control.stop):
