@@ -57,8 +57,10 @@ class TrustedPersonality:
                       "The Host does not treat this reply as execution evidence or a task proposal.\n"
                       "Owner message:\n" + message["text"])
 
+            edge = None
             def acknowledge(prepared):
-                require(self._permitted(generation), "gateway_personality_stopped")
+                nonlocal edge
+                require(edge is None and self._permitted(generation), "gateway_personality_stopped")
                 require(type(prepared) is dict and set(prepared) == {
                     "conversation_id", "parent_message_id", "user_message_id", "temporary"}
                     and prepared["conversation_id"] == self.conversation_id
@@ -68,6 +70,7 @@ class TrustedPersonality:
                     and len({self.conversation_id, prepared["parent_message_id"],
                              prepared["user_message_id"]}) == 3,
                     "gateway_personality_dispatch")
+                edge = dict(prepared)
                 return None
 
             with self._lock:
@@ -77,7 +80,11 @@ class TrustedPersonality:
                     temporary=False, verify_final_text=True,
                     on_dispatch_identity=acknowledge)
                 c, r = result.conversation, result.request
-                require(c.conversation_id == self.conversation_id
+                require(edge is not None and r.parent_message_id == edge["parent_message_id"]
+                        and result.submitted_user_message_id == edge["user_message_id"]
+                        and identity(c.message_id)
+                        and c.message_id not in (self.conversation_id, edge["parent_message_id"], edge["user_message_id"])
+                        and c.conversation_id == self.conversation_id
                         and r.conversation_id == self.conversation_id
                         and r.temporary is False and r.is_continuation is True
                         and r.requested_model == r.sent_model == r.observed_model == "gpt-6-2-thinking"
