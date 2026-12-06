@@ -290,6 +290,11 @@ class AgencyStore:
 def command(agency,verb,arg,*,owner,policy,message_id):
     args=dict(owner=owner,policy=policy)
     words=arg.split()
+    if verb=="agency-gateway-run":
+        require(len(words)==5,"agency_syntax")
+        gid=agency.start(words[0],*(number(w) for w in words[1:4]),message_id=message_id,
+                         automatic=True,gateway_scope_sha256=words[4],**args)
+        return "Gateway activity allowance recorded · "+gid+" · automatic admission enabled; no execution observed"
     if verb in ("agency-start","agency-run"):
         require(len(words)==4,"agency_syntax")
         auto=verb=="agency-run"
