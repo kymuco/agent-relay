@@ -1,0 +1,144 @@
+"""PA-01a: owner-recorded remote project scope and read-only task binding.
+
+A scope is metadata for future admission, NOT an execution grant. No model,
+network, mission creation, debit, or mutation of existing authority here.
+"""
+import json
+import hashlib
+
+from capability_gateway import paths_valid, REPOSITORY, integer
+from collaboration_protocol import valid_base, matches, SHA_RE
+from project_kernel import canonical, ident, require
+from project_task_graph import TaskGraph, key
+from project_mission_fence import fingerprint, paused
+
+
+SCHEMA = "project.gateway-scope.v1"
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+
+
+def normalize(value):
+    require(type(value) is dict and set(value)=={"repository_id","base","base_tree","paths"},
+            "gateway_project_scope_fields")
+    require(integer(value["repository_id"],1,2**63-1)
+            and valid_base(value["base"]) and matches(value["base_tree"],SHA_RE),
+            "gateway_project_scope_identity")
+    ref=value["base"]["ref"]
+    parts=ref.split("/")
+    require(not ref.casefold().startswith("refs/heads/agentrelay/")
+            and all(p and not p.startswith(".") and not p.endswith((".lock",".")) for p in parts),
+            "gateway_project_scope_ref")
+    paths=value["paths"]
+    require(type(paths) is list and paths_valid(tuple(paths)),"gateway_project_scope_paths")
+    return dict(repository_id=value["repository_id"],base=dict(value["base"]),
+                base_tree=value["base_tree"],paths=sorted(paths))
+
+
+class ProjectGatewayScope:
+    def __init__(self,kernel):
+        self.kernel=kernel
+        with kernel.transaction(write=True) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS project_gateway_scopes(
+                project_id TEXT PRIMARY KEY REFERENCES persistent_projects(id),
+                body TEXT NOT NULL,sha256 TEXT NOT NULL)""")
+
+    def register(self,pid,value,*,owner,policy,message_id,selected):
+        """Immutable initial scope. selected is the trusted runtime route map.
+
+        A supplied root is a pin, not a remote observation. Future admission
+        must read Git objects and check this root and the parent grant afresh.
+        """
+        pid=ident(pid)
+        data=normalize(value)
+        def apply(db,now):
+            p=self.kernel.project(db,pid,owner,policy,writable=True)
+            require(matches(p["repository"],REPOSITORY)
+                    and selected.get(p["alias"])==(p["repository"],data["repository_id"]),
+                    "gateway_project_route_mismatch")
+            require(not db.execute("SELECT 1 FROM project_gateway_scopes WHERE project_id=?",(pid,)).fetchone(),
+                    "gateway_project_scope_exists")
+            body=dict(schema=SCHEMA,project_id=pid,alias=p["alias"],repository=p["repository"],
+                      agent_id=self.kernel.journal.agent_id,owner=owner,chat=policy.chat_id,
+                      source_message_id=message_id,created_at=now,scope=data)
+            sha=digest(body)
+            db.execute("INSERT INTO project_gateway_scopes VALUES (?,?,?)",(pid,canonical(body),sha))
+            return sha
+        return self.kernel.change(owner,policy,message_id,"gateway_project_scope_registered",
+            dict(project_id=pid,scope=data),apply)
+
+    def _read(self,db,pid,owner,policy,selected):
+        p=self.kernel.project(db,pid,owner,policy)
+        row=db.execute("SELECT body,sha256 FROM project_gateway_scopes WHERE project_id=?",(pid,)).fetchone()
+        require(row is not None,"gateway_project_scope_missing")
+        body=json.loads(row[0])
+        require(type(body) is dict and set(body)=={"schema","project_id","alias","repository","agent_id",
+                "owner","chat","source_message_id","created_at","scope"}
+                and canonical(body)==row[0] and digest(body)==row[1]
+                and body["schema"]==SCHEMA and body["project_id"]==pid
+                and body["alias"]==p["alias"] and body["repository"]==p["repository"]
+                and body["agent_id"]==self.kernel.journal.agent_id
+                and body["owner"]==owner and body["chat"]==policy.chat_id
+                and normalize(body["scope"])==body["scope"],"gateway_project_scope_corrupt")
+        receipt=db.execute("""SELECT owner,kind,request,result_id,created_at FROM project_changes
+            WHERE chat=? AND message_id=?""",(policy.chat_id,body["source_message_id"])).fetchone()
+        require(receipt==(owner,"gateway_project_scope_registered",
+            canonical(dict(project_id=pid,scope=body["scope"])),row[1],body["created_at"]),
+            "gateway_project_scope_receipt")
+        current=p["scope_current"] and selected.get(p["alias"])==(
+            p["repository"],body["scope"]["repository_id"])
+        return dict(contract=body,scope_sha256=row[1],route_current=current,
+                    root_observed=False,execution_authorized=False)
+
+    def show(self,pid,*,owner,policy,selected):
+        self.kernel.scope(owner,policy)
+        with self.kernel.transaction() as db:
+            return self._read(db,ident(pid),owner,policy,selected)
+
+    def preview_task(self,oid,task_key,*,owner,policy,selected):
+        """Exact current ready-task projection, not a reservation or grant.
+
+        Dependency composition, new refs and automatic root advancement are
+        deliberately not inferred from task acceptance in this first slice.
+        """
+        self.kernel.scope(owner,policy)
+        oid,task_key=ident(oid),key(task_key)
+        with self.kernel.transaction() as db:
+            row=db.execute("SELECT project_id FROM project_objectives WHERE id=?",(oid,)).fetchone()
+            require(row is not None,"objective_not_found")
+            v=self._read(db,row[0],owner,policy,selected)
+            require(v["route_current"],"gateway_project_route_mismatch")
+            body=v["contract"]
+            require(not paused(db,owner,policy.chat_id,body["alias"],body["repository"]),
+                    "gateway_project_paused")
+            from project_commitment_mapping import mapped
+            require(not mapped(db,oid),"gateway_project_shared_origin")
+            rev,tasks=TaskGraph._load(db,oid)
+            task=tasks.get(task_key)
+            fp=fingerprint(db,oid,task_key)
+            require(task is not None and fp is not None,"gateway_project_task_not_ready")
+            require(not task["depends_on"],"gateway_project_dependency_uncomposed")
+            paths=task.get("gateway_paths")
+            require(type(paths) is list and paths_valid(tuple(paths))
+                    and set(paths)<=set(body["scope"]["paths"]),"gateway_project_task_scope")
+            return dict(schema="project.gateway-task-preview.v1",scope_sha256=v["scope_sha256"],
+                project_id=row[0],objective_id=oid,task_key=task_key,graph_revision=rev,
+                fingerprint=fp,owner=owner,chat=policy.chat_id,agent_id=body["agent_id"],
+                generation=policy.generation,alias=body["alias"],repository=body["repository"],
+                repository_id=body["scope"]["repository_id"],base=body["scope"]["base"],
+                base_tree=body["scope"]["base_tree"],paths=paths,root_observed=False,
+                execution_authorized=False)
+
+
+def command(store,verb,arg,*,owner,policy,message_id,selected):
+    from github_work import strict_object
+    if verb=="gateway-scope":
+        head,sep,raw=arg.partition("|")
+        require(sep and len(raw)<=16000,"gateway_project_scope_syntax")
+        sha=store.register(head.strip(),strict_object(raw.strip()),owner=owner,policy=policy,
+                           message_id=message_id,selected=selected)
+        return "Project Gateway scope recorded · "+sha+" · metadata only; no execution"
+    require(verb=="gateway-scope-show","gateway_project_scope_syntax")
+    return canonical(store.show(arg.strip(),owner=owner,policy=policy,selected=selected))
