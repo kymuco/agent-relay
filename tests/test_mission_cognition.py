@@ -101,8 +101,11 @@ class CognitionTests(unittest.TestCase):
         self.assertEqual(registry.get("mission"), "mission-chat")
         self.assertIs(send.call_args.kwargs["client"], client)
         self.assertTrue(send.call_args.kwargs["verify_final_text"])
+        self.assertNotIn("reconcile_stalled_stream", send.call_args.kwargs)
         cognition.turn(mission)
         self.assertEqual(send.call_args.kwargs["conversation"], "mission-chat")
+        self.assertIs(send.call_args.kwargs["reconcile_stalled_stream"], True)
+        self.assertEqual(send.call_count, 2)
         send.return_value.conversation.conversation_id = "main"
         with self.assertRaises(ValueError):
             cognition.turn(mission)

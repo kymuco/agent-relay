@@ -31,4 +31,13 @@ back up the existing profile ledger before first enablement, keep it local, and
 do not publish the receipt table. The schema is additive. Stop may race with an
 already admitted generation after ACK, but the existing settlement fence still
 rejects stale effects. This is not remote cancellation or server tool isolation.
-No migration of mission/developer or Protected Gateway lanes in this change.
+## Persistent mission transport
+
+Native mission observation/review turns that already have a registered mission
+conversation now opt in to CWA 0.4.2 stalled-stream reconciliation. This uses
+bounded canonical GET observations of the same submitted request, not a new
+model generation. Existing fresh turns, goal assessments (including attachment
+mode), and stateless Protected Gateway calls keep their existing behavior.
+This is in-process transport recovery only. Mission durable receipt settlement
+across process restart and developer/protected transport migration are not
+implemented by this change.
