@@ -321,16 +321,8 @@ class Config:
             raise ValueError('CATCHUP_MAX_REPLIES must be 0 or 1')
         if not 1 <= catchup_max_age_minutes <= 1440:
             raise ValueError('CATCHUP_MAX_AGE_MINUTES must be between 1 and 1440')
-        requested_model = os.getenv('CWA_MODEL', 'gpt-6').strip().lower() or 'gpt-6'
-        requested_effort = os.getenv('CWA_REASONING_EFFORT', 'high').strip().lower() or 'high'
-        from cwa_cognitive_profiles import validate_high, validate_decision_mode
-        validate_high(requested_model, requested_effort)
-        decision_mode = validate_decision_mode(os.getenv('CWA_DECISION_MODE', 'legacy').strip().lower())
-        from project_cognitive_runtime import mode as project_cognition_mode
-        project_mode = project_cognition_mode(os.getenv('CWA_PROJECT_COGNITION_MODE', 'legacy').strip().lower())
-        goal_mode = project_cognition_mode(os.getenv('CWA_GOAL_COGNITION_MODE', 'legacy').strip().lower())
-        mission_mode = project_cognition_mode(os.getenv('CWA_MISSION_COGNITION_MODE', 'legacy').strip().lower())
-        collaboration_mode = project_cognition_mode(os.getenv('CWA_COLLABORATION_COGNITION_MODE', 'legacy').strip().lower())
+        from cwa_cognitive_profiles import resolve_env_profile
+        cognitive_profile = resolve_env_profile(os.environ)
         work_enabled = os.getenv('WORK_ENABLED', 'off').strip().lower() in ('on', 'true', '1')
         work_allowed = numeric_ids(os.getenv('WORK_ALLOWED_USER_IDS', ''), 'WORK_ALLOWED_USER_IDS')
         work_projects = os.getenv('WORK_PROJECTS', '').strip()
@@ -392,13 +384,7 @@ class Config:
             peers=peers,
             allowed_user_ids=allowed,
             peer_bot_ids=bot_ids,
-            model=requested_model,
-            effort=requested_effort,
-            cwa_decision_mode=decision_mode,
-            cwa_project_cognition_mode=project_mode,
-            cwa_goal_cognition_mode=goal_mode,
-            cwa_mission_cognition_mode=mission_mode,
-            cwa_collaboration_cognition_mode=collaboration_mode,
+            **cognitive_profile,
             state_file=os.getenv('STATE_FILE', '.agent-relay-state.json'),
             control_file=os.getenv('CONTROL_FILE', '.agent-relay-control.json'),
             min_interval_seconds=interval,
