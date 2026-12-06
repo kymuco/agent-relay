@@ -83,14 +83,16 @@ def parse_assessment(text,claim,source):
 
 
 class SourceReview:
-    def __init__(self,adapter):
+    def __init__(self,adapter,*,durable=False):
         self.adapter,self.neg,self.store=adapter,adapter.neg,adapter.store
+        self.durable=durable
         with closing(self.store.connect()) as db,db:
             db.execute("""CREATE TABLE IF NOT EXISTS dynamic_source_reviews(
                 report_event_id TEXT PRIMARY KEY,objective_id TEXT NOT NULL,commitment_id TEXT NOT NULL,
                 claim BLOB NOT NULL,state TEXT NOT NULL,source BLOB,assessment BLOB,
                 conversation_id TEXT UNIQUE)""")
-            db.execute("UPDATE dynamic_source_reviews SET state='interrupted' WHERE state IN ('claimed','source_observed')")
+            from dynamic_assessment_cognition import startup, SOURCE
+            startup(db,SOURCE,durable)
 
     def candidate(self,db,scope,c,verified):
         m=scope["manifest"]
@@ -123,10 +125,12 @@ class SourceReview:
                     report_event_id=eid,number=number,remote_id=rid,author_id=aid,
                     route_context_sha256=manifest_digest(decode(context[1])))
 
-    def claim(self,generation,owners,verified):
+    def claim(self,generation,owners,verified,*,selected_objective=None):
         with closing(self.store.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
             for (oid,) in db.execute("SELECT objective_id FROM dynamic_negotiation ORDER BY used,objective_id").fetchall():
+                if selected_objective is not None and oid!=selected_objective:
+                    continue
                 s=self.neg._scope(db,oid,generation,owners)
                 if (not s or s["used"]>=s["limit"] or s["manifest"]["repository"] not in self.store.repositories):
                     continue
@@ -170,6 +174,10 @@ class SourceReview:
     def finish(self,q,source,d,cid,generation,owners,verified):
         with closing(self.store.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
+            if self.durable:
+                from collaboration_dynamic_completion import frozen
+                if frozen(db,q["manifest"]["id"]) or self.neg._identity_used(db,cid):
+                    return False
             if not self.current(db,q,generation,owners,verified):
                 return False
             row=db.execute("SELECT claim,source,state FROM dynamic_source_reviews WHERE report_event_id=?",
@@ -188,16 +196,21 @@ class SourceReview:
                 WHERE report_event_id=?""",(encode(d),cid,q["report_event_id"]))
             return True
 
-    def tick(self,control,client,send,*,generation,owners,permitted,verified,forbidden_ids=()):
-        q=control.admit(generation,lambda:self.claim(generation,owners,verified)) if permitted() else None
+    def tick(self,control,client,send,*,generation,owners,permitted,verified,forbidden_ids=(),host=None,selected_objective=None):
+        from collaboration_cognitive_runtime import enabled
+        from dynamic_assessment_cognition import claim_or_pending, exchange, SOURCE
+        admitted=control.admit(generation,lambda:claim_or_pending(host,self,SOURCE,generation,owners,verified,selected_objective)) if permitted() else None
+        q,saved_source,recovered=admitted if admitted is not None else (None,None,False)
         if not q:
             return False
         try:
             source=evidence(self.adapter,q,permitted)
+            if recovered:
+                require(source==saved_source,"dynamic_review_source_changed")
         except (OSError,ValueError,TypeError,KeyError,UnicodeError,RecursionError):
             self.fail(q,"source_unavailable" if permitted() else "discarded")
             return True
-        if not permitted() or not control.admit(generation,lambda:self.record_source(q,source,generation,owners,verified)):
+        if not permitted() or (not recovered and not control.admit(generation,lambda:self.record_source(q,source,generation,owners,verified))):
             self.fail(q,"discarded")
             return True
         prompt=("[AgentRelay / Independent source inspection]\n"
@@ -219,8 +232,10 @@ class SourceReview:
             if not permitted():
                 self.fail(q,"discarded")
                 return True
-            r=send(prompt,purpose="collaboration.dynamic_source_review",client=client,conversation=None,
-                   temporary=False,verify_final_text=True)
+            r=(exchange(host,self,SOURCE,q,source,prompt,client,generation=generation,owners=owners,
+                   verified=verified,selected=selected_objective,forbidden_ids=forbidden_ids) if enabled(host) else
+                send(prompt,purpose="collaboration.dynamic_source_review",client=client,conversation=None,
+                     temporary=False,verify_final_text=True))
         except Exception:
             self.fail(q,"transport_failed")
             return True

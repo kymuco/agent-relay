@@ -143,19 +143,23 @@ def parse(text,v):
 
 
 class ObjectiveAssessment:
-    def __init__(self,adapter):
+    def __init__(self,adapter,*,durable=False):
         self.adapter,self.neg,self.store=adapter,adapter.neg,adapter.store
+        self.durable=durable
         with closing(self.store.connect()) as db,db:
             db.execute("""CREATE TABLE IF NOT EXISTS dynamic_objective_assessments(
                 id TEXT PRIMARY KEY,objective_id TEXT NOT NULL,checkpoint_sha256 TEXT NOT NULL,
                 checkpoint BLOB NOT NULL,state TEXT NOT NULL,assessment BLOB,conversation_id TEXT UNIQUE,
                 UNIQUE(objective_id,checkpoint_sha256))""")
-            db.execute("UPDATE dynamic_objective_assessments SET state='interrupted' WHERE state='claimed'")
+            from dynamic_assessment_cognition import startup, OBJECTIVE
+            startup(db,OBJECTIVE,durable)
 
-    def claim(self,generation,owners,verified):
+    def claim(self,generation,owners,verified,*,selected_objective=None):
         with closing(self.store.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
             for (oid,) in db.execute("SELECT objective_id FROM dynamic_negotiation ORDER BY used,objective_id").fetchall():
+                if selected_objective is not None and oid!=selected_objective:
+                    continue
                 s=self.neg._scope(db,oid,generation,owners)
                 if not s or s["used"]>=s["limit"] or s["manifest"]["repository"] not in self.store.repositories:
                     continue
@@ -181,6 +185,10 @@ class ObjectiveAssessment:
     def finish(self,q,d,cid,generation,owners,verified):
         with closing(self.store.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
+            if self.durable:
+                from collaboration_dynamic_completion import frozen
+                if frozen(db,q["objective_id"]) or self.neg._identity_used(db,cid):
+                    return False
             s=self.neg._scope(db,q["objective_id"],generation,owners)
             if not s or s["manifest"]["repository"] not in self.store.repositories or available(self.neg,db,s,verified)!=q["checkpoint"]:
                 return False
@@ -197,8 +205,11 @@ class ObjectiveAssessment:
                        (encode(d),cid,q["id"]))
             return True
 
-    def tick(self,control,client,send,*,generation,owners,permitted,verified,forbidden_ids=()):
-        q=control.admit(generation,lambda:self.claim(generation,owners,verified)) if permitted() else None
+    def tick(self,control,client,send,*,generation,owners,permitted,verified,forbidden_ids=(),host=None,selected_objective=None):
+        from collaboration_cognitive_runtime import enabled
+        from dynamic_assessment_cognition import claim_or_pending, exchange, OBJECTIVE
+        admitted=control.admit(generation,lambda:claim_or_pending(host,self,OBJECTIVE,generation,owners,verified,selected_objective)) if permitted() else None
+        q,saved_source,recovered=admitted if admitted is not None else (None,None,False)
         if not q:
             return False
         prompt=("[AgentRelay / Objective assessment]\nEvaluate the ORIGINAL objective and every original criterion, "
@@ -217,8 +228,10 @@ class ObjectiveAssessment:
             if not permitted():
                 self.fail(q,"discarded")
                 return True
-            r=send(prompt,purpose="collaboration.dynamic_objective_assessment",client=client,conversation=None,
-                   temporary=False,verify_final_text=True)
+            r=(exchange(host,self,OBJECTIVE,q,None,prompt,client,generation=generation,owners=owners,
+                   verified=verified,selected=selected_objective,forbidden_ids=forbidden_ids) if enabled(host) else
+                send(prompt,purpose="collaboration.dynamic_objective_assessment",client=client,conversation=None,
+                     temporary=False,verify_final_text=True))
         except Exception:
             self.fail(q,"transport_failed")
             return True

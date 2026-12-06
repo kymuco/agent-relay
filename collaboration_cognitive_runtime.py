@@ -17,6 +17,7 @@ def enabled(host):
 def route_allowed(host, purpose, client, params):
     from chatgpt_web_adapter import BrowserlessHTTPClient
     from shared_review_cognition import PURPOSE_FILES
+    from dynamic_assessment_cognition import LANES as DYNAMIC_ASSESSMENTS
     fields={"conversation", "temporary", "verify_final_text", "on_dispatch_identity"}
     if purpose in PURPOSE_FILES:
         fields.add("media")
@@ -24,7 +25,7 @@ def route_allowed(host, purpose, client, params):
         from pathlib import Path
         if type(media) is not list or len(media)!=1 or not isinstance(media[0],(str,Path)) or Path(media[0]).name!=PURPOSE_FILES[purpose]:
             return False
-    return (enabled(host) and not isolated(host) and purpose in (*LANES, 'collaboration.dialogue', *PURPOSE_FILES)
+    return (enabled(host) and not isolated(host) and purpose in (*LANES, 'collaboration.dialogue', *PURPOSE_FILES, *DYNAMIC_ASSESSMENTS)
             and type(client) is BrowserlessHTTPClient
             and client is getattr(host, "_collaboration_cwa_client", None)
             and client is not getattr(host, "client", None)

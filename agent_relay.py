@@ -1056,7 +1056,8 @@ class AgentRelay:
                                 objective_assessment=getattr(config,"collaboration_dynamic_objective_assessment",False),
                                 objective_completion=getattr(config,"collaboration_dynamic_objective_completion",False),
                                 multiple_objectives=getattr(config,"collaboration_dynamic_multiple_objectives",False),
-                                priority_attention=getattr(config,"collaboration_dynamic_priority_attention",False))
+                                priority_attention=getattr(config,"collaboration_dynamic_priority_attention",False),
+                                durable=getattr(config,"cwa_collaboration_cognition_mode","legacy")=="durable-high")
                             if getattr(config,"collaboration_dynamic_native",False):
                                 from collaboration_dynamic_native import DynamicNative
                                 self.dynamic_native=DynamicNative(self.dynamic_negotiation)
@@ -1252,7 +1253,7 @@ class AgentRelay:
             from mission_goal_cognitive_runtime import route_allowed as goal_route_allowed
             if not goal_route_allowed(self,client,params):
                 raise ValueError('cwa_goal_dispatch_route_denied')
-        elif purpose in ('collaboration.natural','collaboration.project','collaboration.dialogue','collaboration.peer_review','collaboration.shared_goal') and getattr(self.config,'cwa_collaboration_cognition_mode','legacy') == 'durable-high':
+        elif purpose in ('collaboration.natural','collaboration.project','collaboration.dialogue','collaboration.peer_review','collaboration.shared_goal','collaboration.dynamic_source_review','collaboration.dynamic_objective_assessment') and getattr(self.config,'cwa_collaboration_cognition_mode','legacy') == 'durable-high':
             from collaboration_cognitive_runtime import route_allowed as collaboration_route_allowed
             if not collaboration_route_allowed(self,purpose,client,params):
                 raise ValueError('cwa_collaboration_dispatch_route_denied')
@@ -2882,6 +2883,7 @@ class AgentRelay:
                         progressed=dynamic.tick(self.control,self._collaboration_cwa_client,self._cwa_send,
                             generation=generation,owners=self.config.mission_allowed_user_ids,
                             permitted=permitted,forbidden_ids=forbidden,native=bridge,
+                            **({'host':self} if getattr(self.config,'cwa_collaboration_cognition_mode','legacy')=='durable-high' else {}),
                             **({"temporary_decisions":True} if self.config.cwa_decision_mode=="temporary-instant" else {}))
                     if bridge is not None and turn("dynamic"):
                         from collaboration_dynamic_native import tick as dynamic_native_tick
