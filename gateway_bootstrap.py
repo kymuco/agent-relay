@@ -70,7 +70,14 @@ def factory_from_env(env,config):
     model=env.get("GATEWAY_MODEL","").strip()
     model_file=env.get("GATEWAY_MODEL_KEY_FILE","")
     github_file=env.get("GATEWAY_GITHUB_TOKEN_FILE","")
-    if provider not in ENDPOINTS or not model or not model_file or not github_file:
+    if not github_file:
+        raise ValueError("gateway_provider_configuration")
+    if provider == "cwa":
+        if model or model_file:
+            raise ValueError("gateway_cwa_uses_fixed_profiles_no_model_key")
+        if not getattr(config, "auth_file", None):
+            raise ValueError("gateway_cwa_auth_required")
+    elif provider not in ENDPOINTS or not model or not model_file:
         raise ValueError("gateway_provider_configuration")
 
     def build(host):
@@ -87,11 +94,28 @@ def factory_from_env(env,config):
             raise ValueError("gateway_repository_alias_bypass")
         roots=[Path(path).resolve() for path in host.work_projects.values()]
         roots.append(Path(__file__).resolve().parent)
-        model_path,key=_secret(model_file,roots)
         git_path,token=_secret(github_file,roots)
-        if model_path==git_path or key==token:
-            raise ValueError("gateway_separate_credentials_required")
-        proposer=ProposalTransport(provider,model,key)
+        if provider == "cwa":
+            from gateway_cwa import GatewayCwaTransport, BrowserlessHTTPClient
+            from agent_relay import ensure_auth_file
+            auth_path = Path(config.auth_file).expanduser().resolve()
+            if auth_path == git_path:
+                raise ValueError("gateway_separate_credentials_required")
+            ensure_auth_file(str(auth_path))
+            registry = getattr(host, "_collaboration_registry", None)
+            def forbidden():
+                ids = {config.conversation_id}
+                if registry is not None:
+                    ids.update(registry.get(lane) for lane in ("coordinator", "developer", "mission"))
+                return {x for x in ids if x}
+            proposer=GatewayCwaTransport(BrowserlessHTTPClient(auth_file=str(auth_path)),
+                host.events,host.control,forbidden=forbidden,
+                shutting_down=host._shutdown.is_set)
+        else:
+            model_path,key=_secret(model_file,roots)
+            if model_path==git_path or key==token:
+                raise ValueError("gateway_separate_credentials_required")
+            proposer=ProposalTransport(provider,model,key)
         adapter=GitHubMutationAdapter(token,opener=build_opener(ProxyHandler({}),NoRedirect()))
         ledger=GatewayLedger(host.events,host.control)
         from project_commitment_execution import allowed_in_transaction
