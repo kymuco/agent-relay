@@ -6734,8 +6734,10 @@ def main() -> None:
         gateway_factory = factory_from_env(os.environ, config)
         configure_logging(os.getenv('LOG_LEVEL', 'normal'),
                           profile_log_path(config.agent_profile, os.getenv('LOG_FILE', 'logs/agentrelay.log')), root=root)
-        if gateway_factory is None:
+        # The CWA Gateway also uses the portable Windows Node runtime.
+        if gateway_factory is None or os.environ.get('GATEWAY_MODEL_PROVIDER','').strip() == 'cwa':
             prepare_local_runtime(root)
+        if gateway_factory is None:
             ensure_auth_file(config.auth_file)
             if config.work_developer_auth_file:
                 ensure_auth_file(config.work_developer_auth_file)
@@ -6744,7 +6746,8 @@ def main() -> None:
         else:
             from gateway_isolation import DisabledCWA,validate_profile
             validate_profile(config)
-            # Do not load CWA authentication or construct the real adapter.
+            # The Gateway factory owns its dedicated authenticated CWA clients.
+            # Never construct ordinary clients that bypass its protected routes.
             make_client = lambda **kwargs: DisabledCWA()
         api = Telegram(config.telegram_token)
         client = make_client(auth_file=config.auth_file)

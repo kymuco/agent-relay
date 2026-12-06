@@ -15,7 +15,7 @@ class ProjectAndMainTests(TestCase):
     def model(self,text):
         opener=Mock()
         opener.open.side_effect=lambda *a,**kw:models.response(text)
-        return GatewayCognition(ProposalTransport("groq","test-model","k"*32,opener=opener)),opener
+        return GatewayCognition(ProposalTransport("openai","test-model","k"*32,opener=opener)),opener
 
     def test_project_intent_real_claim_and_advisory_settlement(self):
         f=intents.IntentCognitionTests()

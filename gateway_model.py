@@ -1,8 +1,8 @@
-"""Fixed-endpoint, proposal-only Chat Completions transport.
+"""Reference HTTP proposal transport for injected regression fixtures.
 
-No conversation history, remote tool definitions, arbitrary URLs or
-credentials in prompt. Only this single API call; no retries or fallback.
-Provider service behavior is an external trust assumption, not a sandbox.
+CR-06: CLI Gateway uses CWA exclusively. The old OpenAI HTTP reference
+is retained for existing offline contract tests; no CLI selects it.
+No Groq endpoint, automatic fallback or provider migration.
 """
 from urllib.request import Request,build_opener,ProxyHandler
 import re
@@ -14,7 +14,6 @@ from mission_gateway_loop import MAX_CONTEXT_BYTES
 
 ENDPOINTS={
     "openai":"https://api.openai.com/v1/chat/completions",
-    "groq":"https://api.groq.com/openai/v1/chat/completions",
 }
 MAX_RESPONSE=1024*1024
 MAX_COMPLETION_TOKENS=16384

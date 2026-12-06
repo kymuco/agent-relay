@@ -1,6 +1,7 @@
 """Proposal-only cognition for admitted native/dynamic turns.
 
-Fixed transports only: legacy stateless API or fresh temporary CWA.
+CLI uses fresh temporary CWA only; the injected HTTP reference remains
+for legacy offline regression fixtures.
 Temporary chat plugin isolation is a deployment assumption, not provider
 attestation. Persistent CWA routes stay outside this protected profile.
 Existing Host callers still own claims, budgets, parsing and settlement.

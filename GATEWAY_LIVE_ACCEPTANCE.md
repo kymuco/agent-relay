@@ -1,14 +1,18 @@
-# SEC-02f — bounded live Gateway acceptance
+# CR-06 — bounded live CWA Gateway pre-acceptance
 
-Status: procedure only; not a live result or production authorization.
-Baseline: `5f22612b8b68de9349cd5e6e3afcbc29654b63c9` (SEC-02e4).
+Status: updated procedure for the CR-06 candidate only; not a live result,
+production authorization or evidence of completed CR-05/06 CI.
+Historical baseline: `5f22612b8b68de9349cd5e6e3afcbc29654b63c9` (SEC-02e4).
 CI: https://github.com/kymuco/agent-relay/actions/runs/47500052910
-Both Linux jobs passed before this procedure was prepared.
+Both historical Linux jobs passed before this procedure was prepared.
+The full CR-07 objective settlement experiment additionally needs independent
+source review, objective assessment and closure; this bounded mutation procedure
+alone is not evidence of that complete lifecycle.
 
 ## 1. Boundary
 
 Exercise the actual CLI, Telegram owner admission, two independently
-authenticated dynamic protocol replicas, fixed-endpoint proposal model,
+authenticated dynamic protocol replicas, fresh temporary CWA cognition,
 GitHub Gateway, and existing independent remote lineage/CI observations.
 Do not substitute a connector-created commit, direct adapter invocation,
 mock provider, or the old CWA developer for the live Host.
@@ -32,9 +36,11 @@ workflow edits, secrets, local tests, shell execution or production data.
 Use a fine-grained token restricted to the single repository (Contents
 read/write for the Gateway; separate collaboration token with Issues write
 and read access). Prefer minimal permissions; CI observation needs Actions
-read if not publicly accessible. A separate model API credential is required.
-Explicit source egress means authorized fixture source and mission intent
-may be sent to the selected provider. Do not send keys or environment files
+read if not publicly accessible. Each participant needs its own existing
+CWA auth file; no model API key. Explicit source egress means authorized
+fixture source and mission intent may be sent to ChatGPT temporary chats.
+The absence of connected plugins in temporary chats is an operator trust
+assumption, not an attested server-side capability restriction. Do not send keys or environment files
 to Telegram, model prompts, GitHub, or chat.
 
 ## 2. Prepare the test
@@ -70,8 +76,10 @@ mechanism (AGENTRELAY_ENV_FILE). Use real values locally, never commit the
 result. Both participants require their own bot/group/owner settings and
 matching logical participant/account map; see GITHUB_COLLABORATION.md.
 CWA_CONVERSATION_ID is still required by Config even in Gateway mode;
-use distinct profile-owned values. The actual CLI in experimental mode
-does not load CWA authentication or instantiate its real adapter.
+use distinct profile-owned values. The Gateway constructs its dedicated
+CWA client from CWA_AUTH_FILE; ordinary opaque clients remain disabled.
+Leave both trusted Native/personality opt-ins off for the protected-only
+acceptance. Test mixed persistent routes separately with explicit owner intent.
 
 Relevant overrides for the protected executing profile:
 
@@ -114,17 +122,20 @@ CATCHUP_MODE=off
 GATEWAY_MODE=experimental
 GATEWAY_EXPERIMENTAL_ACK=on
 GATEWAY_SOURCE_EGRESS_ACK=on
-GATEWAY_MODEL_PROVIDER=groq
-GATEWAY_MODEL=
+CWA_COGNITION_PROFILE=protected-cwa
+GATEWAY_MODEL_PROVIDER=cwa
+GATEWAY_TRUSTED_PERSONALITY_ACK=off
+GATEWAY_TRUSTED_NATIVE_ACK=off
+GATEWAY_TRUSTED_NATIVE_PROJECTS=
 GATEWAY_PROJECTS=
-GATEWAY_MODEL_KEY_FILE=
 GATEWAY_GITHUB_TOKEN_FILE=
 ```
 
-The empty fields must be filled: select an available non-Compound text
-model (or provider openai), demo=actual numeric repository ID, separate
-absolute credential file paths outside all configured workspaces and the
-AgentRelay checkout. Use a dedicated WORK_PROJECTS demo path and matching
+Fill GATEWAY_PROJECTS with demo=actual numeric repository ID and
+GATEWAY_GITHUB_TOKEN_FILE with an absolute token path outside configured
+workspaces and the AgentRelay checkout. Remove nonempty legacy
+GATEWAY_MODEL and GATEWAY_MODEL_KEY_FILE, and conflicting CWA profile
+overrides. CWA uses fixed GPT-6.2 Instant/High routes. Use a dedicated WORK_PROJECTS demo path and matching
 WORK_REPOS demo repository. Configure COLLABORATION_REPOSITORIES and
 COLLABORATION_NATURAL_REPOSITORIES with that exact repository,
 COLLABORATION_AGENT_ID, COLLABORATION_PEERS, COLLABORATION_GITHUB_ACCOUNTS

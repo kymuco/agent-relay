@@ -105,7 +105,7 @@ class NativeBridgeTests(unittest.TestCase):
         host=self.host
         # Same type checks and configuration as the production startup.
         # No provider or GitHub calls are made by the admission test.
-        transport=ProposalTransport("groq","fixture","x"*32)
+        transport=ProposalTransport("openai","fixture","x"*32)
         bridge=SimpleNamespace(store=host.missions)
         runtime=GatewayRuntime(bridge,SimpleNamespace(bridge=bridge),object(),
                                transport,{"demo":(REPO,repository_id)})
