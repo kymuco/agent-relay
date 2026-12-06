@@ -364,3 +364,18 @@ class RemoteGoalTests(TestCase):
             self.assertIsNone(adapter.completion_head(ident,permitted=lambda:True))
             repo.pop("pinnedRef")
             self.assertIsNone(adapter.completion_head(ident,permitted=lambda:True))
+
+    def test_cr072_diagnostic_does_not_publish_model_reason(self):
+        store,lane,_,current=self.lane_fixture()
+        c=self.contract()
+        with patch.object(store,"_with_cognition",side_effect=current):
+            req=lane.claim(self.policy,self.projects)
+            self.assertTrue(lane.finish(req,self.policy,self.projects,
+                text=self.response(c,["RG01"],"partial"),permitted=True))
+        m=store.latest(self.policy)
+        owner=m["owner_user_id"]
+        reply=lane.criterion_status(m,owner,"C01")
+        self.assertIn("C01 · partial",reply)
+        self.assertIn("Evidence: RG01",reply)
+        self.assertNotIn("Bounded evidence assessment",reply)
+        self.assertIn("criterion unavailable",lane.criterion_status(m,owner+1,"C01"))
