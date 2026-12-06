@@ -1,0 +1,79 @@
+# PA-01 — Unified Agency Execution
+
+## Direction
+
+The existing NA-09 Project Kernel, Intent Inbox, Task Graph and Agency
+scheduler remain the durable control plane. MissionStore and the
+protected Gateway remain execution internals. One standing project
+authorization should eventually permit a continuous sequence of bounded
+child operations; normal user conversations and project sources drive
+planning rather than requiring per-task commands.
+
+Current incompatibilities:
+- Agency automatic grants require local artifact/unittest settlement;
+  protected profiles intentionally expose no local unittest project set.
+- MissionGateway._derive and the remote evidence/completion lanes admit
+  shared-origin missions, not agency-origin children.
+- Project tasks previously had no exact writable path subset or pinned
+  repository/root contract. Neither a task description nor a model plan
+  can establish those privileges.
+- Task acceptance currently requires local-evidence completion. A remote
+  completion needs its own exact projection and cannot be interpreted
+  as a local unittest result.
+- Accepted graph dependencies do not prove that their Git revisions
+  have been composed. Never silently start a dependent task from an
+  unchanged original base.
+
+## PA-01a — durable scope and task contract (no execution)
+
+New ProjectGatewayScope lives in the existing ProjectKernel journal.
+The owner-only bootstrap metadata command is
+`/project@BOT gateway-scope PROJECT_ID | JSON` with:
+```json
+{"repository_id":99,"base":{"ref":"refs/heads/main","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"base_tree":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","paths":["a.py","src/b.py"]}
+```
+Use the actual configured remote project ID and actual root; these are
+example values, not a live registration. Requires Project Agency and
+the exact configured protected remote evidence route, including CI and
+artifact profile. This command stores an immutable initial scope and
+source receipt. It does not create a grant, check Git, launch a task,
+or authorize any external mutation. `gateway-scope-show PROJECT_ID`
+shows the metadata and current configured route match, even while paused.
+No automatic root advance, no scope expansion or migration of old grants.
+
+Task graph add/revise operations accept optional `gateway_paths` metadata
+with exact case-sensitive paths, validated by the existing Gateway path
+rules. An omitted field on revision preserves the prior scope; no
+implicit unscoping. This is a task request, never a grant. Scoped tasks
+are excluded from existing local agency discovery, atomic child creation
+and manual task binding until the dedicated remote route is admitted.
+Existing unscoped tasks and grants retain their existing semantics.
+
+Internal preview_task binds current graph revision/fingerprint, exact
+owner/project/repository, selected route ID, root and task path subset.
+It denies holds, paused projects, mapped shared origins and dependencies
+whose actual Git composition is not established. root_observed and
+execution_authorized are always false. Later admission must verify Git
+objects, bind the scope digest in an explicit new parent authority and
+recompute the candidate transactionally. No new scheduler or worker.
+
+## Next implementation slices
+
+1. PA-01b: immutable remote parent authority and exact atomic child
+   admission, with live route/owner/task/root revalidation and no local
+   fallback. Read Git identity independently before mutation; fail
+   closed on changed route, base, path, grant, generation or task.
+2. PA-01c: agency-specific Gateway binding and remote evidence,
+   goal/completion and result projection. Preserve exact legacy/shared
+   contracts; no fabricated local tests or semantic certification.
+3. PA-01d: scheduler settlement and successive isolated tasks with
+   explicit provenance of prior branch results. Initial acceptance:
+   two independent ready tasks, one parent authorization, no additional
+   manual mission commands; real CI and accepted graph transitions.
+   Dependent work requires an independently verified composition policy.
+4. PA-02 onward: non-expiring revocable project authority, natural
+   intent, project sources, parallel slots and scheduling priorities.
+
+PA-01a is a preparatory seam, not a live continuous-execution milestone.
+Existing expiry and single-slot behavior remain unchanged. Full CI and
+live acceptance are separate from controlled journal fixtures.
