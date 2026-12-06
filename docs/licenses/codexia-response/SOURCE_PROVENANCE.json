@@ -1,0 +1,172 @@
+{
+  "baseline_sha256": "24a1133a829068f46e0367d8765a4ca47faa7d840b8345687f91ea5abcece264",
+  "head": "9cc7b8e7d08f0d514f3686e019a03dbf79d321d6",
+  "symbols": [
+    {
+      "path": "tools/dw89_program_v1.py",
+      "source_sha256": "e2bf0aec0d5800aa59876f6f9562dfb025837e7b8f098f2044db60a9e33b2747",
+      "symbol": "Blocked",
+      "line_start": 14,
+      "line_end": 15,
+      "extracted_sha256": "b5672f6536de314e50cdb2fb7f5e68f206cf364989557c0835a88437ef205da0"
+    },
+    {
+      "path": "tools/dw89_program_v1.py",
+      "source_sha256": "e2bf0aec0d5800aa59876f6f9562dfb025837e7b8f098f2044db60a9e33b2747",
+      "symbol": "require",
+      "line_start": 17,
+      "line_end": 19,
+      "extracted_sha256": "7d07fceb3b3826df208102c387ceca8a2efe52b03af1653bcb19f94f0d7df6ae"
+    },
+    {
+      "path": "tools/dw89_program_v1.py",
+      "source_sha256": "e2bf0aec0d5800aa59876f6f9562dfb025837e7b8f098f2044db60a9e33b2747",
+      "symbol": "canonical",
+      "line_start": 21,
+      "line_end": 22,
+      "extracted_sha256": "b80616886a625d55367f6b5e896b67ba6f4f76871b4151845b930737b248ced9"
+    },
+    {
+      "path": "tools/dw89_program_v1.py",
+      "source_sha256": "e2bf0aec0d5800aa59876f6f9562dfb025837e7b8f098f2044db60a9e33b2747",
+      "symbol": "digest",
+      "line_start": 24,
+      "line_end": 25,
+      "extracted_sha256": "2b686af939b58b99c3005e3656ea8bdc7cb6b55dcf09ff55f80dad5ceff7f164"
+    },
+    {
+      "path": "tools/dw89_program_v1.py",
+      "source_sha256": "e2bf0aec0d5800aa59876f6f9562dfb025837e7b8f098f2044db60a9e33b2747",
+      "symbol": "sha",
+      "line_start": 27,
+      "line_end": 28,
+      "extracted_sha256": "bf42f6394a659f9dcbed151a8ec61a823217909377ef4d2ca4da9bfd84f1e8a3"
+    },
+    {
+      "path": "tools/dw89_program_v1.py",
+      "source_sha256": "e2bf0aec0d5800aa59876f6f9562dfb025837e7b8f098f2044db60a9e33b2747",
+      "symbol": "strict",
+      "line_start": 33,
+      "line_end": 52,
+      "extracted_sha256": "70aa72bf4001f3dead451477ea6b3ad4511703d2285efb557866f8c4bfdbf631"
+    },
+    {
+      "path": "tools/dw6_supervised_send_v1.py",
+      "source_sha256": "6c64f06a2ddf50cf258d944f9982edfabf90700b1e860080e32fb8b0cef58620",
+      "symbol": "_sha",
+      "line_start": 27,
+      "line_end": 28,
+      "extracted_sha256": "9cd70d47a41ea40377c49bccaf2b971ee4ac81936245df1d39c6e0e4ea29dcfd"
+    },
+    {
+      "path": "tools/dw6_supervised_send_v1.py",
+      "source_sha256": "6c64f06a2ddf50cf258d944f9982edfabf90700b1e860080e32fb8b0cef58620",
+      "symbol": "_read_verified_lineage",
+      "line_start": 88,
+      "line_end": 127,
+      "extracted_sha256": "c4580a47e162d84ba0d783f415fe1c1fc97de0b2e8bf2872a38a4169826cea3f"
+    },
+    {
+      "path": "tools/dw6_supervised_send_v1.py",
+      "source_sha256": "6c64f06a2ddf50cf258d944f9982edfabf90700b1e860080e32fb8b0cef58620",
+      "symbol": "_require_request_identity",
+      "line_start": 130,
+      "line_end": 144,
+      "extracted_sha256": "ad624765d5aa054ec0ccc38e5fd5a8c5768a298d5968766de6ce6caef02b1a8e"
+    },
+    {
+      "path": "tools/dw87d_live_smoke_cli_v1.py",
+      "source_sha256": "4881e1c09911dee5bc1d0ed297dc601257a5e28354dcf44ea87d2863b33f40a5",
+      "symbol": "chat_id",
+      "line_start": 35,
+      "line_end": 38,
+      "extracted_sha256": "a43832daa89de8dcf666ae1eab27cd80e57994c1df8098dc1c0ffade8f12261a"
+    },
+    {
+      "path": "tools/dw87d_live_smoke_cli_v1.py",
+      "source_sha256": "4881e1c09911dee5bc1d0ed297dc601257a5e28354dcf44ea87d2863b33f40a5",
+      "symbol": "latest",
+      "line_start": 41,
+      "line_end": 46,
+      "extracted_sha256": "386196fe19842f3acf1d6880b1de86c299f71bf755a9812786106905f8626661"
+    },
+    {
+      "path": "tools/dw86_role_json_decoder_v1.py",
+      "source_sha256": "6ade4b77275fc3ead86f3a38230e4de844eeb4d2b7c24bc59af57c81a042e68a",
+      "symbol": "role_text",
+      "line_start": 12,
+      "line_end": 27,
+      "extracted_sha256": "3b2a7513a66f1612b6b0a70bdbdb41b2a770d8e3c7f3c9da73edfd3bf8e80ca6"
+    },
+    {
+      "path": "src/codexia_manual_agent/standalone_host/persistent_cognition.py",
+      "source_sha256": "b292c1a90748fddd1f8921f4d2c1ca0a3608693dbae76d99251688c4309f432b",
+      "symbol": "VerifiedTurn",
+      "line_start": 107,
+      "line_end": 131,
+      "extracted_sha256": "424e7500681a8c24c37458797341e5b647e605a1b237aef7c482377fb6810c3d"
+    }
+  ],
+  "originals": [
+    {
+      "path": "LICENSE",
+      "size": 4642,
+      "sha256": "b8c303db5046b2045129f030ede9fce85a2ef2188356bcf307f442c6329a3a00"
+    },
+    {
+      "path": "docs/dw6_supervisor_identity_v1.md",
+      "size": 2155,
+      "sha256": "a4a8c1d4789442e3e061e4e0fd7386c6ff4605d559c86548ef53a63aa3505151"
+    },
+    {
+      "path": "docs/dw83a2_supervisor_cognition_v1.md",
+      "size": 3354,
+      "sha256": "6ab46b8140f4399b5fc2305002b16990a3169f50edddf1e32a02b070aba5ecd4"
+    },
+    {
+      "path": "docs/dw861_role_json_decoder_v1.md",
+      "size": 3058,
+      "sha256": "08a76c382b7a153829146a23d2050ba775f9cfe9f2aebe4d6398ef8d43edfdea"
+    },
+    {
+      "path": "src/codexia_manual_agent/standalone_host/persistent_cognition.py",
+      "size": 14416,
+      "sha256": "b292c1a90748fddd1f8921f4d2c1ca0a3608693dbae76d99251688c4309f432b"
+    },
+    {
+      "path": "tests/test_dw6_supervised_identity_gate_v1.py",
+      "size": 5625,
+      "sha256": "2b585a073e8166569450d388180e72871e9fa2f905c240a25a7a03e8ec2c6e07"
+    },
+    {
+      "path": "tests/test_dw83a_supervisor_cognition.py",
+      "size": 8888,
+      "sha256": "e8167d14be4443b093568b001c50afd1410710f87f465d47bfc051e2bd95b799"
+    },
+    {
+      "path": "tests/test_dw89_foundation.py",
+      "size": 11144,
+      "sha256": "07764a02bb7b4b69bfad30b7a7b1a0a98a85ab103ec485f5c10af5478b9f6a28"
+    },
+    {
+      "path": "tools/dw6_supervised_send_v1.py",
+      "size": 23773,
+      "sha256": "6c64f06a2ddf50cf258d944f9982edfabf90700b1e860080e32fb8b0cef58620"
+    },
+    {
+      "path": "tools/dw83a_supervisor_cognition_v1.py",
+      "size": 2849,
+      "sha256": "fa38f6af5bddd6454b92dc66935e2ced946d725b0b0c62ceea4b8e216003a864"
+    },
+    {
+      "path": "tools/dw86_role_json_decoder_v1.py",
+      "size": 1221,
+      "sha256": "6ade4b77275fc3ead86f3a38230e4de844eeb4d2b7c24bc59af57c81a042e68a"
+    },
+    {
+      "path": "tools/dw89_program_v1.py",
+      "size": 14901,
+      "sha256": "e2bf0aec0d5800aa59876f6f9562dfb025837e7b8f098f2044db60a9e33b2747"
+    }
+  ]
+}

@@ -16,7 +16,8 @@ from github_work import BackgroundDeveloper, ChatRegistry
 import test_collaboration_commitment_negotiation as negotiation
 
 
-PARAMS = dict(conversation=None, temporary=False, verify_final_text=True)
+PARAMS = dict(conversation=None, temporary=False, verify_final_text=True,
+              on_dispatch_identity=lambda identity: None)
 
 
 def config(**kw):
@@ -30,7 +31,7 @@ def response(text, cid="temporary-1", **overrides):
                    is_continuation=False, conversation_id=cid,
                    handoff_recovery_mode=None)
     request.update(overrides)
-    return SimpleNamespace(text=text, request=SimpleNamespace(**request),
+    return SimpleNamespace(text=text, submitted_user_message_id="user-message", request=SimpleNamespace(**request),
         conversation=SimpleNamespace(conversation_id=cid, message_id="message",
                                      finish_reason="stop"))
 
@@ -39,6 +40,8 @@ def fake_client(result, *, done=True, text=None, extra_event=None):
     client = Mock()
 
     def send(prompt, **kwargs):
+        kwargs["on_dispatch_identity"]({"conversation_id":None,"parent_message_id":"root",
+            "user_message_id":result.submitted_user_message_id,"temporary":True})
         kwargs["on_token"](result.text if text is None else text)
         if extra_event:
             kwargs["on_event"]({"type": extra_event})
@@ -111,6 +114,7 @@ class CognitiveProfileTests(unittest.TestCase):
         self.assertEqual(args["model"], DECISION_MODEL)
         self.assertIsNone(args["reasoning_effort"])
         self.assertNotIn("verify_final_text", args)
+        self.assertIs(args["on_dispatch_identity"], PARAMS["on_dispatch_identity"])
         for other in (None, h.client, Mock()):
             with self.assertRaisesRegex(ValueError, "client_denied"):
                 AgentRelay._cwa_send(h, "snapshot", purpose=DECISION_PURPOSE,
@@ -148,6 +152,20 @@ class CognitiveProfileTests(unittest.TestCase):
                 temporary_decision(client, "snapshot", params)
         client.send.assert_not_called()
 
+    def test_missing_ack_callback_and_wrong_route_rejected(self):
+        client = Mock()
+        params = {k:v for k,v in PARAMS.items() if k != "on_dispatch_identity"}
+        with self.assertRaisesRegex(ValueError, "context_denied"):
+            temporary_decision(client, "snapshot", params)
+        h = host(client)
+        with self.assertRaisesRegex(ValueError, "dispatch_route_denied"):
+            AgentRelay._cwa_send(h, "snapshot", purpose="chat", **PARAMS)
+        h.config = replace(h.config, cwa_decision_mode="legacy")
+        with self.assertRaisesRegex(ValueError, "dispatch_route_denied"):
+            AgentRelay._cwa_send(h, "snapshot", purpose=DECISION_PURPOSE, client=client, **PARAMS)
+        client.send.assert_not_called()
+        h.client.send.assert_not_called()
+
     def test_protected_profile_cannot_enable_native_temporary_adapter(self):
         client = Mock()
         cfg = config(model="gpt-6-2-thinking", cwa_decision_mode="temporary-instant",
@@ -169,7 +187,7 @@ class CognitiveProfileTests(unittest.TestCase):
             return AgentRelay._cwa_send(h, prompt, **kwargs)
 
         self.assertTrue(run_turn(f.a, f.control, client, send, generation=f.gen,
-            owners=f.owners, permitted=f.permitted))
+            owners=f.owners, permitted=f.permitted, temporary_decisions=True))
         self.assertEqual(f.view(f.a)["commitments"], [])
         self.assertIsNotNone(f.reserve(f.a))
         client.send.assert_called_once()
