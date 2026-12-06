@@ -53,7 +53,7 @@ def prompt(c):
         "ops (0 to 6 add/revise operations, each op,key,title,description,criteria,priority,depends_on). "
         "Empty ops means no useful revision. Stable task keys, dependencies within this objective, "
         "priority integer 0-100. No action execution authority. Context JSON:\n"
-        +json.dumps(dict(request_sha256=c["request_sha256"],context=c["context"]),ensure_ascii=False))
+        +canonical(dict(request_sha256=c["request_sha256"],context=c["context"])))
 
 
 class PlanningLane:
@@ -181,8 +181,9 @@ class PlanningLane:
             db.execute("UPDATE project_planning_requests SET state='interrupted',ended_at=? WHERE state='claimed'",
                 (int(self.kernel.clock()),))
 
-    def turn(self,c):
-        result=self.send(prompt(c),purpose="project.planning",client=self.client,
+    def turn(self,c,*,send=None):
+        sender=self.send if send is None else send
+        result=sender(prompt(c),purpose="project.planning",client=self.client,
             conversation=None,temporary=False,verify_final_text=True)
         return parse(getattr(result,"text",None),c),response_conversation_id(result)
 

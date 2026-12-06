@@ -216,7 +216,10 @@ class MissionCognition:
         if remote_evidence is not None and (not review or accumulated or self.stateless is None):
             raise ValueError("remote_evidence_requires_stateless_review")
         cid = self.registry.get("mission")
-        params = {"conversation": cid} if cid else {}
+        # CWA 0.4.2 can reconcile a stalled, already-dispatched ordinary
+        # persistent turn using canonical read-only history, without another POST.
+        # Fresh chats and the stateless protected route are not eligible.
+        params = {"conversation": cid, "reconcile_stalled_stream": True} if cid else {}
         prompt = review_prompt(mission,self.agent_name,remote_evidence=remote_evidence) if review else mission_prompt(mission,self.agent_name)
         if accumulated and review:
             raise ValueError("choose one mission observation mode")

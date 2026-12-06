@@ -108,8 +108,9 @@ class IntentCognition:
             db.execute("UPDATE project_intent_cognition SET state='interrupted',ended_at=? WHERE state='claimed'",
                        (int(self.kernel.clock()),))
 
-    def turn(self,claim):
-        result=self.send(prompt(claim),purpose="project.intent",client=self.client,
+    def turn(self,claim,*,send=None):
+        sender=self.send if send is None else send
+        result=sender(prompt(claim),purpose="project.intent",client=self.client,
             conversation=None,temporary=False,verify_final_text=True)
         cid=response_conversation_id(result)
         # Fresh ordinary chat: no reuse of known registered work/main lanes.

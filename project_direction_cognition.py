@@ -289,8 +289,9 @@ class DirectionCognition:
         with self.kernel.transaction() as db:
             return self._live(db,c,policy,int(self.kernel.clock()))
 
-    def turn(self,c):
-        r=self.send(prompt(c),purpose="project.direction",client=self.client,conversation=None,
+    def turn(self,c,*,send=None):
+        sender=self.send if send is None else send
+        r=sender(prompt(c),purpose="project.direction",client=self.client,conversation=None,
             temporary=False,verify_final_text=True)
         return parse(getattr(r,"text",None),c),response_conversation_id(r)
 
