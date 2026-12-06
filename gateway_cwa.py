@@ -70,6 +70,33 @@ class GatewayCwaTransport:
     def __call__(self, prompt):
         return self.turn(prompt, purpose="gateway.developer").text
 
+    def developer_turn(self, prompt, *, binding, step, live):
+        """Bind a paid proposal to its original immutable mission/step.
+
+        The caller has already spent the step in its authoritative loop.
+        A duplicate attempt is rejected by the journal before another send.
+        Do not automatically resume an interrupted worker or mutation.
+        """
+        from mission_gateway import MissionBinding
+        from mission_gateway_loop import MAX_PROPOSALS
+        from cognitive_response_contract import sha
+        try:
+            require(type(binding) is MissionBinding
+                    and binding.grant.valid()
+                    and type(step) is int and 1 <= step <= MAX_PROPOSALS
+                    and callable(live), "gateway_cwa_developer_binding")
+            require(type(prompt) is str and bool(prompt.strip())
+                    and len(prompt.encode("utf-8")) <= MAX_PROMPT_BYTES,
+                    "gateway_cwa_prompt_size")
+            snapshot = canonical(dict(binding=asdict(binding), step=step))
+            attempt = "developer-" + sha(snapshot)
+            with self._lock:
+                require(live() is True, "gateway_cwa_developer_stale")
+                return self._turn(prompt, "gateway.developer", binding.grant.generation,
+                                  attempt_id=attempt, snapshot=snapshot, live=live).text
+        except Exception:
+            raise ValueError("gateway_model_response_unavailable") from None
+
     def decision(self, prompt, params):
         """Reuse the dynamic claim's existing durable ACK and stream receipt.
 
@@ -135,15 +162,16 @@ class GatewayCwaTransport:
         except Exception:
             raise ValueError("gateway_model_response_unavailable") from None
 
-    def _turn(self, prompt, purpose, generation):
+    def _turn(self, prompt, purpose, generation, *, attempt_id=None, snapshot=None,
+              live=lambda: True):
         mode = "temporary-high"
         model, effort, _, _ = MODES[mode]
         plain = purpose == "gateway.main"
         wire = prompt if plain else render_prompt(prompt)
         max_chars, max_bytes = ((MAX_REQUEST_BYTES, MAX_REQUEST_BYTES)
                                if purpose == "gateway.developer" else (16000, 64000))
-        intent = bind_intent(attempt_id=uuid4().hex, purpose=purpose,
-            generation=generation, snapshot_bytes=prompt.encode("utf-8"),
+        intent = bind_intent(attempt_id=attempt_id or uuid4().hex, purpose=purpose,
+            generation=generation, snapshot_bytes=prompt.encode("utf-8") if snapshot is None else snapshot,
             wire_prompt=wire, mode=mode, max_chars=max_chars, max_bytes=max_bytes)
         record = canonical(intent.payload())
         known = set(self._forbidden())
@@ -154,6 +182,7 @@ class GatewayCwaTransport:
                            (intent.attempt_id, record))
             return True
 
+        require(live() is True, "gateway_cwa_claim_stale")
         self._admit(generation, reserve)
         chunks, size, done, bad = [], 0, False, False
 
@@ -182,6 +211,7 @@ class GatewayCwaTransport:
                 bad = True
 
         def acknowledge(prepared):
+            require(live() is True, "gateway_cwa_claim_stale")
             ack = bind_dispatch(intent, prepared, forbidden_ids=known | set(self._forbidden()))
             def commit():
                 with self._transaction() as db:
@@ -195,6 +225,8 @@ class GatewayCwaTransport:
                         "gateway_cwa_ack_conflict")
                 return True
             self._admit(generation, commit)
+            require(live() is True and self._control.permits(generation)
+                    and not self._shutting_down(), "gateway_cwa_claim_stale")
             return None
 
         result = self._client.send(wire, model=model, reasoning_effort=effort,
@@ -235,8 +267,8 @@ class GatewayCwaTransport:
             raw = db.execute("SELECT receipt FROM gateway_cwa_turns WHERE id=?",
                              (intent.attempt_id,)).fetchone()[0]
             receipt = restore_receipt(intent, ack, raw, forbidden_ids=known)
-        require(not self._shutting_down() and self._control.permits(generation),
-                "gateway_cwa_stopped")
+        require(live() is True and not self._shutting_down()
+                and self._control.permits(generation), "gateway_cwa_stopped")
         text = receipt.observation.raw
         if not plain:
             try:
