@@ -20,7 +20,7 @@ MAX_ROUTES=8
 
 
 class GitHubNegotiation:
-    def __init__(self,store,request,*,clock=time.time,legacy_routes=(),source_review=False,objective_assessment=False,objective_completion=False,multiple_objectives=False,priority_attention=False):
+    def __init__(self,store,request,*,clock=time.time,legacy_routes=(),source_review=False,objective_assessment=False,objective_completion=False,multiple_objectives=False,priority_attention=False,durable=False):
         self.store,self.request,self.clock=store,request,clock
         self.legacy_routes=set(x.casefold() for x in legacy_routes)
         self.neg=Negotiation(CommitmentLedger(store.path,store.agent,store.accounts,clock=clock),
@@ -47,11 +47,11 @@ class GitHubNegotiation:
         self.neg.objective_assessment_enabled=objective_assessment
         if objective_assessment:
             from collaboration_dynamic_objective import ObjectiveAssessment
-            self.objective_assessment=ObjectiveAssessment(self)
+            self.objective_assessment=ObjectiveAssessment(self,durable=durable)
         self.source_review=None
         if source_review:
             from collaboration_dynamic_review import SourceReview
-            self.source_review=SourceReview(self)
+            self.source_review=SourceReview(self,durable=durable)
 
     def register(self,m,routes,turn_limit,*,owner,generation):
         objective(m)
@@ -359,7 +359,7 @@ class GitHubNegotiation:
                 rows.append((number,row[0],row[1]))
         return tuple(rows)
 
-    def tick(self,control,client,send,*,generation,owners,permitted,forbidden_ids=(),native=None,temporary_decisions=False):
+    def tick(self,control,client,send,*,generation,owners,permitted,forbidden_ids=(),native=None,temporary_decisions=False,host=None):
         if not permitted():
             return False
         control.admit(generation,lambda:self.neg.recover_prepared(generation,owners))
@@ -418,13 +418,15 @@ class GitHubNegotiation:
             return True
         if waiting or completion_progress:
             return completion_progress
+        from collaboration_cognitive_runtime import enabled
+        durable_args=dict(host=host,selected_objective=selected) if enabled(host) else {}
         if self.source_review is not None and self.source_review.tick(control,client,send,
                 generation=generation,owners=owners,permitted=permitted,verified=verified,
-                forbidden_ids=forbidden_ids):
+                forbidden_ids=forbidden_ids,**durable_args):
             return True
         if self.objective_assessment is not None and self.objective_assessment.tick(control,client,send,
                 generation=generation,owners=owners,permitted=permitted,verified=verified,
-                forbidden_ids=forbidden_ids):
+                forbidden_ids=forbidden_ids,**durable_args):
             return True
         return run_turn(self.neg,control,client,send,generation=generation,owners=owners,
                         permitted=permitted,forbidden_ids=forbidden_ids,
