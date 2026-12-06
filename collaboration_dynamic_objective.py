@@ -89,6 +89,32 @@ def checkpoint(neg,db,scope,*,ignore_claimed_turn=False,ignore_completion=False)
                      for _,c in sorted(graph.items())],facts=facts,routes=sorted(routes),
         reported_heads=heads,integrated_result_verified=False,
         execution_authorized=False,semantic_certification=False,objective_completed=False)
+    if "chain" in m:
+        # Include authenticated offer/accept history, not just the latest
+        # event per commitment. Existing v1 completion intents retain their
+        # exact old checkpoint when it matches the saved local basis.
+        legacy=manifest_digest(value)
+        saved=db.execute("""SELECT local_basis FROM dynamic_completion_intents
+            WHERE objective_id=?""",(oid,)).fetchone() if exists(db,"dynamic_completion_intents") else None
+        preserve_v1=bool(saved and decode(saved[0]).get("basis",{}).get("checkpoint_sha256")==legacy)
+        if not preserve_v1:
+            history=[]
+            for raw,number,aid in db.execute("""SELECT e.body,r.number,r.author_id FROM dynamic_events e
+                JOIN dynamic_receipts r ON r.event_id=e.event_id AND r.repository_id=?
+                WHERE e.objective_id=? ORDER BY e.event_id""",(m["repository_id"],oid)):
+                ev=decode(raw)
+                if ev["kind"] not in ("offer","accept"):
+                    continue
+                if number not in scope["routes"] or aid!=neg.ledger.accounts.get(ev["actor"]):
+                    return None
+                history.append(dict(id="history:"+ev["event_id"],kind="authenticated_history_event",
+                    commitment_id=ev["commitment_id"],event_kind=ev["kind"],actor=ev["actor"],
+                    previous=ev["previous"],number=number,
+                    offer=ev["payload"] if ev["kind"]=="offer" else None))
+                routes.add(number)
+            value["assessment_contract_version"]=2
+            value["facts"]=facts+history
+            value["routes"]=sorted(routes)
     return value if len(encode(value))<=MAX_CONTEXT else None
 
 
@@ -198,7 +224,7 @@ class ObjectiveAssessment:
                 return False
             if not bounded(cid,200) or any(exists(db,t) and db.execute(
                 f"SELECT 1 FROM {t} WHERE conversation_id=?",(cid,)).fetchone()
-                for t in ("dynamic_objective_assessments","dynamic_source_reviews","dynamic_turns","natural_turns","project_objectives")):
+                for t in ("dynamic_objective_assessments","dynamic_source_reviews","dynamic_source_review_history","dynamic_turns","natural_turns","project_objectives")):
                 return False
             d=parse(encode(d).decode("utf-8"),q["checkpoint"])
             db.execute("UPDATE dynamic_objective_assessments SET state='assessed',assessment=?,conversation_id=? WHERE id=?",
@@ -217,7 +243,16 @@ class ObjectiveAssessment:
             "No tools, publication, execution, merge or authority to close the objective. Distinguish local observations "
             "from reports; no test execution is established by a digest. No integrated result verified. "
             "Return JSON {checkpoint_sha256,criteria:[{index,status,reason,references:[fact ids]}],recommendation,summary}. "
-            "Indices 0..N-1, status supported, partial, unsatisfied, unknown. Use unknown for insufficient evidence. "
+            "Return exactly one criterion per original manifest criterion, indices 0..N-1 in order. "
+            "Status supported, partial, unsatisfied, unknown. Each reason at most 600 characters (target 200), "
+            "summary at most 1000 characters (target 350), references an array of at most 8 distinct exact fact IDs. "
+            "For every non-unknown status cite at least one fact. For supported, cite a local matching native result, "
+            "local verified dependency observation, or positive local source review; attributed reports alone cannot support it. "
+            "For stop_candidate every criterion must be supported and cite the local matching native result or "
+            "local verified dependency observation for the one reported HEAD. "
+            "Authenticated history events establish recorded proposal/acceptance, not implementation. "
+            "A verified result is not a semantic guarantee; do not require semantic certification for bounded workflow sufficiency. "
+            "Use unknown for insufficient evidence. Return only one JSON object, no Markdown. "
             "Recommendations continue (concrete useful next work), wait (missing evidence), stop_unresolved (no useful next work), "
             "stop_candidate (all criteria supported on a single reported HEAD with native/CI observation, still advisory). "
             "A local_deadline_observation is an unresolved obligation, not evidence of completion or agreed release. "
