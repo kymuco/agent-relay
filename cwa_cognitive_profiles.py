@@ -5,6 +5,8 @@ protected Gateway transport or as a fallback for a persistent developer.
 """
 from __future__ import annotations
 
+from cwa_decision_receipts import StreamDecision, render_prompt
+
 HIGH_MODELS = frozenset({"gpt-6", "gpt-6-2-thinking"})
 DECISION_MODEL = "gpt-6-2"
 DECISION_PURPOSE = "collaboration.dynamic_negotiation"
@@ -32,10 +34,11 @@ def temporary_decision(client, prompt, params):
     A failed send is never retried here.
     """
     if (client is None or set(params) != {
-            "conversation", "temporary", "verify_final_text"}
+            "conversation", "temporary", "verify_final_text", "on_dispatch_identity"}
             or params["conversation"] is not None
             or params["temporary"] is not False
-            or params["verify_final_text"] is not True):
+            or params["verify_final_text"] is not True
+            or not callable(params["on_dispatch_identity"])):
         raise ValueError("cwa_decision_context_denied")
 
     chunks = []
@@ -70,9 +73,10 @@ def temporary_decision(client, prompt, params):
             uncertain = True
 
     result = client.send(
-        prompt + "\nReturn the JSON object itself, without presentation markup.",
+        render_prompt(prompt),
         model=DECISION_MODEL, reasoning_effort=None, temporary=True,
         conversation=None, on_token=token, on_event=event,
+        on_dispatch_identity=params["on_dispatch_identity"],
     )
     request = getattr(result, "request", None)
     identity = getattr(result, "conversation", None)
@@ -96,4 +100,4 @@ def temporary_decision(client, prompt, params):
             or getattr(request, "conversation_id", None) != cid
             or getattr(request, "handoff_recovery_mode", None)):
         raise ValueError("cwa_decision_stream_unverified")
-    return result
+    return StreamDecision.from_admitted_stream(result, prompt)

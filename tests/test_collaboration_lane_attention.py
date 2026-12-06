@@ -39,7 +39,7 @@ class LaneAttentionTests(TestCase):
 
     def host(self,enabled=True):
         h=object.__new__(AgentRelay)
-        h.config=SimpleNamespace(collaboration_transport="github",collaboration_cognition_enabled=True,
+        h.config=SimpleNamespace(cwa_decision_mode="legacy",collaboration_transport="github",collaboration_cognition_enabled=True,
             collaboration_cross_lane_attention=enabled,collaboration_shared_revision=False,
             collaboration_shared_work=False,collaboration_shared_integration=False,
             mission_execution_enabled=False,mission_allowed_user_ids={42},conversation_id="main",chat_id=1)
@@ -95,6 +95,20 @@ class LaneAttentionTests(TestCase):
 
     def test_l05_failed_shared_transport_does_not_starve_other_lanes(self):
         self.assertEqual(self.exercise(self.host(),sync_failure=True),["dynamic","project","natural"])
+
+    def test_l08_dynamic_decision_mode_forwarding(self):
+        for mode in ("legacy", "temporary-instant"):
+            with self.subTest(mode=mode):
+                h = self.host(False)
+                h.config.cwa_decision_mode = mode
+                self.assertEqual(self.exercise(h, rounds=1),
+                                 ["shared", "dynamic"])
+                h.dynamic_negotiation.tick.assert_called_once()
+                kwargs = h.dynamic_negotiation.tick.call_args.kwargs
+                if mode == "legacy":
+                    self.assertNotIn("temporary_decisions", kwargs)
+                else:
+                    self.assertIs(kwargs["temporary_decisions"], True)
 
     def test_l06_stop_prevents_selection_and_external_turns(self):
         h=self.host()

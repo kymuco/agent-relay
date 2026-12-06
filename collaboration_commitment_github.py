@@ -359,7 +359,7 @@ class GitHubNegotiation:
                 rows.append((number,row[0],row[1]))
         return tuple(rows)
 
-    def tick(self,control,client,send,*,generation,owners,permitted,forbidden_ids=(),native=None):
+    def tick(self,control,client,send,*,generation,owners,permitted,forbidden_ids=(),native=None,temporary_decisions=False):
         if not permitted():
             return False
         control.admit(generation,lambda:self.neg.recover_prepared(generation,owners))
@@ -427,4 +427,5 @@ class GitHubNegotiation:
                 forbidden_ids=forbidden_ids):
             return True
         return run_turn(self.neg,control,client,send,generation=generation,owners=owners,
-                        permitted=permitted,forbidden_ids=forbidden_ids)
+                        permitted=permitted,forbidden_ids=forbidden_ids,
+                        **({"temporary_decisions":True,"selected_objective":selected} if temporary_decisions else {}))

@@ -1199,6 +1199,12 @@ class AgentRelay:
         the full CWA send. This is not low-level HTTP or token-stream tracing.
         """
         from gateway_isolation import isolated
+        # This ACK belongs only to the native temporary negotiation lane.
+        # A stale or wrong route must not become a persistent/Gateway send.
+        if "on_dispatch_identity" in params and (isolated(self)
+                or self.config.cwa_decision_mode != 'temporary-instant'
+                or purpose != 'collaboration.dynamic_negotiation'):
+            raise ValueError('cwa_dispatch_route_denied')
         if isolated(self):
             from gateway_cognition import GatewayCognition
             cognition = vars(self).get("_gateway_cognition")
@@ -2820,7 +2826,8 @@ class AgentRelay:
                     if dynamic is not None and turn("dynamic"):
                         progressed=dynamic.tick(self.control,self._collaboration_cwa_client,self._cwa_send,
                             generation=generation,owners=self.config.mission_allowed_user_ids,
-                            permitted=permitted,forbidden_ids=forbidden,native=bridge)
+                            permitted=permitted,forbidden_ids=forbidden,native=bridge,
+                            **({"temporary_decisions":True} if self.config.cwa_decision_mode=="temporary-instant" else {}))
                     if bridge is not None and turn("dynamic"):
                         from collaboration_dynamic_native import tick as dynamic_native_tick
                         dynamic_native_tick(self,bridge,generation)
