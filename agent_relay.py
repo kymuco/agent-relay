@@ -259,6 +259,7 @@ class Config:
     project_intent_cognition: bool = False
     project_intent_cognition_ack: bool = False
     cwa_decision_mode: str = 'legacy'
+    cwa_project_cognition_mode: str = 'legacy'
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -322,6 +323,8 @@ class Config:
         from cwa_cognitive_profiles import validate_high, validate_decision_mode
         validate_high(requested_model, requested_effort)
         decision_mode = validate_decision_mode(os.getenv('CWA_DECISION_MODE', 'legacy').strip().lower())
+        from project_cognitive_runtime import mode as project_cognition_mode
+        project_mode = project_cognition_mode(os.getenv('CWA_PROJECT_COGNITION_MODE', 'legacy').strip().lower())
         work_enabled = os.getenv('WORK_ENABLED', 'off').strip().lower() in ('on', 'true', '1')
         work_allowed = numeric_ids(os.getenv('WORK_ALLOWED_USER_IDS', ''), 'WORK_ALLOWED_USER_IDS')
         work_projects = os.getenv('WORK_PROJECTS', '').strip()
@@ -386,6 +389,7 @@ class Config:
             model=requested_model,
             effort=requested_effort,
             cwa_decision_mode=decision_mode,
+            cwa_project_cognition_mode=project_mode,
             state_file=os.getenv('STATE_FILE', '.agent-relay-state.json'),
             control_file=os.getenv('CONTROL_FILE', '.agent-relay-control.json'),
             min_interval_seconds=interval,
@@ -690,6 +694,11 @@ class AgentRelay:
                 or not config.collaboration_cognition_enabled
                 or config.model != 'gpt-6-2-thinking'):
             raise ValueError('CWA temporary decisions require a native GPT-6.2 High profile with dynamic cognition')
+        from project_cognitive_runtime import mode as project_cognition_mode
+        if project_cognition_mode(getattr(config,'cwa_project_cognition_mode','legacy')) == 'durable-high' and (
+                self._gateway_cwa_blocked or config.model != 'gpt-6-2-thinking' or config.effort != 'high'
+                or not config.project_intent_cognition):
+            raise ValueError('Durable project cognition requires a native GPT-6.2 High project profile')
         if self._gateway_cwa_blocked:
             validate_profile(config)
             (client,coordinator_client,developer_client,image_client,mission_client,
@@ -900,20 +909,23 @@ class AgentRelay:
         if getattr(config,'project_intent_cognition',False):
             from project_intent_cognition import IntentCognition
             self.intent_cognition = IntentCognition(self.project_intents, intent_client, self._cwa_send, registry)
-            self.intent_cognition.recover()
+            from project_cognitive_runtime import recover_lane
+            recover_lane(self,self.intent_cognition,"project.intent")
         self.project_planning = None
         self._planning_thread = None
         if getattr(config,'project_planning_enabled',False):
             from project_planning import PlanningLane
             self.project_planning = PlanningLane(self.project_task_graph,self.project_intents,intent_client,self._cwa_send,registry)
-            self.project_planning.recover()
+            from project_cognitive_runtime import recover_lane
+            recover_lane(self,self.project_planning,"project.planning")
         self.project_consolidation = None
         self._consolidation_thread = None
         self._consolidation_next_poll = 0.0
         if getattr(config,'project_consolidation_enabled',False):
             from project_consolidation import Consolidation
             self.project_consolidation = Consolidation(self.project_knowledge,intent_client,self._cwa_send,registry)
-            self.project_consolidation.recover()
+            from project_cognitive_runtime import recover_lane
+            recover_lane(self,self.project_consolidation,"project.knowledge")
         self.project_agency = None
         if getattr(config,'project_agency_enabled',False):
             from project_agency import AgencyStore
@@ -1065,7 +1077,8 @@ class AgentRelay:
         if getattr(config,'project_direction_cognition_enabled',False):
             from project_direction_cognition import DirectionCognition
             self.project_direction_cognition = DirectionCognition(self.project_shared_direction,self.project_planning)
-            self.project_direction_cognition.recover()
+            from project_cognitive_runtime import recover_lane
+            recover_lane(self,self.project_direction_cognition,"project.direction")
         if self.missions is not None:
             self.missions.recover_cognition(enabled=config.mission_cognition_enabled)
             self.missions.recover_dispatch()
@@ -1199,9 +1212,12 @@ class AgentRelay:
         the full CWA send. This is not low-level HTTP or token-stream tracing.
         """
         from gateway_isolation import isolated
-        # This ACK belongs only to the native temporary negotiation lane.
-        # A stale or wrong route must not become a persistent/Gateway send.
-        if "on_dispatch_identity" in params and (isolated(self)
+        from project_cognitive_runtime import LANES, enabled as durable_project, route_allowed
+        # An ACK is valid only for its exact native route; never a Gateway fallback.
+        if purpose in LANES and durable_project(self):
+            if not route_allowed(self,purpose,client,params):
+                raise ValueError('cwa_project_dispatch_route_denied')
+        elif "on_dispatch_identity" in params and (isolated(self)
                 or self.config.cwa_decision_mode != 'temporary-instant'
                 or purpose != 'collaboration.dynamic_negotiation'):
             raise ValueError('cwa_dispatch_route_denied')
@@ -4793,7 +4809,8 @@ class AgentRelay:
         reason="stale"
         try:
             if self._run_permitted(generation) and lane.live(claim,self._mission_policy(generation)):
-                decision,cid=lane.turn(claim)
+                from project_cognitive_runtime import turn
+                decision,cid=turn(self,lane,claim,generation,"project.intent")
                 reason="observed"
         except Exception as exc:
             reason="turn_failed"
@@ -4829,7 +4846,8 @@ class AgentRelay:
         generation=self.control.generation()
         claim=None
         try:
-            claim=self.control.admit(generation,lambda:lane.claim(self._mission_policy(generation)))
+            from project_cognitive_runtime import claim_or_pending
+            claim=self.control.admit(generation,lambda:claim_or_pending(self,lane,"project.intent",self._mission_policy(generation)))
             if claim is None:
                 return
             self._intent_thread=threading.Thread(target=self._run_project_intent,
@@ -4848,7 +4866,8 @@ class AgentRelay:
         decision=cid=None
         try:
             if self._run_permitted(generation) and lane.live(claim,self._mission_policy(generation)):
-                decision,cid=lane.turn(claim)
+                from project_cognitive_runtime import turn
+                decision,cid=turn(self,lane,claim,generation,"project.planning")
         except Exception as exc:
             LOG.warning("Project planning failed (%s)",type(exc).__name__)
         try:
@@ -4870,7 +4889,8 @@ class AgentRelay:
         generation=self.control.generation()
         claim=None
         try:
-            claim=self.control.admit(generation,lambda:lane.claim(self._mission_policy(generation)))
+            from project_cognitive_runtime import claim_or_pending
+            claim=self.control.admit(generation,lambda:claim_or_pending(self,lane,"project.planning",self._mission_policy(generation)))
             if claim is None:
                 return
             self._planning_thread=threading.Thread(target=self._run_project_planning,args=(claim,generation),
@@ -4889,7 +4909,8 @@ class AgentRelay:
         decision=cid=None
         try:
             if self._run_permitted(generation) and lane.live(claim,self._mission_policy(generation)):
-                decision,cid=lane.turn(claim)
+                from project_cognitive_runtime import turn
+                decision,cid=turn(self,lane,claim,generation,"project.knowledge")
         except Exception as exc:
             LOG.warning("Knowledge consolidation failed (%s)",type(exc).__name__)
         try:
@@ -4914,7 +4935,8 @@ class AgentRelay:
         generation=self.control.generation()
         claim=None
         try:
-            claim=self.control.admit(generation,lambda:lane.claim(self._mission_policy(generation)))
+            from project_cognitive_runtime import claim_or_pending
+            claim=self.control.admit(generation,lambda:claim_or_pending(self,lane,"project.knowledge",self._mission_policy(generation)))
             if claim is None:
                 return
             self._consolidation_thread=threading.Thread(target=self._run_project_consolidation,
@@ -4933,7 +4955,8 @@ class AgentRelay:
         decision=cid=None
         try:
             if self._run_permitted(generation) and lane.live(claim,self._mission_policy(generation)):
-                decision,cid=lane.turn(claim)
+                from project_cognitive_runtime import turn
+                decision,cid=turn(self,lane,claim,generation,"project.direction")
         except Exception as exc:
             LOG.warning("Direction cognition failed (%s)",type(exc).__name__)
         try:
@@ -4959,7 +4982,8 @@ class AgentRelay:
         generation=self.control.generation()
         claim=None
         try:
-            claim=self.control.admit(generation,lambda:lane.claim(self._mission_policy(generation)))
+            from project_cognitive_runtime import claim_or_pending
+            claim=self.control.admit(generation,lambda:claim_or_pending(self,lane,"project.direction",self._mission_policy(generation)))
             if claim is None:
                 return
             self._direction_cognition_thread=threading.Thread(target=self._run_direction_cognition,

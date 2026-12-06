@@ -1,0 +1,283 @@
+"""Durable native project cognition, sharing the existing project claim lifecycle.
+
+No new execution grant, scheduler, budget, external action or protected transport.
+Fresh persistent CWA only. An uncertain write is never repeated. Saved raw
+responses may be locally interpreted again under the original live claim.
+"""
+from dataclasses import asdict
+from types import SimpleNamespace
+import json
+import sqlite3
+
+from cognitive_response_contract import (
+    DispatchAck, Observation, bind_intent, bind_dispatch, capture_receipt,
+    canonical as record_bytes, decode_receipt, encode_receipt, restore_receipt,
+    require,
+)
+from cwa_response import parse_json
+from cwa_decision_receipts import render_prompt
+from gateway_isolation import isolated
+from project_kernel import canonical
+
+# All SQL identifiers originate here, not from model output.
+LANES = {
+    "project.intent": ("intent_cognition", "project_intent_cognition", "intent_id", "claim_body", 8000),
+    "project.planning": ("project_planning", "project_planning_requests", "id", "claim", 24000),
+    "project.knowledge": ("project_consolidation", "project_consolidation_attempts", "id", "claim_body", 6000),
+    "project.direction": ("project_direction_cognition", "project_direction_attempts", "proposal_id", "claim_body", 6000),
+}
+
+
+def mode(value):
+    require(value in ("legacy", "durable-high"), "project_cognition_mode")
+    return value
+
+
+def enabled(host):
+    return getattr(getattr(host, "config", None), "cwa_project_cognition_mode", "legacy") == "durable-high"
+
+
+def _attempt(purpose, claim):
+    return claim["proposal"]["event_id"] if purpose == "project.direction" else claim[LANES[purpose][2]]
+
+
+def _known(lane):
+    ids = {lane.registry.get(k) for k in ("mission", "coordinator", "developer")}
+    ids.add(lane.registry.main_id)
+    return ids
+
+
+def _durability(db):
+    require(db.execute("PRAGMA synchronous").fetchone()[0] >= 2
+            and db.execute("PRAGMA journal_mode").fetchone()[0] in
+            ("delete", "truncate", "persist", "wal"), "project_cognition_durability")
+
+
+def install(db):
+    _durability(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS project_cognitive_responses(
+        purpose TEXT NOT NULL, attempt_id TEXT NOT NULL,
+        intent BLOB NOT NULL, ack BLOB, receipt BLOB,
+        PRIMARY KEY(purpose,attempt_id),
+        CHECK(receipt IS NULL OR ack IS NOT NULL))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS project_cognitive_identities(
+        identity TEXT PRIMARY KEY, purpose TEXT NOT NULL, attempt_id TEXT NOT NULL,
+        FOREIGN KEY(purpose,attempt_id) REFERENCES project_cognitive_responses(purpose,attempt_id))""")
+
+
+def _source(db, purpose, claim):
+    _, table, key, body, _ = LANES[purpose]
+    row = db.execute(f"SELECT {body},state FROM {table} WHERE {key}=?",
+                     (_attempt(purpose, claim),)).fetchone()
+    return row == (canonical(claim), "claimed")
+
+
+def _live(db, lane, purpose, claim, policy):
+    if purpose == "project.direction":
+        return lane._live(db, claim, policy, int(lane.kernel.clock()))
+    return lane._live(db, claim, policy)
+
+
+def recover_lane(host, lane, purpose):
+    if not enabled(host):
+        return lane.recover()
+    require(not isolated(host), "project_cognition_gateway_denied")
+    _, table, key, _, _ = LANES[purpose]
+    with lane.kernel.transaction(write=True) as db:
+        install(db)
+        # Preserve only a saved response; an ACK without a response is ambiguous.
+        # No reissue even when the provider may never have received the request.
+        db.execute(f"""UPDATE {table} SET state='interrupted',ended_at=?
+            WHERE state='claimed' AND NOT EXISTS (
+                SELECT 1 FROM project_cognitive_responses r
+                WHERE r.purpose=? AND r.attempt_id={table}.{key}
+                AND r.receipt IS NOT NULL)""", (int(lane.kernel.clock()), purpose))
+
+
+def claim_or_pending(host, lane, purpose, policy):
+    """Called under the existing short ControlState claim fence."""
+    if enabled(host):
+        require(not isolated(host), "project_cognition_gateway_denied")
+        _, table, key, body, _ = LANES[purpose]
+        with lane.kernel.transaction() as db:
+            rows = db.execute(f"""SELECT t.{body},t.{key} FROM {table} t
+                JOIN project_cognitive_responses r ON r.purpose=? AND r.attempt_id=t.{key}
+                WHERE t.state='claimed' AND r.receipt IS NOT NULL LIMIT 2""",
+                (purpose,)).fetchall()
+        require(len(rows) <= 1, "project_cognition_claim_count")
+        if rows:
+            raw, aid = rows[0]
+            claim = parse_json(raw, max_bytes=2000000)
+            require(canonical(claim) == raw and _attempt(purpose, claim) == aid,
+                    "project_cognition_claim_changed")
+            return claim
+    return lane.claim(policy)
+
+
+def route_allowed(host, purpose, client, params):
+    """The only native persistent callback route. No opaque Gateway client."""
+    from chatgpt_web_adapter import BrowserlessHTTPClient
+    if isolated(host) or not enabled(host) or purpose not in LANES:
+        return False
+    lane = getattr(host, LANES[purpose][0], None)
+    return (lane is not None and type(client) is BrowserlessHTTPClient
+            and client is lane.client and client is not getattr(host, "client", None)
+            and host.config.model == "gpt-6-2-thinking" and host.config.effort == "high"
+            and set(params) == {"conversation", "temporary", "verify_final_text", "on_dispatch_identity"}
+            and params["conversation"] is None and params["temporary"] is False
+            and params["verify_final_text"] is True and callable(params["on_dispatch_identity"]))
+
+
+def _row(db, intent):
+    return db.execute("""SELECT intent,ack,receipt FROM project_cognitive_responses
+        WHERE purpose=? AND attempt_id=?""", (intent.purpose, intent.attempt_id)).fetchone()
+
+
+def _encoded(obj):
+    return record_bytes(asdict(obj))
+
+
+def _insert_identity(db, intent, value):
+    db.execute("INSERT INTO project_cognitive_identities VALUES (?,?,?)",
+               (value, intent.purpose, intent.attempt_id))
+
+
+def _restore_ack(intent, raw):
+    require(type(raw) is bytes and len(raw) <= 4096, "project_cognition_ack_missing")
+    try:
+        ack = DispatchAck(**parse_json(raw.decode("utf-8"), max_bytes=4096))
+        require(_encoded(ack) == raw, "project_cognition_ack_changed")
+        return ack.verify(intent)
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise ValueError("project_cognition_ack_invalid") from exc
+
+
+def _load(db, intent, known):
+    row = _row(db, intent)
+    require(row is not None and row[0] == _encoded(intent) and row[2] is not None,
+            "project_cognition_receipt_unavailable")
+    ack = _restore_ack(intent, row[1])
+    receipt = restore_receipt(intent, ack, row[2], forbidden_ids=known)
+    observed = receipt.observation
+    for value in (observed.conversation_id, observed.user_message_id, observed.assistant_message_id):
+        require(db.execute("SELECT purpose,attempt_id FROM project_cognitive_identities WHERE identity=?",
+                           (value,)).fetchone() == (intent.purpose, intent.attempt_id),
+                "project_cognition_identity_changed")
+    return ack, receipt
+
+
+def _local_result(intent, ack, receipt, known):
+    # Raw bytes are durably saved before decoding; lane-specific parser still
+    # decides schema, and the original Host finish still re-admits settlement.
+    data = decode_receipt(intent, ack, receipt, forbidden_ids=known)
+    return SimpleNamespace(text=canonical(data),
+                           conversation=SimpleNamespace(conversation_id=receipt.observation.conversation_id))
+
+
+def turn(host, lane, claim, generation, purpose):
+    if not enabled(host):
+        return lane.turn(claim)
+    require(not isolated(host), "project_cognition_gateway_denied")
+
+    def send(prompt, *, purpose, client, conversation, temporary, verify_final_text):
+        require(purpose == expected and client is lane.client and conversation is None
+                and temporary is False and verify_final_text is True, "project_cognition_route")
+        wire_prompt = render_prompt(prompt)
+        limit = LANES[purpose][4]
+        intent = bind_intent(attempt_id=_attempt(purpose, claim), purpose=purpose,
+                             generation=generation, snapshot_bytes=canonical(claim).encode("utf-8"),
+                             wire_prompt=wire_prompt, mode="fresh-persistent-high",
+                             max_chars=limit, max_bytes=limit * 4)
+        known = _known(lane)
+
+        def reserve():
+            if host._shutdown.is_set():
+                return None
+            policy = host._mission_policy(generation)
+            with lane.kernel.transaction(write=True) as db:
+                _durability(db)
+                require(_live(db, lane, purpose, claim, policy), "project_cognition_stale")
+                row = _row(db, intent)
+                if row is not None:
+                    # A previous reservation is never a new send permit.
+                    return _load(db, intent, known)
+                db.execute("""INSERT INTO project_cognitive_responses(purpose,attempt_id,intent)
+                    VALUES (?,?,?)""", (purpose, intent.attempt_id, _encoded(intent)))
+                return True
+
+        admitted = host.control.admit(generation, reserve)
+        require(admitted is not None, "project_cognition_stop")
+        if admitted is not True:
+            ack, receipt = admitted
+            return _local_result(intent, ack, receipt, known)
+
+        def acknowledge(prepared):
+            ack = bind_dispatch(intent, prepared, forbidden_ids=known)
+
+            def commit():
+                if host._shutdown.is_set():
+                    return None
+                policy = host._mission_policy(generation)
+                with lane.kernel.transaction(write=True) as db:
+                    _durability(db)
+                    require(_live(db, lane, purpose, claim, policy)
+                            and _row(db, intent) == (_encoded(intent), None, None),
+                            "project_cognition_ack_stale")
+                    require(not db.execute("SELECT 1 FROM project_cognitive_identities WHERE identity=?",
+                                           (ack.parent_message_id,)).fetchone(),
+                            "project_cognition_parent_reused")
+                    _insert_identity(db, intent, ack.user_message_id)
+                    changed = db.execute("""UPDATE project_cognitive_responses SET ack=?
+                        WHERE purpose=? AND attempt_id=? AND ack IS NULL AND receipt IS NULL""",
+                        (_encoded(ack), purpose, intent.attempt_id)).rowcount
+                    require(changed == 1, "project_cognition_ack_conflict")
+                return True
+
+            require(host.control.admit(generation, commit) is True, "project_cognition_stop")
+            return None
+
+        # Actual production route requires the exact BrowserlessHTTPClient,
+        # with canonical verification, not a synthetic Gateway text result.
+        result = host._cwa_send(wire_prompt, purpose=purpose, client=client,
+                                conversation=None, temporary=False, verify_final_text=True,
+                                on_dispatch_identity=acknowledge)
+        r = result.request
+        c = result.conversation
+        require(r.requested_reasoning_effort == "high" and r.conversation_id == c.conversation_id
+                and not r.handoff_recovery_mode and r.has_media is False,
+                "project_cognition_transport_diagnostics")
+        observed = Observation(c.conversation_id, result.submitted_user_message_id, c.message_id,
+                               result.text, r.requested_model, r.sent_model, r.observed_model,
+                               r.sent_reasoning_effort, r.observed_reasoning_effort,
+                               r.temporary, r.is_continuation, c.finish_reason, "canonical-final")
+        with lane.kernel.transaction(write=True) as db:
+            _durability(db)
+            row = _row(db, intent)
+            require(_source(db, purpose, claim) and row is not None
+                    and row[0] == _encoded(intent) and row[2] is None, "project_cognition_receipt_stale")
+            ack = _restore_ack(intent, row[1])
+            require(r.parent_message_id == ack.parent_message_id
+                    and db.execute("SELECT purpose,attempt_id FROM project_cognitive_identities WHERE identity=?",
+                                   (ack.user_message_id,)).fetchone() == (purpose, intent.attempt_id),
+                    "project_cognition_response_edge")
+            receipt = capture_receipt(intent, ack, observed, forbidden_ids=known)
+            # Guard against reuse of any previously settled project chat,
+            # including ones from the older non-durable contract.
+            for _, table, _, _, _ in LANES.values():
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                    require(not db.execute(f"SELECT 1 FROM {table} WHERE conversation_id=?",
+                                           (observed.conversation_id,)).fetchone(),
+                            "project_cognition_conversation_reused")
+            _insert_identity(db, intent, observed.conversation_id)
+            _insert_identity(db, intent, observed.assistant_message_id)
+            changed = db.execute("""UPDATE project_cognitive_responses SET receipt=?
+                WHERE purpose=? AND attempt_id=? AND receipt IS NULL""",
+                (encode_receipt(intent, ack, receipt, forbidden_ids=known), purpose, intent.attempt_id)).rowcount
+            require(changed == 1, "project_cognition_receipt_conflict")
+        # Independently reload the committed bytes, not the in-memory response.
+        with lane.kernel.transaction() as db:
+            ack, receipt = _load(db, intent, known)
+        return _local_result(intent, ack, receipt, known)
+
+    expected = purpose
+    return lane.turn(claim, send=send)

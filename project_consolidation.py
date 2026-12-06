@@ -184,8 +184,9 @@ class Consolidation:
             db.execute("UPDATE project_consolidation_attempts SET state='interrupted',ended_at=? WHERE state='claimed'",
                 (int(self.kernel.clock()),))
 
-    def turn(self,c):
-        result=self.send(prompt(c),purpose="project.knowledge",client=self.client,
+    def turn(self,c,*,send=None):
+        sender=self.send if send is None else send
+        result=sender(prompt(c),purpose="project.knowledge",client=self.client,
             conversation=None,temporary=False,verify_final_text=True)
         return parse(getattr(result,"text",None),c),response_conversation_id(result)
 
