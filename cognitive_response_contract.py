@@ -119,7 +119,9 @@ class DispatchAck:
         require(type(self.temporary) is bool and self.temporary == (intent.mode == 'temporary-instant'),
                 'cognitive_ack_mode')
         require(identity(self.parent_message_id) and identity(self.user_message_id)
-                and self.parent_message_id != self.user_message_id, 'cognitive_ack_identity')
+                and self.parent_message_id != self.user_message_id
+                and intent.bound_conversation_id not in (self.parent_message_id, self.user_message_id),
+                'cognitive_ack_identity')
         return self
 
     @property
