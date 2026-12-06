@@ -53,7 +53,12 @@ def _secret(filename,roots):
 
 def factory_from_env(env,config):
     mode=env.get("GATEWAY_MODE","off").strip().lower()
+    personality_ack=env.get("GATEWAY_TRUSTED_PERSONALITY_ACK","off").strip().lower()
+    if personality_ack not in ("off","on"):
+        raise ValueError("gateway_personality_ack_invalid")
     if mode=="off":
+        if personality_ack=="on":
+            raise ValueError("gateway_personality_requires_cwa_gateway")
         return None
     if mode!="experimental":
         raise ValueError("gateway_mode_invalid")
@@ -72,6 +77,14 @@ def factory_from_env(env,config):
     github_file=env.get("GATEWAY_GITHUB_TOKEN_FILE","")
     if not github_file:
         raise ValueError("gateway_provider_configuration")
+    if personality_ack=="on":
+        if (provider!="cwa" or getattr(config,"model",None)!="gpt-6-2-thinking"
+                or getattr(config,"effort",None)!="high"):
+            raise ValueError("gateway_personality_requires_cwa_high")
+        from cognitive_response_contract import identity
+        owners=frozenset(getattr(config,"allowed_user_ids",())) & frozenset(getattr(config,"mission_allowed_user_ids",()))
+        if not owners or not identity(getattr(config,"conversation_id",None)):
+            raise ValueError("gateway_personality_requires_owner_and_chat")
     if provider == "cwa":
         if model or model_file:
             raise ValueError("gateway_cwa_uses_fixed_profiles_no_model_key")
@@ -95,6 +108,7 @@ def factory_from_env(env,config):
         roots=[Path(path).resolve() for path in host.work_projects.values()]
         roots.append(Path(__file__).resolve().parent)
         git_path,token=_secret(github_file,roots)
+        personality=None
         if provider == "cwa":
             from gateway_cwa import GatewayCwaTransport, BrowserlessHTTPClient
             from agent_relay import ensure_auth_file
@@ -111,6 +125,11 @@ def factory_from_env(env,config):
             proposer=GatewayCwaTransport(BrowserlessHTTPClient(auth_file=str(auth_path)),
                 host.events,host.control,forbidden=forbidden,
                 shutting_down=host._shutdown.is_set)
+            if personality_ack=="on":
+                from gateway_personality import TrustedPersonality
+                personality=TrustedPersonality(BrowserlessHTTPClient(auth_file=str(auth_path)),
+                    conversation_id=config.conversation_id,owners=owners,chat_id=config.chat_id,
+                    permitted=host._run_permitted)
         else:
             model_path,key=_secret(model_file,roots)
             if model_path==git_path or key==token:
@@ -124,5 +143,5 @@ def factory_from_env(env,config):
         bridge=MissionGateway(host.missions,ledger,local_guard=lambda db,origin,policy,now:
             allowed_in_transaction(db,getattr(host,"project_shared_direction",None),origin,policy,now),
             remote_guard=remote.refresh)
-        return GatewayRuntime(bridge,DeveloperLoop(bridge),adapter,proposer,selected)
+        return GatewayRuntime(bridge,DeveloperLoop(bridge),adapter,proposer,selected,personality=personality)
     return build
