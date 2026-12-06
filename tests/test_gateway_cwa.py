@@ -165,3 +165,66 @@ class ProtectedCwaTests(TestCase):
         for key in ("GATEWAY_MODEL", "GATEWAY_MODEL_KEY_FILE"):
             with self.assertRaises(ValueError):
                 factory_from_env({**env, key:"legacy"}, cfg)
+
+
+    def test_protected_negotiation_recovers_saved_claim_without_second_send(self):
+        from agent_relay import AgentRelay
+        from collaboration_commitment_negotiation import run_turn
+        from gateway_cognition import protected_temporary_decisions
+        from gateway_isolation import DisabledCWA
+        from gateway_runtime import GatewayRuntime
+        import test_collaboration_commitment_negotiation as fixtures
+
+        f = fixtures.NegotiationTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        transport = GatewayCwaTransport(self.client, self.journal, f.control)
+        gateway = GatewayCognition(transport)
+        runtime = object.__new__(GatewayRuntime)
+        runtime.propose = transport
+        disabled = DisabledCWA()
+        h = SimpleNamespace(config=SimpleNamespace(cwa_decision_mode="legacy"),
+                            _gateway_cwa_blocked=True, _gateway_cognition=gateway,
+                            _gateway_runtime=runtime, _collaboration_cwa_client=disabled)
+        raw = "<escape>" + json.dumps(f.offer()) + "</escape>"
+
+        def fake(client, prompt, **kw):
+            self.assertIs(client, self.client)
+            self.calls.append(kw)
+            self.assertEqual(kw["model"], "gpt-6-2")
+            self.assertIs(kw["temporary"], True)
+            self.assertIsNone(kw["conversation"])
+            self.assertIsNone(kw["reasoning_effort"])
+            kw["on_dispatch_identity"](dict(conversation_id=None,
+                parent_message_id="root", user_message_id="user", temporary=True))
+            kw["on_token"](raw)
+            kw["on_event"](dict(type="raw_sse_done"))
+            return SimpleNamespace(text=raw, submitted_user_message_id="user",
+                request=SimpleNamespace(requested_model="gpt-6-2", sent_model="gpt-6-2",
+                    observed_model="gpt-6-2", requested_reasoning_effort=None,
+                    sent_reasoning_effort=None, observed_reasoning_effort=None,
+                    conversation_id="temp", parent_message_id="root", temporary=True,
+                    is_continuation=False, has_media=False, handoff_recovery_mode=None),
+                conversation=SimpleNamespace(conversation_id="temp",
+                    message_id="assistant", finish_reason="stop"))
+
+        def turn(n):
+            return run_turn(n, f.control, disabled,
+                lambda prompt, **kw: AgentRelay._cwa_send(h, prompt, **kw),
+                generation=f.gen, owners=f.owners, permitted=f.permitted,
+                temporary_decisions=protected_temporary_decisions(h))
+
+        self.assertTrue(protected_temporary_decisions(h))
+        with patch.object(BrowserlessHTTPClient, "send", fake), patch.object(f.a, "finish", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                turn(f.a)
+        with closing(f.a.ledger.connect()) as db:
+            self.assertEqual(db.execute("SELECT raw FROM dynamic_cwa_responses").fetchone(), (raw.encode(),))
+        reopened = f.node("ragna")
+        with patch.object(BrowserlessHTTPClient, "send") as send:
+            self.assertTrue(turn(reopened))
+            send.assert_not_called()
+        self.assertEqual(len(self.calls), 1)
+        self.assertIsNotNone(f.reserve(reopened))
+        self.assertIsNone(f.reserve(reopened))
+        self.assertEqual(self.rows(), [])  # exactly one owning receipt journal
