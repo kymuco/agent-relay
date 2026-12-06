@@ -20,6 +20,9 @@ class RemoteGoalTests(TestCase):
         self.f=f
         self.m=f.m
         self.cp=f.derive()
+        self.m["integration"]={**(self.m.get("integration") or {}),
+            "base_ref":"refs/heads/main","initial_base_sha":f.b.grant.base_sha,
+            "base_tree":f.b.base_tree}
         self.assertIsNotNone(self.cp)
         s=self.cp["source_request"]
         source=dict(schema_version=1,request_sha256=digest(s),commit_sha=f.final,
@@ -64,11 +67,15 @@ class RemoteGoalTests(TestCase):
         c=self.contract()
         self.assertEqual(c["manifest_sha256"],"d"*64)
         self.assertEqual(c["remote_basis"]["acquisition_manifest_sha256"],"b"*64)
-        self.assertEqual(c["remote_evidence_ids"],["RF01","RQ01","RV01"])
+        self.assertEqual(c["remote_evidence_ids"],["RF01","RQ01","RV01","RG01"])
         by_id={e["evidence_id"]:e for e in c["evidence"]}
         self.assertEqual(by_id["RF01"]["facts"]["content"],self.f.raw.decode())
         self.assertEqual(by_id["RQ01"]["facts"]["allowed_paths"],["a.py"])
         self.assertFalse(by_id["RV01"]["facts"]["structured_test_results"])
+        self.assertEqual(by_id["RG01"]["facts"]["verified_complete_parents"],[self.f.b.grant.base_sha])
+        self.assertFalse(by_id["RG01"]["facts"]["merge_authorized"])
+        self.assertFalse(by_id["RG01"]["facts"]["current_base_ref_observed"])
+        self.assertFalse(by_id["RG01"]["facts"]["external_activity_excluded"])
         self.assertFalse(c["formal_finish_authorized"])
         self.assertFalse(c["execution_authorized"])
         self.assertNotIn("remote_basis",self.base)
@@ -254,7 +261,7 @@ class RemoteGoalTests(TestCase):
                 text=self.response(c,["RF01","RQ01"]),permitted=True))
             with closing(store.journal._connect()) as db:
                 m=current(db,None)
-                m["integration"]={"base_tree":"c"*40}
+                m["integration"]={**self.m["integration"],"base_tree":"c"*40}
                 args=dict(owner=m["owner_user_id"],mode="automatic",idle=True,now=now,projects=self.projects)
                 p=preview(db,m,self.policy,**args)
                 self.assertIsNotNone(p)
@@ -295,3 +302,65 @@ class RemoteGoalTests(TestCase):
             self.assertEqual(adapter.completion_head(ident,permitted=lambda:True),"f"*40)
             states=iter([True,False])
             self.assertIsNone(adapter.completion_head(ident,permitted=lambda:next(states)))
+
+    def test_cr072_exact_v1_partial_reassessment_one_new_debit(self):
+        from contextlib import closing
+        from mission_remote_goal import candidate as original_candidate
+        from mission_remote_goal_state import read,summary,_read_attempt
+        store,lane,baseline,current=self.lane_fixture()
+        v1=read_contract(None,self.m,version=1)
+        v2=self.contract()
+        self.assertNotEqual(v1["contract_sha256"],v2["contract_sha256"])
+        with patch.object(store,"_with_cognition",side_effect=current):
+            with patch("mission_remote_goal_state.candidate",
+                       side_effect=lambda *a,**kw:original_candidate(*a,**{**kw,"version":1})):
+                first=lane.claim(self.policy,self.projects)
+            self.assertTrue(lane.finish(first,self.policy,self.projects,
+                text=self.response(v1,["RF01"],"partial"),permitted=True))
+            second=lane.claim(self.policy,self.projects)
+            self.assertIsNotNone(second)
+            self.assertEqual(second["used_decisions_before"],first["used_decisions_before"]+1)
+            self.assertEqual(second["contract_sha256"],v2["contract_sha256"])
+            self.assertIsNone(lane.claim(self.policy,self.projects))
+            self.assertTrue(lane.finish(second,self.policy,self.projects,
+                text=self.response(v2,["RG01"],"partial"),permitted=True))
+            self.assertIsNone(lane.claim(self.policy,self.projects))
+        with closing(store.journal._connect()) as db:
+            prior=_read_attempt(db,self.m["mission_id"],history=True)
+            self.assertEqual(prior["request"],first)
+            self.assertEqual(prior["evaluation"]["criteria"][0]["status"],"partial")
+            self.assertEqual(read(db,self.m["mission_id"])["request"],second)
+            self.assertEqual(summary(db,self.m["mission_id"])["decision_debits"],2)
+        self.assertEqual(store.latest(self.policy)["used_decisions"],baseline+2)
+
+    def test_cr072_v2_partial_not_retried(self):
+        store,lane,_,current=self.lane_fixture()
+        c=self.contract()
+        with patch.object(store,"_with_cognition",side_effect=current):
+            req=lane.claim(self.policy,self.projects)
+            self.assertTrue(lane.finish(req,self.policy,self.projects,
+                text=self.response(c,["RG01"],"partial"),permitted=True))
+            self.assertIsNone(lane.claim(self.policy,self.projects))
+
+    def test_cr072_base_ref_must_still_match_pinned_commit(self):
+        from github_gateway_read import GitHubReadAdapter,COMPLETION_SCOPE
+        adapter=GitHubReadAdapter("x"*32)
+        ident=dict(repository="owner/repo",branch="agentrelay/bot-5/fixture",
+            head_sha="a"*40,remote_goal=dict(repository_id=55,base_sha="b"*40,
+            base_tree="c"*40,head_tree="d"*40,base_ref="refs/heads/main"))
+        def commit(sha,tree):
+            return {"__typename":"Commit","oid":sha,"tree":{"oid":tree}}
+        repo=dict(databaseId=55,nameWithOwner="owner/repo",id="R_fixture",
+            defaultBranchRef={"name":"main"},base=commit("b"*40,"c"*40),
+            ref=dict(id="REF_fixture",name=ident["branch"],prefix="refs/heads/",
+                     target=commit("a"*40,"d"*40)),
+            pinnedRef=dict(id="REF_main",name="main",prefix="refs/heads/",
+                           target=commit("b"*40,"c"*40)))
+        with patch.object(adapter,"_query",return_value={"repository":repo}) as query:
+            self.assertEqual(adapter.completion_head(ident,permitted=lambda:True),"a"*40)
+            self.assertEqual(query.call_args.args[0],COMPLETION_SCOPE)
+            self.assertEqual(query.call_args.args[1]["baseRef"],"refs/heads/main")
+            repo["pinnedRef"]["target"]=commit("f"*40,"c"*40)
+            self.assertIsNone(adapter.completion_head(ident,permitted=lambda:True))
+            repo.pop("pinnedRef")
+            self.assertIsNone(adapter.completion_head(ident,permitted=lambda:True))
