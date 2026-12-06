@@ -32,7 +32,14 @@ class RoutedResult:
 
 
 class GatewayRuntime:
-    def __init__(self,bridge,loop,adapter,propose,projects):
+    def __init__(self,bridge,loop,adapter,propose,projects,*,personality=None):
+        if personality is not None:
+            from gateway_personality import TrustedPersonality
+            from gateway_cwa import GatewayCwaTransport
+            if (type(personality) is not TrustedPersonality or type(propose) is not GatewayCwaTransport
+                    or personality._client is propose._client):
+                raise ValueError("gateway_personality_route_denied")
+        self.personality=personality
         if loop.bridge is not bridge or not callable(propose) or not projects:
             raise ValueError("gateway_runtime_configuration")
         selected={}
