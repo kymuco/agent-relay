@@ -166,3 +166,53 @@ and automatic blocked-result settlement. It must demonstrate successive
 independent tasks before any live claim of continuous execution. No
 automatic merge, dependency composition, permanent authority, or
 multiple Developer slots yet.
+
+
+## PA-01d — explicit Host activation and consecutive tasks
+
+The experimental protected profile can now enable the agency lane via
+`GATEWAY_AGENCY_ACK=on` (default off). It requires
+`PROJECT_AGENCY=on`, `PROJECT_AGENCY_RUNTIME=on` and
+`PROJECT_AGENCY_SETTLEMENT=on`, in addition to their existing kernel,
+intent, planning, knowledge and fence prerequisites. No existing grant
+is automatically converted. The Host projects exact repository IDs only
+when its protected route, cognition, CI and artifact capabilities match.
+
+One new owner-only bootstrap command:
+`/project@BOT agency-gateway-run OBJECTIVE_ID MINUTES PLANS MISSIONS SCOPE_SHA256`.
+This explicitly binds a new bounded allowance to the registered project
+scope. The command does not directly start a worker. The existing
+scheduler selects eligible tasks on subsequent ticks. PA-02/03 will
+replace the finite activity allowance and routine command interaction;
+this bootstrap command is only an initial acceptance interface.
+
+The worker obtains the exact current root ref/commit/tree through the
+trusted Gateway adapter before pinning the base. The mutation gate reads
+the root afresh before each submission. No fallback to local or opaque
+developer execution. Existing remote evidence and formal completion
+consume the result, project it into the graph atomically and return the
+slot to ActivityRuntime. Conclusive blocked completion, failed remote
+assessment and other explicit terminal conditions can release the slot
+without task acceptance, new permission, replay or refund. Uncertain
+observations are never treated as success; ambiguous readiness waits
+for its existing deadline.
+
+Controlled sequential lifecycle regression: two independent tasks
+with distinct exact paths, one parent allowance, two distinct mission
+IDs/branches, two accepted results, and no extra owner input between
+the tasks. Also test that a blocked completion can release the slot to
+the next task without accepting the first.
+
+Live acceptance still requires a clean, CI-green baseline containing
+two independent changes that each pass the pinned CI separately. Do
+not reuse the old red-base addition fixture for a second unrelated
+branch; that would test the wrong hypothesis. Start one Host with
+explicit owner consent and no preexisting active mission. Use
+`gateway-scope`, a graph containing two scoped dependency-free tasks,
+then one `agency-gateway-run` allowance (zero planning calls for the
+controlled execution acceptance, two mission admissions). Inspect both
+independently verified Git branches, exact CI and task acceptance;
+do not merge either automatically. No actual live experiment is
+claimed by the controlled tests. The current scope and bounded grant
+are not permanent authority, and accepted isolated branches are not
+composed changes in the base.
