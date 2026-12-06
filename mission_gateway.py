@@ -27,12 +27,13 @@ class MissionBinding:
 
 
 class MissionGateway:
-    def __init__(self,store,ledger,*,local_guard=None,remote_guard=None):
+    def __init__(self,store,ledger,*,local_guard=None,remote_guard=None,agency_enabled=False):
         if store.journal is not ledger.journal:
             raise ValueError("gateway_journal_mismatch")
         self.store,self.ledger=store,ledger
         self.local_guard=local_guard
         self.remote_guard=remote_guard
+        self.agency_enabled=agency_enabled is True
         with closing(store.journal._connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
             store.journal._check_identity(db)
@@ -60,23 +61,33 @@ class MissionGateway:
                 or m.get("base_required") is not True or m.get("integration_branch")!=row[1]
                 or m.get("mission_id")!=mid or m.get("agent_id")!=self.store.journal.agent_id
                 or m.get("max_tasks")!=1 or m.get("max_worker_turns")!=1
-                or m.get("agency_origin") is not None
-                or not valid_origin(origin) or origin.get("revision") is not None
-                or not origin.get("paths") or not m["created_at"]<=row[6]<=now<m["expires_at"]
+                or not m["created_at"]<=row[6]<=now<m["expires_at"]
                 or not matches(row[4],SHA_RE) or not matches(row[5],SHA_RE)):
             return None
         # The production guard checks the project-side consent inside this
         # exact EventJournal transaction. It must not read the dynamic DB.
-        if self.local_guard is not None and (
-                not origin.get("dynamic") or self.local_guard(db,origin,policy,now) is not True):
-            return None
+        if m.get("agency_origin") is not None:
+            from project_gateway_scope import live_child
+            c=live_child(db,m,policy,now) if self.agency_enabled else None
+            if (c is None or c["repository_id"]!=repository_id
+                    or c["base"]!={"ref":row[3],"sha":row[4]} or c["base_tree"]!=row[5]):
+                return None
+            paths=c["paths"]
+        else:
+            if (not valid_origin(origin) or origin.get("revision") is not None
+                    or not origin.get("paths")):
+                return None
+            if self.local_guard is not None and (
+                    not origin.get("dynamic") or self.local_guard(db,origin,policy,now) is not True):
+                return None
+            paths=origin["paths"]
         # Only the original grant, never an effective renewed lifetime.
         if db.execute("SELECT 1 FROM mission_renewals WHERE mission_id=?",(mid,)).fetchone():
             return None
         source=manifest_digest(dict(mission=m,work_id=wid,proposal_sha256=row[2],
             base_ref=row[3],base_sha=row[4],base_tree=row[5],pinned_at=row[6]))
         g=Grant(mid,source,m["agent_id"],m["owner_user_id"],m["chat_id"],m["generation"],
-            m["repository"],repository_id,row[1],row[4],tuple(origin["paths"]),
+            m["repository"],repository_id,row[1],row[4],tuple(paths),
             ("read_file","create_branch","commit_files"),m["created_at"],m["expires_at"],MAX_OPERATIONS)
         return MissionBinding(mid,wid,g,row[5]) if g.valid() else None
 
@@ -162,6 +173,54 @@ class MissionGateway:
             and s.ref_node_id==result["ref_node_id"]
             and s.expected_head==binding.grant.base_sha)
 
+    def _agency_origin(self,binding):
+        with closing(self.store.journal._connect()) as db:
+            self.store.journal._check_identity(db)
+            row=db.execute("SELECT grant_body FROM missions WHERE mission_id=?",
+                           (binding.mission_id,)).fetchone()
+            return json.loads(row[0]).get("agency_origin") if row else None
+
+    def _agency_root_gate(self,binding,adapter,policy_reader):
+        """Fresh Git ref observation outside control and journal write locks."""
+        from project_gateway_scope import live_child
+        from github_gateway_read import node_id
+        import time
+        start=time.monotonic()
+        g=binding.grant
+        def current():
+            if (not self.agency_enabled or not self.ledger.control.permits(g.generation)
+                    or not 0<=time.monotonic()-start<=30):
+                return None
+            policy=policy_reader()
+            with closing(self.store.journal._connect()) as db:
+                self.store.journal._check_identity(db)
+                row=db.execute("SELECT grant_body FROM missions WHERE mission_id=? AND status='active'",
+                               (binding.mission_id,)).fetchone()
+                if not row:
+                    return None
+                m=json.loads(row[0])
+                c=live_child(db,m,policy,int(self.store.clock()))
+                if (c is None or c["repository_id"]!=g.repository_id
+                        or c["base"]["sha"]!=g.base_sha or c["base_tree"]!=binding.base_tree
+                        or tuple(c["paths"])!=g.paths):
+                    return None
+                return c
+        c=current()
+        if c is None:
+            return None
+        def permitted():
+            return current()==c
+        obs=adapter.project_root(g.repository,g.repository_id,c["base"],c["base_tree"],
+                                 permitted=permitted)
+        if (not isinstance(obs,dict) or obs.get("repository")!=g.repository
+                or obs.get("repository_id")!=g.repository_id or obs.get("base")!=c["base"]
+                or obs.get("base_tree")!=c["base_tree"] or obs.get("root_observed") is not True
+                or obs.get("execution_authorized") is not False
+                or not node_id(obs.get("repository_node_id")) or not node_id(obs.get("ref_node_id"))
+                or not permitted()):
+            return None
+        return permitted
+
     def run(self,binding,raw,policy,adapter,*,enabled=False,policy_reader=None):
         """One Host-selected operation, with fresh local policy per gate.
 
@@ -175,7 +234,10 @@ class MissionGateway:
             req=parse_request(raw)
         except RequestRejected:
             return None
-        if self.local_guard is not None and not callable(policy_reader):
+        agency=self._agency_origin(binding) is not None
+        if (agency or self.local_guard is not None) and not callable(policy_reader):
+            return None
+        if agency and not self.agency_enabled:
             return None
         def reader():
             current=policy_reader() if policy_reader is not None else policy
@@ -184,6 +246,6 @@ class MissionGateway:
                 return None
             return lambda db,grant:self._facts(db,binding,grant,current,req)
         return GatewayRunner(self.ledger,adapter,None,refresh_facts=reader,
-            remote_gate=(lambda:self.remote_guard(binding,policy_reader))
-                if self.remote_guard is not None else None,
+            remote_gate=(lambda:self._agency_root_gate(binding,adapter,policy_reader)) if agency else
+                ((lambda:self.remote_guard(binding,policy_reader)) if self.remote_guard is not None else None),
             submission_guard=lambda db,s:self._submission_guard(db,binding,s)).run(binding.grant,raw)
