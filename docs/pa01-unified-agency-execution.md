@@ -77,3 +77,49 @@ recompute the candidate transactionally. No new scheduler or worker.
 PA-01a is a preparatory seam, not a live continuous-execution milestone.
 Existing expiry and single-slot behavior remain unchanged. Full CI and
 live acceptance are separate from controlled journal fixtures.
+
+
+## PA-01b — atomic remote child admission (internal contract)
+
+The existing allowance ledger supports an explicit new
+`project.gateway-standing-authority.v1` type, referencing the immutable
+project scope digest and the distinct `mission.create_gateway_isolated`
+effect. It must be created with continuous activity enabled, a nonzero
+mission allowance and a current trusted `agency_gateway_projects`
+projection of exact (alias, repository, numeric repository ID) tuples.
+Old authority records are never widened; an absent capability cannot
+be inferred from a configured ordinary local test project.
+
+The existing OpportunityDiscovery and ActivityRuntime now accept this
+typed remote parent in controlled fixtures. Only ready, dependency-free
+tasks with exact paths within the recorded project scope qualify. The
+same immediate transaction reserves the existing debit, creates the
+ordinary immutable MissionStore grant and binds the exact task. The
+child carries the scope digest, repository ID, base ref/SHA/tree and
+exact task paths in `agency_origin.gateway_contract`. Creation and
+local refresh revalidate parent/debit, scope receipt, task, route and
+generation; revocation, pause and task fences remain in effect.
+The existing base pin refuses any different root for this child.
+
+`GitHubReadAdapter.project_root` independently checks the numeric
+repository identity, pinned commit/tree and current root ref via the
+fixed read-only SCOPE query. It checks the permission callback before
+and after the query and returns a non-authorizing observation. No
+remote ref lock or guarantee about concurrent external actions.
+
+**Activation fence:** the production Host does not populate
+`agency_gateway_projects` in PA-01b. No new owner command exposes this
+parent type, no protected model dispatch is enabled for these children
+and MissionGateway still rejects agency-origin missions. The legacy
+worker invocation explicitly denies the remote child even in fixture
+policies. This is a completed local admission seam, not working live
+remote execution. PA-01c must connect fresh root observation,
+Gateway binding and remote settlement before enabling the route.
+No test fixtures are live repository observations.
+
+Tests: test_project_gateway_scope.py and
+test_project_gateway_admission.py cover journal scope/replay, scoped
+authority, exact child creation, one debit, rollback, stale path and
+route, revoke, pin mismatch, legacy/unfinished Gateway worker denial
+and the independent fixed-query observation. Existing bounded
+deadlines and one native mission slot remain until later PA stages.
