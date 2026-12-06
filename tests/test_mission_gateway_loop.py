@@ -250,3 +250,76 @@ class DeveloperLoopTests(TestCase):
         r=self.run_loop(lambda _:'{"action":"commit_files","edits":[{"path":"a.py","mode":"create","text":"x"}]}')
         self.assertEqual(r.state,"blocked")
         self.assertEqual(self.f.ledger.status(self.b.mission_id)[0]["state"],"not_submitted")
+
+
+    def _protected_transport(self):
+        from gateway_cwa import GatewayCwaTransport, BrowserlessHTTPClient
+        client=object.__new__(BrowserlessHTTPClient)
+        return GatewayCwaTransport(client,self.f.store.journal,self.f.host.control),client
+
+    def _protected_send(self, replies, calls, *, before_ack=lambda:None):
+        from types import SimpleNamespace
+        from uuid import uuid4
+        def send(client,prompt,**kw):
+            calls.append(prompt)
+            self.assertEqual((kw["model"],kw["reasoning_effort"],kw["temporary"],kw["conversation"]),
+                             ("gpt-6-2-thinking","high",True,None))
+            parent,user,cid,aid=(uuid4().hex for _ in range(4))
+            before_ack()
+            kw["on_dispatch_identity"](dict(conversation_id=None,parent_message_id=parent,
+                user_message_id=user,temporary=True))
+            raw=next(replies)
+            kw["on_token"](raw)
+            kw["on_event"](dict(type="raw_sse_done"))
+            return SimpleNamespace(text=raw,submitted_user_message_id=user,
+                request=SimpleNamespace(requested_model="gpt-6-2-thinking",sent_model="gpt-6-2-thinking",
+                    observed_model="gpt-6-2-thinking",requested_reasoning_effort="high",
+                    sent_reasoning_effort="extended",observed_reasoning_effort="extended",
+                    temporary=True,is_continuation=False,conversation_id=cid,parent_message_id=parent,
+                    has_media=False,handoff_recovery_mode=None),
+                conversation=SimpleNamespace(conversation_id=cid,message_id=aid,finish_reason="stop"))
+        return send
+
+    def test_protected_cwa_binds_each_paid_developer_step(self):
+        from unittest.mock import patch
+        from gateway_cwa import BrowserlessHTTPClient
+        from cognitive_response_contract import canonical,sha
+        transport,client=self._protected_transport()
+        replies=iter(('{"action":"read_file","path":"a.py"}',
+                      '<escape>{"action":"commit_files","edits":[{"path":"a.py","mode":"replace","text":"new"}]}</escape>'))
+        calls=[]
+        with patch.object(BrowserlessHTTPClient,"send",self._protected_send(replies,calls)):
+            result=self.run_loop(transport)
+            self.assertIsNone(self.run_loop(transport))
+            # Same binding/step cannot reserve a second transport attempt.
+            with self.assertRaises(ValueError):
+                transport.developer_turn("different prompt",binding=self.b,step=1,live=lambda:True)
+        self.assertEqual((result.state,result.proposals),("commit_observed",2))
+        self.assertEqual(len(calls),2)
+        self.assertEqual([x.operation for x in self.calls],["read_file","create_branch","commit_files"])
+        with closing(self.f.store.journal._connect()) as db:
+            rows=db.execute("SELECT id,intent,receipt FROM gateway_cwa_turns ORDER BY rowid").fetchall()
+        self.assertEqual(len(rows),2)
+        for step,(tid,intent,receipt) in enumerate(rows,1):
+            basis=sha(canonical(dict(binding=asdict(self.b),step=step)))
+            self.assertEqual(tid,"developer-"+basis)
+            self.assertEqual(json.loads(intent)["snapshot_sha256"],basis)
+            self.assertEqual(json.loads(intent)["generation"],self.b.grant.generation)
+            self.assertIsNotNone(receipt)
+
+    def test_protected_cwa_stop_resume_during_preparation_denies_ack(self):
+        from unittest.mock import patch
+        from gateway_cwa import BrowserlessHTTPClient
+        transport,client=self._protected_transport()
+        calls=[]
+        def revoke():
+            self.f.host.control.stop()
+            self.f.host.control.resume()
+        with patch.object(BrowserlessHTTPClient,"send",self._protected_send(
+                iter(('{"action":"read_file","path":"a.py"}',)),calls,before_ack=revoke)):
+            result=self.run_loop(transport)
+        self.assertEqual((result.state,result.proposals),("blocked",1))
+        self.assertEqual(len(calls),1)
+        self.assertEqual(self.calls,[])
+        with closing(self.f.store.journal._connect()) as db:
+            self.assertEqual(db.execute("SELECT ack,receipt FROM gateway_cwa_turns").fetchone(),(None,None))
