@@ -325,10 +325,15 @@ def pending(neg, *, decode, objective_id=None):
         return dict(id=row[0],objective_id=row[1],trigger=row[2],snapshot=decode(row[3]))
 
 
-def load_pending(neg, claim, prompt, *, encode, forbidden_ids=()):
+def load_pending(neg, claim, prompt, *, encode, forbidden_ids=(), legacy_prompt=None):
     with closing(neg.ledger.connect()) as db:
         raw = _claim_row(db, claim, encode)
-        receipt = _read(db, claim['id']).verify(turn_id=claim['id'], snapshot_bytes=raw, prompt=prompt)
+        receipt = _read(db, claim['id'])
+        # Compatibility is exact digest selection for local interpretation only.
+        # Never resend or bypass snapshot/raw/identity verification on mismatch.
+        if legacy_prompt is not None and receipt.prompt_sha256 == sha(render_prompt(legacy_prompt)):
+            prompt = legacy_prompt
+        receipt.verify(turn_id=claim['id'], snapshot_bytes=raw, prompt=prompt)
         require(receipt.conversation_id not in forbidden_ids and not neg._identity_used(
             db, receipt.conversation_id, turn_id=claim['id']), 'cwa_receipt_duplicate_chat')
         return receipt
