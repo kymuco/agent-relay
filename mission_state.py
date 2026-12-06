@@ -2552,12 +2552,17 @@ class MissionStore:
                 self._queue_format_recovery(db,mission,"review",event_id,reason)
             return changed
 
-    def recover_reviews(self, *, enabled: bool):
+    def recover_reviews(self, *, enabled: bool, durable=False):
         with closing(self.journal._connect()) as db, db:
             self.journal._check_identity(db)
             now = int(self.clock())
-            db.execute("""UPDATE mission_reviews SET state='interrupted',ended_at=?,
-                       reason='restart_after_claim' WHERE state='claimed'""",(now,))
+            if durable:
+                from mission_cognitive_runtime import preserve_pending
+                db.execute("BEGIN IMMEDIATE")
+                preserve_pending(db,"mission.review",enabled=enabled,now=now)
+            else:
+                db.execute("""UPDATE mission_reviews SET state='interrupted',ended_at=?,
+                           reason='restart_after_claim' WHERE state='claimed'""",(now,))
             if not enabled:
                 db.execute("""UPDATE mission_reviews SET state='discarded',ended_at=?,
                            reason='cognition_disabled' WHERE state='ready'""",(now,))
@@ -2799,14 +2804,18 @@ class MissionStore:
                            (mission["mission_id"], json.dumps(result, sort_keys=True, ensure_ascii=False)))
             return result
 
-    def recover_cognition(self, *, enabled: bool):
+    def recover_cognition(self, *, enabled: bool, durable=False):
         """Only call at exclusive Host startup. Never replay a reserved turn."""
         with closing(self.journal._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             self.journal._check_identity(db)
             now = int(self.clock())
-            db.execute("""UPDATE mission_cognition SET state='interrupted',
-                          ended_at=?, reason='restart_after_claim' WHERE state='claimed'""", (now,))
+            if durable:
+                from mission_cognitive_runtime import preserve_pending
+                preserve_pending(db,"mission.observe",enabled=enabled,now=now)
+            else:
+                db.execute("""UPDATE mission_cognition SET state='interrupted',
+                              ended_at=?, reason='restart_after_claim' WHERE state='claimed'""", (now,))
             if not enabled:
                 db.execute("""UPDATE mission_cognition SET state='discarded',
                               ended_at=?, reason='cognition_disabled' WHERE state='ready'""", (now,))
