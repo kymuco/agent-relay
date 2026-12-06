@@ -1,14 +1,16 @@
-"""SEC-02e2b1: tool-free cognition for admitted native/dynamic turns.
+"""Proposal-only cognition for admitted native/dynamic turns.
 
-Only the fixed ProposalTransport is accepted. No arbitrary CWA client,
-provider conversation, remote tool or model-selected endpoint is reachable.
+Fixed transports only: legacy stateless API or fresh temporary CWA.
+Temporary chat plugin isolation is a deployment assumption, not provider
+attestation. Persistent CWA routes stay outside this protected profile.
 Existing Host callers still own claims, budgets, parsing and settlement.
 """
 from dataclasses import dataclass
 import json
 import re
 from uuid import uuid4
-from gateway_model import ProposalTransport
+from gateway_model import is_proposal_transport
+from gateway_cwa import GatewayCwaTransport
 
 DYNAMIC_PURPOSES=frozenset({
     "collaboration.dynamic_negotiation",
@@ -40,11 +42,13 @@ class TextResult:
 
 class GatewayCognition:
     def __init__(self,transport):
-        if type(transport) is not ProposalTransport:
+        if not is_proposal_transport(transport):
             raise ValueError("gateway_cognition_transport_required")
         self._transport=transport
 
     def mission_text(self,prompt):
+        if type(self._transport) is GatewayCwaTransport:
+            return self._transport.turn(prompt, purpose="gateway.mission").text
         return self._transport(prompt)
 
     def collaboration(self,prompt,*,purpose,**params):
@@ -54,6 +58,9 @@ class GatewayCognition:
                 or params["temporary"] is not False
                 or params["verify_final_text"] is not True):
             raise ValueError("gateway_opaque_cwa_denied")
+        if type(self._transport) is GatewayCwaTransport:
+            result = self._transport.turn(prompt, purpose="gateway."+purpose.replace(".", "_"))
+            return TextResult(result.text, LocalTurn(result.conversation_id))
         text=self._transport(prompt)
         return TextResult(text,LocalTurn("gateway-turn:"+uuid4().hex))
 
@@ -75,7 +82,8 @@ class GatewayCognition:
             "Do not claim execution or verification. Reply as plain text, no "
             "control markers, commands or bot mentions. Data JSON:\n"
             +json.dumps(data,ensure_ascii=False))
-        text=self._transport(prompt).strip()
+        text=(self._transport.turn(prompt, purpose="gateway.main").text
+              if type(self._transport) is GatewayCwaTransport else self._transport(prompt)).strip()
         if (not text or "[[" in text or "]]" in text
                 or re.search(r"(?im)^\s*/[a-z]",text)
                 or len(text.encode("utf-16-le"))//2>3900):
