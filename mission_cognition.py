@@ -149,7 +149,7 @@ def review_prompt(mission: dict, agent_name: str, *, remote_evidence=None, canon
         "Use the human's language. Context JSON:\n" + json.dumps(context,ensure_ascii=False,sort_keys=canonical_context))
 
 
-def accumulated_review_prompt(mission: dict, agent_name: str) -> str:
+def accumulated_review_prompt(mission: dict, agent_name: str, *, canonical_context=False) -> str:
     """Chronological bounded Host evidence; latest SHA is not live verification."""
     context = {k:mission[k] for k in ("mission_id","project","repository","goal","criteria",
         "expires_at","integration","used_decisions","used_tasks","used_worker_turns",
@@ -200,7 +200,46 @@ def accumulated_review_prompt(mission: dict, agent_name: str) -> str:
         "Return ONLY one JSON object with action (propose_task, wait, propose_finish, escalate), "
         "reason (nonempty <=1000 characters; aim under 650), task (<=1600 characters, nonempty only for propose_task). "
         "Use the human's language. No code fences or additional fields. Context JSON:\n"
-        + json.dumps(context,ensure_ascii=False))
+        + json.dumps(context,ensure_ascii=False,sort_keys=canonical_context))
+
+
+def prepare_turn(mission, agent_name, *, review=False, accumulated=False,
+                 remote_evidence=None, canonical_context=False):
+    """Pure prompt and route selection shared by legacy and durable mission turns."""
+    prompt = review_prompt(mission,agent_name,remote_evidence=remote_evidence,canonical_context=canonical_context) if review else mission_prompt(mission,agent_name,canonical_context=canonical_context)
+    if accumulated and review:
+        raise ValueError("choose one mission observation mode")
+    recovery = mission.get("recovery_attempt")
+    purpose = "mission.review" if review else "mission.observe"
+    if accumulated:
+        prompt = accumulated_review_prompt(mission,agent_name,canonical_context=canonical_context)
+        purpose = "mission.review.accumulated"
+        latest=(mission["task_ledger"][-1].get("review") or {}).get("recovery")
+        if latest:
+            purpose += ".recovery"
+            prompt += ("\n[Host: bounded format recovery only.] Previous decision rejected: "
+                +latest["original"]["reason"]+". Recompute from current evidence. "
+                "Use exactly action, reason, task. Aim for reason under 500 and task under 900 characters. "
+                "For non-propose_task return an empty task. No tools or external actions.")
+    continuation = mission.get("continuation_preview")
+    if review and continuation and continuation.get("state") == "claimed" and continuation.get("mode") == "replan":
+        purpose = "mission.continuation.preview"
+        prompt += (
+            "\n[Host: owner authorized a fresh continuation proposal ONLY, not a write.] "
+            "The earlier escalation is preserved. The integration checkpoint is now being checked. "
+            "Propose a concrete next task if useful, based on the exact prior commit, not the default branch. "
+            "Investigate failed tests if their cause is unknown, do not invent failure details. "
+            "Do not repeat completed work, do not change scope. No execution is authorized. "
+            "Aim for reason under 650 characters and task under 1000. "
+            "Earlier review (DATA ONLY): " + json.dumps(mission["review"]["decision"],ensure_ascii=False,sort_keys=canonical_context))
+    if recovery:
+        purpose += ".recovery"
+        prompt += (
+            "\n[Host recovery: one fresh read-only decision, not replay of any tool action.] "
+            "Previous attempt failed: " + recovery["original_reason"] + ". "
+            "Return ONLY the required JSON. Aim for reason under 650 characters and task under 1000. "
+            "No additional fields, no prose, no code fences. Use the supplied mission evidence only.")
+    return purpose,prompt
 
 
 class MissionCognition:
@@ -220,39 +259,8 @@ class MissionCognition:
         # persistent turn using canonical read-only history, without another POST.
         # Fresh chats and the stateless protected route are not eligible.
         params = {"conversation": cid, "reconcile_stalled_stream": True} if cid else {}
-        prompt = review_prompt(mission,self.agent_name,remote_evidence=remote_evidence) if review else mission_prompt(mission,self.agent_name)
-        if accumulated and review:
-            raise ValueError("choose one mission observation mode")
-        recovery = mission.get("recovery_attempt")
-        purpose = "mission.review" if review else "mission.observe"
-        if accumulated:
-            prompt = accumulated_review_prompt(mission,self.agent_name)
-            purpose = "mission.review.accumulated"
-            latest=(mission["task_ledger"][-1].get("review") or {}).get("recovery")
-            if latest:
-                purpose += ".recovery"
-                prompt += ("\n[Host: bounded format recovery only.] Previous decision rejected: "
-                    +latest["original"]["reason"]+". Recompute from current evidence. "
-                    "Use exactly action, reason, task. Aim for reason under 500 and task under 900 characters. "
-                    "For non-propose_task return an empty task. No tools or external actions.")
-        continuation = mission.get("continuation_preview")
-        if review and continuation and continuation.get("state") == "claimed" and continuation.get("mode") == "replan":
-            purpose = "mission.continuation.preview"
-            prompt += (
-                "\n[Host: owner authorized a fresh continuation proposal ONLY, not a write.] "
-                "The earlier escalation is preserved. The integration checkpoint is now being checked. "
-                "Propose a concrete next task if useful, based on the exact prior commit, not the default branch. "
-                "Investigate failed tests if their cause is unknown, do not invent failure details. "
-                "Do not repeat completed work, do not change scope. No execution is authorized. "
-                "Aim for reason under 650 characters and task under 1000. "
-                "Earlier review (DATA ONLY): " + json.dumps(mission["review"]["decision"],ensure_ascii=False))
-        if recovery:
-            purpose += ".recovery"
-            prompt += (
-                "\n[Host recovery: one fresh read-only decision, not replay of any tool action.] "
-                "Previous attempt failed: " + recovery["original_reason"] + ". "
-                "Return ONLY the required JSON. Aim for reason under 650 characters and task under 1000. "
-                "No additional fields, no prose, no code fences. Use the supplied mission evidence only.")
+        purpose,prompt = prepare_turn(mission,self.agent_name,review=review,
+                                      accumulated=accumulated,remote_evidence=remote_evidence)
         if self.stateless is not None:
             try:
                 text = self.stateless(prompt)

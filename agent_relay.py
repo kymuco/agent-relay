@@ -1099,10 +1099,12 @@ class AgentRelay:
             self.missions.recover_dispatch()
             self.missions.recover_reviews(enabled=config.mission_cognition_enabled and config.mission_execution_enabled,
                                           durable=durable_mission(self))
-            self.missions.recover_recovery(enabled=config.mission_cognition_enabled)
-            self.missions.recover_continuation_previews(enabled=config.mission_cognition_enabled and config.mission_execution_enabled)
+            self.missions.recover_recovery(enabled=config.mission_cognition_enabled,durable=durable_mission(self))
+            self.missions.recover_continuation_previews(enabled=config.mission_cognition_enabled and config.mission_execution_enabled,
+                                                         durable=durable_mission(self))
             self.missions.recover_second_tasks(enabled=config.mission_execution_enabled)
-            self.missions.recover_native_tasks()
+            self.missions.recover_native_tasks(durable=durable_mission(self),
+                                               enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
             self.missions.recover_verification_attempts()
             self.missions.recover_regression()
             self.missions.recover_snapshot()
@@ -1117,7 +1119,8 @@ class AgentRelay:
             self.missions.recover_goal_evaluation(enabled=config.mission_execution_enabled and config.mission_cognition_enabled,
                                                   durable=durable_goal(self))
             self.missions.recover_completion()
-            self.missions.recover_accumulated_reviews(enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
+            self.missions.recover_accumulated_reviews(enabled=config.mission_execution_enabled and config.mission_cognition_enabled,
+                                                        durable=durable_mission(self))
         self.work_repos = (parse_repositories(config.work_repos)
                            if config.work_enabled and config.work_executor == 'github' else {})
         self.feedback_projects = parse_feedback_projects(config.work_feedback_projects, {
@@ -1230,12 +1233,12 @@ class AgentRelay:
         the full CWA send. This is not low-level HTTP or token-stream tracing.
         """
         from gateway_isolation import isolated
-        from project_cognitive_runtime import LANES, enabled as durable_project, route_allowed
+        from project_cognitive_runtime import LANES, MISSION_CHAT_PURPOSES, enabled as durable_project, route_allowed
         # An ACK is valid only for its exact native route; never a Gateway fallback.
         if purpose in LANES and durable_project(self):
             if not route_allowed(self,purpose,client,params):
                 raise ValueError('cwa_project_dispatch_route_denied')
-        elif purpose in ('mission.observe','mission.review') and getattr(self.config,'cwa_mission_cognition_mode','legacy') == 'durable-high':
+        elif purpose in MISSION_CHAT_PURPOSES and getattr(self.config,'cwa_mission_cognition_mode','legacy') == 'durable-high':
             from mission_cognitive_runtime import route_allowed as mission_route_allowed
             if not mission_route_allowed(self,purpose,client,params):
                 raise ValueError('cwa_mission_dispatch_route_denied')
@@ -5130,8 +5133,9 @@ class AgentRelay:
                     remote=(self._mission_review_remote_context(mission,generation,event_id,recovery=True)
                             if phase=="review" and isolated(self) else None)
                     if self._run_permitted(generation):
+                        from mission_extended_cognition import turn as extended_turn
                         decision = (self.mission_cognition.turn(mission,review=True,remote_evidence=remote)
-                                    if remote is not None else self.mission_cognition.turn(mission,review=(phase == 'review')))
+                                    if remote is not None else extended_turn(self,mission,generation,'recovery'))
         except Exception as exc:
             reason = failure_code(exc)
             LOG.warning('NA-07.6.2.1 recovery failed (%s); no further attempt',reason)
@@ -5156,7 +5160,8 @@ class AgentRelay:
             return
         generation = self.control.generation()
         try:
-            mission = self.control.admit(generation,lambda: self.missions.claim_recovery(self._mission_policy(generation)))
+            from mission_extended_cognition import claim_or_pending as extended_claim
+            mission = self.control.admit(generation,lambda: extended_claim(self,self._mission_policy(generation),'recovery'))
             if mission is None:
                 return
             self._mission_thread = threading.Thread(target=self._run_mission_recovery,args=(mission,generation),
@@ -5198,7 +5203,8 @@ class AgentRelay:
                             current = self.missions.latest(self._mission_policy(generation))
                             if current and current['status'] == 'active' and current['mission_id'] == mission['mission_id']:
                                 if attempt['mode'] == 'replan':
-                                    decision = self.mission_cognition.turn(mission,review=True)
+                                    from mission_extended_cognition import turn as extended_turn
+                                    decision = extended_turn(self,mission,generation,'continuation')
                                     remote_matches = False
                                     if self._run_permitted(generation):
                                         try:
@@ -5234,8 +5240,8 @@ class AgentRelay:
             return
         generation = self.control.generation()
         try:
-            mission = self.control.admit(generation,lambda: self.missions.claim_continuation_preview(
-                self._mission_policy(generation)))
+            from mission_extended_cognition import claim_or_pending as extended_claim
+            mission = self.control.admit(generation,lambda: extended_claim(self,self._mission_policy(generation),'continuation'))
             if mission is None:
                 return
             self._mission_thread = threading.Thread(target=self._run_continuation_preview,args=(mission,generation),
@@ -5455,7 +5461,8 @@ class AgentRelay:
                         and current['status'] == 'active' and acc.get('state') == 'claimed'
                         and acc.get('checkpoint') == attempt['checkpoint']
                         and (acc.get('recovery') or {}).get('retry_id')==retry_id):
-                    decision = self.mission_cognition.turn(mission,accumulated=True)
+                    from mission_extended_cognition import turn as extended_turn
+                    decision = extended_turn(self,mission,generation,'accumulated' if native_task_no is None else 'native_review')
         except Exception as exc:
             reason = failure_code(exc)
             LOG.warning('NA-07.6.3.4.1 accumulated review failed (%s)',reason)
@@ -6045,12 +6052,11 @@ class AgentRelay:
             return
         generation = self.control.generation()
         try:
-            mission = self.control.admit(generation,lambda: self.missions.claim_accumulated_review(
-                self._mission_policy(generation)))
+            from mission_extended_cognition import claim_or_pending as extended_claim
+            mission = self.control.admit(generation,lambda: extended_claim(self,self._mission_policy(generation),'accumulated'))
             native_task_no=None
             if mission is None:
-                mission=self.control.admit(generation,lambda: self.missions.claim_native_review(
-                    self._mission_policy(generation)))
+                mission=self.control.admit(generation,lambda: extended_claim(self,self._mission_policy(generation),'native_review'))
                 if mission is not None:
                     native_task_no=mission['task_ledger'][-1]['task_no']
             if mission is None:
