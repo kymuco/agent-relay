@@ -9,7 +9,7 @@ import re
 
 from urllib.request import build_opener,ProxyHandler
 from collaboration_transport import NoRedirect
-from gateway_model import ProposalTransport,valid_secret,ENDPOINTS
+from gateway_model import valid_secret
 from github_gateway_mutation import GitHubMutationAdapter
 from gateway_ledger import GatewayLedger
 from mission_gateway import MissionGateway
@@ -87,6 +87,13 @@ def factory_from_env(env,config):
     github_file=env.get("GATEWAY_GITHUB_TOKEN_FILE","")
     if not github_file:
         raise ValueError("gateway_provider_configuration")
+    # CR-06: no model API path or automatic provider migration at startup.
+    if provider != "cwa":
+        raise ValueError("gateway_cwa_provider_required")
+    if model or model_file:
+        raise ValueError("gateway_cwa_uses_fixed_profiles_no_model_key")
+    if not getattr(config, "auth_file", None):
+        raise ValueError("gateway_cwa_auth_required")
     if personality_ack=="on":
         if (provider!="cwa" or getattr(config,"model",None)!="gpt-6-2-thinking"
                 or getattr(config,"effort",None)!="high"):
@@ -104,13 +111,6 @@ def factory_from_env(env,config):
                 or set(native_aliases)&set(ids)
                 or not set(native_aliases).issubset(config.action_auto_projects)):
             raise ValueError("gateway_trusted_native_scope")
-    if provider == "cwa":
-        if model or model_file:
-            raise ValueError("gateway_cwa_uses_fixed_profiles_no_model_key")
-        if not getattr(config, "auth_file", None):
-            raise ValueError("gateway_cwa_auth_required")
-    elif provider not in ENDPOINTS or not model or not model_file:
-        raise ValueError("gateway_provider_configuration")
 
     def build(host):
         if host.missions is None or host.events is None or host.missions.journal is not host.events:
@@ -136,42 +136,36 @@ def factory_from_env(env,config):
         git_path,token=_secret(github_file,roots)
         personality=None
         native_workers=None
-        if provider == "cwa":
-            from gateway_cwa import GatewayCwaTransport, BrowserlessHTTPClient
-            from agent_relay import ensure_auth_file
-            auth_path = Path(config.auth_file).expanduser().resolve()
-            if auth_path == git_path:
+        from gateway_cwa import GatewayCwaTransport, BrowserlessHTTPClient
+        from agent_relay import ensure_auth_file
+        auth_path = Path(config.auth_file).expanduser().resolve()
+        if auth_path == git_path:
+            raise ValueError("gateway_separate_credentials_required")
+        ensure_auth_file(str(auth_path))
+        registry = getattr(host, "_collaboration_registry", None)
+        def forbidden():
+            ids = {config.conversation_id}
+            if registry is not None:
+                ids.update(registry.get(lane) for lane in ("coordinator", "developer", "mission"))
+            return {x for x in ids if x}
+        proposer=GatewayCwaTransport(BrowserlessHTTPClient(auth_file=str(auth_path)),
+            host.events,host.control,forbidden=forbidden,
+            shutting_down=host._shutdown.is_set)
+        if personality_ack=="on":
+            from gateway_personality import TrustedPersonality
+            personality=TrustedPersonality(BrowserlessHTTPClient(auth_file=str(auth_path)),
+                conversation_id=config.conversation_id,owners=owners,chat_id=config.chat_id,
+                permitted=host._run_permitted)
+        if native_projects:
+            from gateway_trusted_workers import TrustedNativeWorkers
+            developer_path=Path(getattr(config,"work_developer_auth_file",None) or auth_path).expanduser().resolve()
+            if developer_path==git_path:
                 raise ValueError("gateway_separate_credentials_required")
-            ensure_auth_file(str(auth_path))
-            registry = getattr(host, "_collaboration_registry", None)
-            def forbidden():
-                ids = {config.conversation_id}
-                if registry is not None:
-                    ids.update(registry.get(lane) for lane in ("coordinator", "developer", "mission"))
-                return {x for x in ids if x}
-            proposer=GatewayCwaTransport(BrowserlessHTTPClient(auth_file=str(auth_path)),
-                host.events,host.control,forbidden=forbidden,
-                shutting_down=host._shutdown.is_set)
-            if personality_ack=="on":
-                from gateway_personality import TrustedPersonality
-                personality=TrustedPersonality(BrowserlessHTTPClient(auth_file=str(auth_path)),
-                    conversation_id=config.conversation_id,owners=owners,chat_id=config.chat_id,
-                    permitted=host._run_permitted)
-            if native_projects:
-                from gateway_trusted_workers import TrustedNativeWorkers
-                developer_path=Path(getattr(config,"work_developer_auth_file",None) or auth_path).expanduser().resolve()
-                if developer_path==git_path:
-                    raise ValueError("gateway_separate_credentials_required")
-                ensure_auth_file(str(developer_path))
-                native_workers=TrustedNativeWorkers(
-                    BrowserlessHTTPClient(auth_file=str(auth_path)),
-                    BrowserlessHTTPClient(auth_file=str(developer_path)),
-                    registry,native_projects,native_owners)
-        else:
-            model_path,key=_secret(model_file,roots)
-            if model_path==git_path or key==token:
-                raise ValueError("gateway_separate_credentials_required")
-            proposer=ProposalTransport(provider,model,key)
+            ensure_auth_file(str(developer_path))
+            native_workers=TrustedNativeWorkers(
+                BrowserlessHTTPClient(auth_file=str(auth_path)),
+                BrowserlessHTTPClient(auth_file=str(developer_path)),
+                registry,native_projects,native_owners)
         adapter=GitHubMutationAdapter(token,opener=build_opener(ProxyHandler({}),NoRedirect()))
         ledger=GatewayLedger(host.events,host.control)
         from project_commitment_execution import allowed_in_transaction
