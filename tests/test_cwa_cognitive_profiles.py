@@ -11,7 +11,8 @@ from unittest.mock import Mock, patch
 
 from agent_relay import AgentRelay, Config
 from collaboration_commitment_negotiation import run_turn
-from cwa_cognitive_profiles import DECISION_MODEL, DECISION_PURPOSE, temporary_decision
+from cwa_cognitive_profiles import (DECISION_MODEL, DECISION_PURPOSE, temporary_decision,
+                                    resolve_env_profile)
 from github_work import BackgroundDeveloper, ChatRegistry
 import test_collaboration_commitment_negotiation as negotiation
 
@@ -62,6 +63,48 @@ def host(client, **kw):
 
 
 class CognitiveProfileTests(unittest.TestCase):
+    def test_unified_profile_defaults_and_explicit_legacy_are_identical(self):
+        self.assertEqual(resolve_env_profile({}), resolve_env_profile({
+            "CWA_COGNITION_PROFILE": "custom",
+            "CWA_MODEL": "gpt-6", "CWA_REASONING_EFFORT": "high",
+            "CWA_DECISION_MODE": "legacy", "CWA_PROJECT_COGNITION_MODE": "legacy",
+            "CWA_GOAL_COGNITION_MODE": "legacy", "CWA_MISSION_COGNITION_MODE": "legacy",
+            "CWA_COLLABORATION_COGNITION_MODE": "legacy",
+        }))
+        self.assertEqual(resolve_env_profile({})["model"], "gpt-6")
+
+    def test_unified_native_profile_expands_all_lanes_without_grants(self):
+        env = dict(TELEGRAM_BOT_TOKEN="x", TELEGRAM_CHAT_ID="-123",
+                   ALLOWED_USER_IDS="10", CWA_CONVERSATION_ID="main",
+                   CWA_COGNITION_PROFILE="durable-native")
+        with patch("agent_relay.load_dotenv"), patch.dict(os.environ, env, clear=True):
+            cfg = Config.from_env()
+        self.assertEqual((cfg.model, cfg.effort, cfg.cwa_decision_mode),
+                         ("gpt-6-2-thinking", "high", "temporary-instant"))
+        for field in ("cwa_project_cognition_mode", "cwa_goal_cognition_mode",
+                      "cwa_mission_cognition_mode", "cwa_collaboration_cognition_mode"):
+            self.assertEqual(getattr(cfg, field), "durable-high")
+        self.assertFalse(cfg.mission_execution_enabled)
+        self.assertFalse(cfg.project_intent_cognition)
+        self.assertFalse(cfg.collaboration_cognition_enabled)
+        self.assertEqual(cfg.conversation_id, "main")
+
+    def test_unified_profile_conflicting_values_and_gateway_rejected(self):
+        base = {"CWA_COGNITION_PROFILE": "durable-native"}
+        for name, value in (
+            ("CWA_MODEL", "gpt-6"), ("CWA_REASONING_EFFORT", "medium"),
+            ("CWA_DECISION_MODE", "legacy"), ("CWA_PROJECT_COGNITION_MODE", "legacy"),
+            ("CWA_GOAL_COGNITION_MODE", "legacy"), ("CWA_MISSION_COGNITION_MODE", "legacy"),
+            ("CWA_COLLABORATION_COGNITION_MODE", "legacy"), ("GATEWAY_MODE", "experimental"),
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                resolve_env_profile({**base, name: value})
+        self.assertEqual(resolve_env_profile({**base, "CWA_MODEL": "gpt-6-2-thinking",
+                                             "GATEWAY_MODE": "off"}),
+                         resolve_env_profile(base))
+        with self.assertRaisesRegex(ValueError, "CWA_COGNITION_PROFILE"):
+            resolve_env_profile({"CWA_COGNITION_PROFILE": "unknown"})
+
     def test_explicit_high_env_keeps_legacy_default_and_rejects_medium(self):
         env = dict(TELEGRAM_BOT_TOKEN="x", TELEGRAM_CHAT_ID="-123",
                    ALLOWED_USER_IDS="10", CWA_CONVERSATION_ID="main",
