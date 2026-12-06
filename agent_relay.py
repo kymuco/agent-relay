@@ -726,8 +726,8 @@ class AgentRelay:
             if self._gateway_runtime is not None:
                 self._gateway_runtime.recover()
                 from gateway_cognition import GatewayCognition
-                from gateway_model import ProposalTransport
-                if type(self._gateway_runtime.propose) is ProposalTransport:
+                from gateway_model import is_proposal_transport
+                if is_proposal_transport(self._gateway_runtime.propose):
                     self._gateway_cognition = GatewayCognition(self._gateway_runtime.propose)
                     if self.mission_cognition is not None:
                         self.mission_cognition.stateless = self._gateway_cognition.mission_text
@@ -2557,13 +2557,13 @@ class AgentRelay:
             # This is admission, not a test pass or completion certificate.
             from gateway_runtime import GatewayRuntime
             from gateway_cognition import GatewayCognition
-            from gateway_model import ProposalTransport
+            from gateway_model import is_proposal_transport
             from collaboration_tasks import valid_origin
             route=getattr(self,"_gateway_runtime",None)
             cognition=getattr(self,"_gateway_cognition",None)
             if (not isolated(self) or type(route) is not GatewayRuntime
                     or route.bridge.store is not self.missions
-                    or type(route.propose) is not ProposalTransport
+                    or not is_proposal_transport(route.propose)
                     or type(cognition) is not GatewayCognition
                     or cognition._transport is not route.propose
                     or getattr(self.mission_cognition,"stateless",None)!=cognition.mission_text):
@@ -6161,14 +6161,14 @@ class AgentRelay:
     def _remote_goal_route(self):
         from gateway_isolation import isolated
         from gateway_cognition import GatewayCognition
-        from gateway_model import ProposalTransport
+        from gateway_model import is_proposal_transport
         if not isolated(self):
             return None,{}
         c=getattr(self,"_gateway_cognition",None)
         r=getattr(self,"_gateway_runtime",None)
         projects=self._remote_evidence_projects()
         if (not projects or type(c) is not GatewayCognition or r is None
-                or type(r.propose) is not ProposalTransport or c._transport is not r.propose
+                or not is_proposal_transport(r.propose) or c._transport is not r.propose
                 or getattr(self.mission_cognition,"stateless",None)!=c.mission_text):
             return None,{}
         return c,projects
