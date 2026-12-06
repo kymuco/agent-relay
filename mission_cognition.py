@@ -279,7 +279,7 @@ class MissionCognition:
         return parse_decision(getattr(result, "text", None),detailed=accumulated)
 
 
-    def goal_turn(self,mission):
+    def goal_turn(self,mission,*,send=None):
         """Fresh ordinary conversation for each admitted assessment.
 
         Do not attach the controller, retry conversation or temporary chat.
@@ -289,6 +289,9 @@ class MissionCognition:
         from mission_goal_evaluation import (goal_prompt,build_contract,goal_prompt_metrics,
             contract_bytes,GOAL_ATTACHMENT_FILENAME,MAX_GOAL_ATTACHMENT_BYTES,MAX_GOAL_ATTACHMENT_PROMPT_BYTES)
         from mission_continuation import digest
+        sender=self.send if send is None else send
+        if send is not None and self.stateless is not None:
+            raise CognitionFailure("send_failed")
         contract=build_contract(mission)
         attachment=self.goal_attachment and self.stateless is None
         prompt=goal_prompt(mission,contract=contract,attachment=attachment)
@@ -326,9 +329,11 @@ class MissionCognition:
                 with tempfile.TemporaryDirectory(prefix="agentrelay-goal-") as td:
                     path=Path(td)/GOAL_ATTACHMENT_FILENAME
                     path.write_bytes(payload)
-                    result=self.send(prompt,media=[path],**params)
+                    result=sender(prompt,media=[path],**params)
             else:
-                result=self.send(prompt,**params)
+                result=sender(prompt,**params)
+        except CognitionFailure:
+            raise
         except Exception as exc:
             stage=getattr(exc,"request_stage",None)
             code=("canonical_response_failed" if stage in ("canonical_final_text","conversation_fetch")
@@ -341,7 +346,8 @@ class MissionCognition:
             known.add(self.registry.main_id)
             if returned in known or returned in self._goal_conversations:
                 raise ValueError("Goal evaluator response belongs to an existing lane")
-            self._goal_conversations.add(returned)
+            if send is None:
+                self._goal_conversations.add(returned)
         except Exception as exc:
             raise CognitionFailure("identity_failed") from exc
         return getattr(result,"text",None)

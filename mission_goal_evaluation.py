@@ -270,7 +270,7 @@ def contract_status(mission):
 
 
 def contract_bytes(contract):
-    return json.dumps(contract,ensure_ascii=False,separators=(",",":")).encode("utf-8")
+    return json.dumps(contract,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")
 
 
 def goal_prompt(mission,*,contract=None,attachment=False):

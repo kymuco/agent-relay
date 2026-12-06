@@ -260,6 +260,7 @@ class Config:
     project_intent_cognition_ack: bool = False
     cwa_decision_mode: str = 'legacy'
     cwa_project_cognition_mode: str = 'legacy'
+    cwa_goal_cognition_mode: str = 'legacy'
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -325,6 +326,7 @@ class Config:
         decision_mode = validate_decision_mode(os.getenv('CWA_DECISION_MODE', 'legacy').strip().lower())
         from project_cognitive_runtime import mode as project_cognition_mode
         project_mode = project_cognition_mode(os.getenv('CWA_PROJECT_COGNITION_MODE', 'legacy').strip().lower())
+        goal_mode = project_cognition_mode(os.getenv('CWA_GOAL_COGNITION_MODE', 'legacy').strip().lower())
         work_enabled = os.getenv('WORK_ENABLED', 'off').strip().lower() in ('on', 'true', '1')
         work_allowed = numeric_ids(os.getenv('WORK_ALLOWED_USER_IDS', ''), 'WORK_ALLOWED_USER_IDS')
         work_projects = os.getenv('WORK_PROJECTS', '').strip()
@@ -390,6 +392,7 @@ class Config:
             effort=requested_effort,
             cwa_decision_mode=decision_mode,
             cwa_project_cognition_mode=project_mode,
+            cwa_goal_cognition_mode=goal_mode,
             state_file=os.getenv('STATE_FILE', '.agent-relay-state.json'),
             control_file=os.getenv('CONTROL_FILE', '.agent-relay-control.json'),
             min_interval_seconds=interval,
@@ -699,6 +702,10 @@ class AgentRelay:
                 self._gateway_cwa_blocked or config.model != 'gpt-6-2-thinking' or config.effort != 'high'
                 or not config.project_intent_cognition):
             raise ValueError('Durable project cognition requires a native GPT-6.2 High project profile')
+        if project_cognition_mode(getattr(config,'cwa_goal_cognition_mode','legacy')) == 'durable-high' and (
+                self._gateway_cwa_blocked or config.model != 'gpt-6-2-thinking' or config.effort != 'high'
+                or not config.mission_cognition_enabled or not config.mission_execution_enabled):
+            raise ValueError('Durable goal cognition requires a native GPT-6.2 High mission profile')
         if self._gateway_cwa_blocked:
             validate_profile(config)
             (client,coordinator_client,developer_client,image_client,mission_client,
@@ -1097,7 +1104,9 @@ class AgentRelay:
             self.missions.recover_source_evidence()
             self.missions.recover_scope_evidence()
             self.missions.recover_test_evidence()
-            self.missions.recover_goal_evaluation(enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
+            from mission_goal_cognitive_runtime import enabled as durable_goal
+            self.missions.recover_goal_evaluation(enabled=config.mission_execution_enabled and config.mission_cognition_enabled,
+                                                  durable=durable_goal(self))
             self.missions.recover_completion()
             self.missions.recover_accumulated_reviews(enabled=config.mission_execution_enabled and config.mission_cognition_enabled)
         self.work_repos = (parse_repositories(config.work_repos)
@@ -1217,6 +1226,10 @@ class AgentRelay:
         if purpose in LANES and durable_project(self):
             if not route_allowed(self,purpose,client,params):
                 raise ValueError('cwa_project_dispatch_route_denied')
+        elif purpose == 'mission.goal_evaluation' and getattr(self.config,'cwa_goal_cognition_mode','legacy') == 'durable-high':
+            from mission_goal_cognitive_runtime import route_allowed as goal_route_allowed
+            if not goal_route_allowed(self,client,params):
+                raise ValueError('cwa_goal_dispatch_route_denied')
         elif "on_dispatch_identity" in params and (isolated(self)
                 or self.config.cwa_decision_mode != 'temporary-instant'
                 or purpose != 'collaboration.dynamic_negotiation'):
@@ -6048,7 +6061,8 @@ class AgentRelay:
                         and goal_evaluation_claim_live(current,request,self._mission_policy(generation),int(time.time())))
         try:
             if permitted():
-                text=self.mission_cognition.goal_turn(mission)
+                from mission_goal_cognitive_runtime import turn as goal_turn
+                text=goal_turn(self,mission,generation)
         except Exception as exc:
             reason=failure_code(exc)
             LOG.warning("NA-07.7.2 goal evaluation failed (%s)",reason)
@@ -6230,7 +6244,8 @@ class AgentRelay:
         try:
             if self.work.admission_snapshot().get("status") in ("queued","running"):
                 return
-            mission=self.control.admit(generation,lambda:self.missions.claim_goal_evaluation(self._mission_policy(generation)))
+            from mission_goal_cognitive_runtime import claim_or_pending as goal_claim_or_pending
+            mission=self.control.admit(generation,lambda:goal_claim_or_pending(self,self._mission_policy(generation)))
             if mission is None:
                 return
             self._mission_thread=threading.Thread(target=self._run_goal_evaluation,args=(mission,generation),

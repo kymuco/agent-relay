@@ -1095,12 +1095,17 @@ class MissionStore:
                 (state,now,reason,json.dumps(result,ensure_ascii=False,sort_keys=True) if result else None,
                  checkpoint_digest(result) if result else None,mid)).rowcount==1
 
-    def recover_goal_evaluation(self,*,enabled):
+    def recover_goal_evaluation(self,*,enabled,durable=False):
         with closing(self.journal._connect()) as db,db:
             self.journal._check_identity(db)
             now=int(self.clock())
-            db.execute("""UPDATE mission_goal_evaluations SET state='interrupted',ended_at=?,
-                reason='restart_after_claim' WHERE state='claimed'""",(now,))
+            if durable:
+                from mission_goal_cognitive_runtime import preserve_pending
+                db.execute("BEGIN IMMEDIATE")
+                preserve_pending(db,enabled=enabled,now=now)
+            else:
+                db.execute("""UPDATE mission_goal_evaluations SET state='interrupted',ended_at=?,
+                    reason='restart_after_claim' WHERE state='claimed'""",(now,))
             if not enabled:
                 db.execute("""UPDATE mission_goal_evaluations SET state='discarded',ended_at=?,
                     reason='cognition_disabled' WHERE state='ready'""",(now,))
