@@ -2268,6 +2268,10 @@ class MissionStore:
             grant = json.loads(row[0])
             if grant.get("base_required") is not True or grant.get("integration_branch") != row[1]:
                 return False
+            gateway=(grant.get("agency_origin") or {}).get("gateway_contract")
+            if gateway is not None and (gateway.get("base")!={"ref":base_ref,"sha":base_sha}
+                    or gateway.get("base_tree")!=base_tree):
+                return False
             shared_base=(grant.get("shared_origin") or {}).get("base")
             if shared_base is not None and shared_base!={"ref":base_ref,"sha":base_sha}:
                 return False
