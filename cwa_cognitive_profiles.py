@@ -26,6 +26,47 @@ def validate_decision_mode(mode):
     return mode
 
 
+def resolve_env_profile(env):
+    """Resolve cognitive mode only; never grant project/mission/tool authority.
+
+    Unset/custom preserves the existing explicit environment contract. The
+    durable-native preset is opt-in and cannot coexist with Gateway mode.
+    Explicit values must match the preset, rather than be silently ignored.
+    """
+    from project_cognitive_runtime import mode as validate_durable
+    profile = env.get("CWA_COGNITION_PROFILE", "custom").strip().lower()
+    if profile not in ("custom", "durable-native"):
+        raise ValueError("CWA_COGNITION_PROFILE must be custom or durable-native")
+    defaults = {
+        "CWA_MODEL": ("model", "gpt-6", "gpt-6-2-thinking"),
+        "CWA_REASONING_EFFORT": ("effort", "high", "high"),
+        "CWA_DECISION_MODE": ("cwa_decision_mode", "legacy", "temporary-instant"),
+        "CWA_PROJECT_COGNITION_MODE": ("cwa_project_cognition_mode", "legacy", "durable-high"),
+        "CWA_GOAL_COGNITION_MODE": ("cwa_goal_cognition_mode", "legacy", "durable-high"),
+        "CWA_MISSION_COGNITION_MODE": ("cwa_mission_cognition_mode", "legacy", "durable-high"),
+        "CWA_COLLABORATION_COGNITION_MODE": ("cwa_collaboration_cognition_mode", "legacy", "durable-high"),
+    }
+    if profile == "durable-native" and env.get("GATEWAY_MODE", "off").strip().lower() != "off":
+        raise ValueError("durable-native cannot be combined with GATEWAY_MODE")
+    result = {}
+    for name, (field, legacy, durable) in defaults.items():
+        if profile == "durable-native":
+            if name in env and env[name].strip().lower() != durable:
+                raise ValueError("durable-native conflicts with " + name)
+            result[field] = durable
+        else:
+            value = env.get(name, legacy).strip().lower()
+            if field in ("model", "effort"):
+                value = value or legacy
+            result[field] = value
+    validate_high(result["model"], result["effort"])
+    validate_decision_mode(result["cwa_decision_mode"])
+    for field in ("cwa_project_cognition_mode", "cwa_goal_cognition_mode",
+                  "cwa_mission_cognition_mode", "cwa_collaboration_cognition_mode"):
+        validate_durable(result[field])
+    return result
+
+
 def temporary_decision(client, prompt, params):
     """One new temporary Instant turn, with bounded stream-only admission.
 
