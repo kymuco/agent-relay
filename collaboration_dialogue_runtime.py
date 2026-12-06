@@ -36,18 +36,27 @@ def dialogue_command(dialogues,verb,arg,*,owner,generation,message_id=None,work_
     return f"Dialogue · {sid} · active\nОжидаю новое сообщение {peer} в {thread}. Бюджет: {turns} ответов / {minutes} мин. Только обсуждение."
 
 
-def run_dialogue_once(dialogues,control,client,send,*,generation,permitted,forbidden_ids=(),development_enabled=False,owners=None,shared_work_enabled=False,shared_integration_enabled=False):
+def run_dialogue_once(dialogues,control,client,send,*,generation,permitted,forbidden_ids=(),development_enabled=False,owners=None,shared_work_enabled=False,shared_integration_enabled=False,host=None):
+    from collaboration_cognitive_runtime import enabled
+    from formal_dialogue_cognitive_runtime import claim_or_pending, exchange
+    durable=enabled(host)
+    policy=dict(development_enabled=development_enabled,owners=owners,shared_work_enabled=shared_work_enabled,
+                shared_integration_enabled=shared_integration_enabled)
+    finish_policy={"durable_policy":dict(generation=generation,**policy)} if durable else {}
     if not permitted():
         return False
-    claim=control.admit(generation,lambda:dialogues.claim(generation,development_enabled=development_enabled,owners=owners,shared_work_enabled=shared_work_enabled,shared_integration_enabled=shared_integration_enabled))
+    claim=control.admit(generation,lambda:claim_or_pending(host,dialogues,generation,**policy))
     if claim is None:
         return False
     if not permitted():
         dialogues.finish(claim,failure="discarded")
         return True
     try:
-        result=send(prompt_for(claim,dialogues.store.agent),purpose="collaboration.dialogue",client=client,
-                    conversation=None,temporary=False,verify_final_text=True)
+        wire=prompt_for(claim,dialogues.store.agent)
+        result=(exchange(host,dialogues,claim,wire,client,generation=generation,forbidden_ids=forbidden_ids,
+                         policy=policy) if durable else
+                send(wire,purpose="collaboration.dialogue",client=client,
+                     conversation=None,temporary=False,verify_final_text=True))
     except Exception:
         dialogues.finish(claim,failure="transport_failed")
         return True
@@ -56,18 +65,24 @@ def run_dialogue_once(dialogues,control,client,send,*,generation,permitted,forbi
         dialogues.finish(claim,failure="identity_failed")
         return True
     try:
+        if durable:
+            from cwa_response import parse_json, ResponseError
+            try:
+                parse_json(result.text,max_bytes=16000)
+            except ResponseError as exc:
+                raise ProtocolError("initiative_format") from exc
         decision=parse_action(getattr(result,"text",None),claim["capabilities"])
     except ProtocolError as exc:
         from collaboration_negotiation_recovery import safe_code
         admitted=control.admit(generation,lambda:dialogues.finish(claim,failure="format_failed",
-            reason=safe_code(str(exc)),conversation_id=cid)) if permitted() else None
+            reason=safe_code(str(exc)),conversation_id=cid,**finish_policy)) if permitted() else None
         if admitted is None:
             dialogues.finish(claim,failure="discarded")
         return True
     if not permitted():
         dialogues.finish(claim,failure="discarded")
         return True
-    admitted=control.admit(generation,lambda:dialogues.finish(claim,decision,conversation_id=cid))
+    admitted=control.admit(generation,lambda:dialogues.finish(claim,decision,conversation_id=cid,**finish_policy))
     if admitted is None:
         dialogues.finish(claim,failure="discarded")
     return True

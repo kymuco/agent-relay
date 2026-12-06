@@ -16,7 +16,7 @@ def enabled(host):
 
 def route_allowed(host, purpose, client, params):
     from chatgpt_web_adapter import BrowserlessHTTPClient
-    return (enabled(host) and not isolated(host) and purpose in LANES
+    return (enabled(host) and not isolated(host) and purpose in (*LANES, 'collaboration.dialogue')
             and type(client) is BrowserlessHTTPClient
             and client is getattr(host, "_collaboration_cwa_client", None)
             and client is not getattr(host, "client", None)

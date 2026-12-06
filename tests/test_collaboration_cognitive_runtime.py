@@ -145,7 +145,7 @@ class CollaborationCognitiveRuntimeTests(TestCase):
         params=dict(conversation=None,temporary=False,verify_final_text=True,
                     on_dispatch_identity=lambda _:None)
         self.assertTrue(route_allowed(host,"collaboration.natural",client,params))
-        self.assertFalse(route_allowed(host,"collaboration.dialogue",client,params))
+        self.assertFalse(route_allowed(host,"collaboration.peer_review",client,params))
         self.assertFalse(route_allowed(host,"collaboration.natural",object(),params))
         host._gateway_cwa_blocked=True
         self.assertFalse(route_allowed(host,"collaboration.natural",client,params))

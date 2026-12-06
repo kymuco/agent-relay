@@ -42,11 +42,12 @@ def parse_reply(text):
 
 
 class DialogueStore:
-    def __init__(self,store,*,clock=time.time):
+    def __init__(self,store,*,clock=time.time,durable=False):
         if not store.threads:
             raise ProtocolError("dialogue_requires_github")
         self.store=store
         self.clock=clock
+        self.durable=durable
         with closing(store.connect()) as db,db:
             db.execute("""CREATE TABLE IF NOT EXISTS dialogues (
                 id TEXT PRIMARY KEY,thread TEXT NOT NULL,peer TEXT NOT NULL,owner INTEGER NOT NULL,
@@ -59,14 +60,15 @@ class DialogueStore:
             initiative.initialize(db)
             shared.initialize(db)
             tasks.initialize(db)
-            recovery.initialize(db)
+            recovery.initialize(db,durable=durable)
             liveness.initialize(db)
             from collaboration_integration import initialize as initialize_integration
             initialize_integration(db)
             from collaboration_completion import initialize as initialize_completion
             initialize_completion(db)
             # Unknown in-flight model turns are never replayed on restart.
-            db.execute("UPDATE dialogue_turns SET state='interrupted' WHERE state='claimed'")
+            from formal_dialogue_cognitive_runtime import startup
+            startup(db,durable)
 
     def disable(self):
         with closing(self.store.connect()) as db,db:
@@ -122,6 +124,8 @@ class DialogueStore:
                 FROM dialogues WHERE state='active' AND generation=? AND deadline>? AND used<max_turns
                 ORDER BY rowid""",(generation,now)).fetchall()
             for sid,thread,peer,started,baseline,goal,limit,used in sessions:
+                if self.durable and db.execute("SELECT 1 FROM dialogue_turns WHERE dialogue_id=? AND state='claimed'",(sid,)).fetchone():
+                    continue
                 owner=db.execute("SELECT owner FROM dialogues WHERE id=?",(sid,)).fetchone()[0]
                 if owners is not None and owner not in owners:
                     continue
@@ -137,7 +141,7 @@ class DialogueStore:
                     repair=recovery.claim(db,sid,common,caps,plan,generation,limit-used-1,
                                           shared_work_enabled and ("base" not in common["manifest"] or shared_integration_enabled))
                     if repair is not None:
-                        return repair
+                        return self._save_claim(db,repair)
                     if "base" in common["manifest"] and plan and plan["state"]=="accepted":
                         # The Host owns progress after plan acceptance. Do not let chat stop verification.
                         continue
@@ -147,9 +151,9 @@ class DialogueStore:
                     eid,kind,fact=internal
                     db.execute("INSERT INTO dialogue_turns VALUES (?,?,?,NULL,NULL)",(eid,sid,"claimed"))
                     db.execute("UPDATE dialogues SET used=used+1 WHERE id=?",(sid,))
-                    return dict(dialogue_id=sid,thread=thread,peer=peer,goal=goal,event=None,
+                    return self._save_claim(db,dict(dialogue_id=sid,thread=thread,peer=peer,goal=goal,event=None,
                                 trigger_id=eid,trigger=kind,fact=fact,context=[],capabilities=caps,shared=common,plan=plan,
-                                remaining=limit-used-1,generation=generation)
+                                remaining=limit-used-1,generation=generation))
                 rows=db.execute("""SELECT e.seq,e.body FROM events e JOIN event_routes r ON r.event_id=e.event_id
                     JOIN github_receipts g ON g.event_id=e.event_id
                     LEFT JOIN dialogue_turns d ON d.event_id=e.event_id
@@ -183,19 +187,25 @@ class DialogueStore:
                             if len(encode([candidate]+context))>MAX_CONTEXT_BYTES:
                                 break
                             context.insert(0,candidate)
-                    return dict(dialogue_id=sid,thread=thread,peer=peer,goal=goal,
+                    return self._save_claim(db,dict(dialogue_id=sid,thread=thread,peer=peer,goal=goal,
                                 event=e,context=context,remaining=limit-used-1,generation=generation,
                                 trigger_id=e["event_id"],trigger=e["type"] if plan_event else "peer_message",fact=e["payload"] if plan_event else None,
-                                capabilities=caps,shared=common,plan=plan)
+                                capabilities=caps,shared=common,plan=plan))
                 # Only after ordinary triggers and repair are considered.
                 wake=liveness.claim_idle(db,sid=sid,thread=thread,peer=peer,goal=goal,
                     common=common,plan=plan,caps=caps,generation=generation,
                     now=now,used=used,limit=limit)
                 if wake is not None:
-                    return wake
+                    return self._save_claim(db,wake)
         return None
 
-    def finish(self,claim,decision=None,*,conversation_id=None,failure=None,reason=None):
+    def _save_claim(self,db,claim):
+        if self.durable:
+            from formal_dialogue_cognitive_runtime import save_claim
+            return save_claim(db,claim)
+        return claim
+
+    def finish(self,claim,decision=None,*,conversation_id=None,failure=None,reason=None,durable_policy=None):
         """Store only fixed outcome codes; the reply itself is an outbox event."""
         eid=claim.get("trigger_id") or claim["event"]["event_id"]
         now=int(self.clock())
@@ -208,7 +218,13 @@ class DialogueStore:
                 FROM dialogues WHERE id=?""",(claim["dialogue_id"],)).fetchone()
             valid=(row is not None and row[0]=="active" and row[1]==claim["generation"]
                    and now<row[2] and row[5:]==(claim["thread"],claim["peer"]))
+            if self.durable:
+                from formal_dialogue_cognitive_runtime import live
+                valid=valid and durable_policy is not None and live(db,self,claim,**durable_policy)
             outcome=failure or "discarded"
+            if self.durable and not valid and failure is None:
+                outcome="discarded"
+                reason="discarded"
             reply_id=None
             if valid and failure=="format_failed":
                 if (not isinstance(conversation_id,str) or not conversation_id.strip()
