@@ -7,9 +7,9 @@ from cognitive_response_contract import Intent, bind_intent, canonical, decode_r
 from cwa_response import ResponseError, parse_json
 from cwa_decision_receipts import render_prompt
 from gateway_isolation import isolated
-from mission_cognition import CognitionFailure, mission_prompt, review_prompt, parse_decision
+from mission_cognition import CognitionFailure, prepare_turn, parse_decision
 from mission_goal_cognitive_runtime import transaction, _latest
-from project_cognitive_runtime import install, fresh_exchange, _encoded
+from project_cognitive_runtime import install, fresh_exchange, _encoded, MISSION_CHAT_PURPOSES
 
 LANES = {
     "mission.observe": ("mission_cognition", "cognition"),
@@ -65,7 +65,7 @@ def claim_or_pending(host, policy, purpose, *, remote_projects=None):
 
 def route_allowed(host, purpose, client, params):
     from chatgpt_web_adapter import BrowserlessHTTPClient
-    if isolated(host) or not enabled(host) or purpose not in LANES:
+    if isolated(host) or not enabled(host) or purpose not in MISSION_CHAT_PURPOSES:
         return False
     cognition = getattr(host, "mission_cognition", None)
     if (cognition is None or cognition.stateless is not None
@@ -93,14 +93,28 @@ def turn(host, mission, generation, purpose):
     require(not mission.get("recovery_attempt") and not (
         review and (mission.get("continuation_preview") or {}).get("state") == "claimed"),
         "mission_cognition_other_claim")
+    actual,prompt = prepare_turn(mission,cognition.agent_name,review=review,canonical_context=True)
+    require(actual == purpose, "mission_cognition_prompt_route")
+    return exchange_decision(host,mission,generation,purpose,mission["mission_id"],prompt,
+        claim_for=lambda db,m: _claim_row(db,m,purpose),
+        policy_live=lambda m,p: not review or p.execution_enabled and host.missions._reviewable(m))
+
+
+def exchange_decision(host, mission, generation, purpose, attempt_id, prompt, *,
+                      claim_for, policy_live, detailed=False, normalize=lambda m:m):
+    """Shared native mission exchange. Caller supplies the exact admitted lane."""
+    require(enabled(host) and not isolated(host) and purpose in MISSION_CHAT_PURPOSES,
+            "mission_cognition_gateway_denied")
+    cognition = host.mission_cognition
+    require(cognition.stateless is None, "mission_cognition_gateway_denied")
     store = host.missions
     mid = mission["mission_id"]
     registry = cognition.registry
     cid = registry.get("mission")
     with transaction(store) as db:
-        claim = _claim_row(db, mission, purpose)
+        claim = claim_for(db, mission)
         row = db.execute("""SELECT intent FROM project_cognitive_responses
-            WHERE purpose=? AND attempt_id=?""", (purpose, mid)).fetchone()
+            WHERE purpose=? AND attempt_id=?""", (purpose, attempt_id)).fetchone()
         if row is not None:
             # A first-chat receipt may already have been registered before a
             # crash. Restore the original route, not a new continuation.
@@ -110,11 +124,9 @@ def turn(host, mission, generation, purpose):
             require(bound is None or bound == cid, "mission_cognition_chat_changed")
         else:
             bound = cid
-    prompt = (review_prompt(mission, cognition.agent_name, canonical_context=True)
-              if review else mission_prompt(mission, cognition.agent_name, canonical_context=True))
     wire = render_prompt(prompt)
     snapshot = canonical(dict(mission=mission, claim=list(claim)))
-    intent = bind_intent(attempt_id=mid, purpose=purpose, generation=generation,
+    intent = bind_intent(attempt_id=attempt_id, purpose=purpose, generation=generation,
         snapshot_bytes=snapshot, wire_prompt=wire, mode="continuing-persistent-high" if bound is not None else
         "fresh-persistent-high", max_chars=10000, max_bytes=40000, bound_conversation_id=bound)
     known = {registry.main_id, registry.get("coordinator"), registry.get("developer")}
@@ -126,7 +138,8 @@ def turn(host, mission, generation, purpose):
         if current is None or current["mission_id"] != mid or current["status"] != "active":
             return False
         try:
-            current_claim = _claim_row(db, current, purpose)
+            current = normalize(current)
+            current_claim = claim_for(db, current)
         except ValueError:
             return False
         return canonical(dict(mission=current, claim=list(current_claim))) == snapshot
@@ -138,7 +151,7 @@ def turn(host, mission, generation, purpose):
             return False
         if bound is None and row is None and current_cid is not None:
             return False
-        return (source(db) and (not review or policy.execution_enabled and store._reviewable(mission)))
+        return source(db) and policy_live(mission, policy)
 
     try:
         ack, receipt = fresh_exchange(host, lambda **kw: transaction(store, **kw),
@@ -167,4 +180,4 @@ def turn(host, mission, generation, purpose):
         decode_receipt(intent, ack, receipt, forbidden_ids=known)
     except ResponseError as exc:
         raise CognitionFailure("format_json") from exc
-    return parse_decision(receipt.observation.raw)
+    return parse_decision(receipt.observation.raw,detailed=detailed)

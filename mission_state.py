@@ -1673,12 +1673,17 @@ class MissionStore:
                 decision_body=?,reason=? WHERE mission_id=? AND state='claimed'""",
                 (state,now,body,reason,mission_id)).rowcount == 1
 
-    def recover_accumulated_reviews(self, *, enabled: bool):
+    def recover_accumulated_reviews(self, *, enabled: bool, durable=False):
         with closing(self.journal._connect()) as db, db:
             self.journal._check_identity(db)
             now = int(self.clock())
-            db.execute("""UPDATE mission_accumulated_reviews SET state='interrupted',ended_at=?,
-                reason='restart_after_claim' WHERE state='claimed'""",(now,))
+            if durable:
+                from mission_extended_cognition import recover
+                db.execute("BEGIN IMMEDIATE")
+                recover(db,"accumulated",enabled=enabled,now=now)
+            else:
+                db.execute("""UPDATE mission_accumulated_reviews SET state='interrupted',ended_at=?,
+                    reason='restart_after_claim' WHERE state='claimed'""",(now,))
             if not enabled:
                 db.execute("""UPDATE mission_accumulated_reviews SET state='discarded',ended_at=?,
                     reason='cognition_disabled' WHERE state='ready'""",(now,))
@@ -1842,12 +1847,16 @@ class MissionStore:
                 ("returned" if work_status in ("completed","needs_review","failed","stopped","interrupted")
                  else "interrupted",work_status,mission_id,task_no))
 
-    def recover_native_tasks(self):
+    def recover_native_tasks(self, *, durable=False, enabled=True):
         with closing(self.journal._connect()) as db,db:
             self.journal._check_identity(db)
             db.execute("UPDATE mission_native_tasks SET state='interrupted' WHERE state IN ('reserved','bound')")
-            db.execute("""UPDATE mission_native_tasks SET review_state='interrupted',review_reason='restart_after_claim'
-                WHERE review_state='claimed'""")
+            if durable:
+                from mission_extended_cognition import recover
+                recover(db,"native_review",enabled=enabled,now=int(self.clock()))
+            else:
+                db.execute("""UPDATE mission_native_tasks SET review_state='interrupted',review_reason='restart_after_claim'
+                    WHERE review_state='claimed'""")
 
     def arm_verification_recovery(self, mission_id, task_no, sha, paths, *,
                                   owner_user_id, message_id, policy):
@@ -2212,12 +2221,17 @@ class MissionStore:
                    (state,now,json.dumps(decision,ensure_ascii=False) if decision else None,
                     json.dumps(result,ensure_ascii=False),mission_id)).rowcount == 1
 
-    def recover_continuation_previews(self, *, enabled: bool):
+    def recover_continuation_previews(self, *, enabled: bool, durable=False):
         with closing(self.journal._connect()) as db, db:
             self.journal._check_identity(db)
             now = int(self.clock())
-            db.execute("""UPDATE mission_continuation_preview SET state='interrupted',ended_at=?
-                          WHERE state='claimed'""",(now,))
+            if durable:
+                from mission_extended_cognition import recover
+                db.execute("BEGIN IMMEDIATE")
+                recover(db,"continuation",enabled=enabled,now=now)
+            else:
+                db.execute("""UPDATE mission_continuation_preview SET state='interrupted',ended_at=?
+                              WHERE state='claimed'""",(now,))
             if not enabled:
                 db.execute("""UPDATE mission_continuation_preview SET state='discarded',ended_at=?
                               WHERE state='ready'""",(now,))
@@ -2435,12 +2449,17 @@ class MissionStore:
                     (json.dumps(decision,ensure_ascii=False),now,mission_id))
             return changed == 1
 
-    def recover_recovery(self, *, enabled: bool):
+    def recover_recovery(self, *, enabled: bool, durable=False):
         with closing(self.journal._connect()) as db, db:
             self.journal._check_identity(db)
             now = int(self.clock())
-            db.execute("""UPDATE mission_cognition_recovery SET state='interrupted',ended_at=?,
-                reason='restart_after_claim' WHERE state='claimed'""",(now,))
+            if durable:
+                from mission_extended_cognition import recover
+                db.execute("BEGIN IMMEDIATE")
+                recover(db,"recovery",enabled=enabled,now=now)
+            else:
+                db.execute("""UPDATE mission_cognition_recovery SET state='interrupted',ended_at=?,
+                    reason='restart_after_claim' WHERE state='claimed'""",(now,))
             if not enabled:
                 db.execute("""UPDATE mission_cognition_recovery SET state='discarded',ended_at=?,
                     reason='cognition_disabled' WHERE state='ready'""",(now,))

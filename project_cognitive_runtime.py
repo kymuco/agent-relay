@@ -28,7 +28,11 @@ LANES = {
 }
 
 
-MISSION_CHAT_PURPOSES = frozenset(('mission.observe', 'mission.review'))
+MISSION_CHAT_PURPOSES = frozenset((
+    'mission.observe', 'mission.review', 'mission.observe.recovery',
+    'mission.review.recovery', 'mission.review.accumulated',
+    'mission.review.accumulated.recovery', 'mission.continuation.preview',
+))
 
 
 def mode(value):
