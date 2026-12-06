@@ -143,3 +143,19 @@ class BootstrapTests(TestCase):
         self.config.work_ci_verify=False
         with self.assertRaises(ValueError):
             factory_from_env(self.env,self.config)
+
+
+    def test_pa01d_agency_requires_explicit_ack_and_complete_config(self):
+        with self.assertRaisesRegex(ValueError,"gateway_agency_requires_cwa_gateway"):
+            factory_from_env({"GATEWAY_AGENCY_ACK":"on"},self.config)
+        with self.assertRaisesRegex(ValueError,"gateway_agency_ack_invalid"):
+            factory_from_env({**self.env,"GATEWAY_AGENCY_ACK":"yes"},self.config)
+        with self.assertRaisesRegex(ValueError,"gateway_agency_requires_project_runtime_and_settlement"):
+            factory_from_env({**self.env,"GATEWAY_AGENCY_ACK":"on"},self.config)
+        for k in ("project_agency_enabled","project_agency_runtime_enabled","project_agency_settlement_enabled"):
+            setattr(self.config,k,True)
+        with patch.object(BrowserlessHTTPClient,"__init__",return_value=None):
+            runtime=factory_from_env({**self.env,"GATEWAY_AGENCY_ACK":"on"},self.config)(self.host)
+            self.assertTrue(runtime.bridge.agency_enabled)
+            default=factory_from_env(self.env,self.config)(self.host)
+            self.assertFalse(default.bridge.agency_enabled)
