@@ -102,7 +102,7 @@ class TrustedNativeWorkers:
         require(row == (src.update_id,decision.proposal_id,generation), "trusted_native_claim")
 
         def live():
-            item=host.work.feedback_snapshot(work_id)
+            item=host.work.native_binding(work_id)
             return (permitted() and host._run_permitted(generation)
                     and host.work.active(work_id) and self.allowed(host,project,repo)
                     and src.user_id in self.owners
@@ -110,6 +110,8 @@ class TrustedNativeWorkers:
                     and src.user_id in host.config.work_allowed_user_ids
                     and src.user_id in host.config.mission_allowed_user_ids
                     and item is not None and item.get("mission_id") is None
+                    and item.get("proposal_id")==decision.proposal_id
+                    and getattr(getattr(host,"_gateway_runtime",None),"native_workers",None) is self
                     and (item.get("project"),item.get("repository"),item.get("branch"),
                          item.get("delegation"),item.get("task")) ==
                         (project,repo,branch,delegation,task[:500]))
