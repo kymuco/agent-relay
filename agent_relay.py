@@ -1071,7 +1071,7 @@ class AgentRelay:
                 raise ValueError('Unsupported COLLABORATION_TRANSPORT')
             if config.collaboration_transport=='github':
                 from collaboration_cognition import DialogueStore
-                self.dialogues=DialogueStore(self.collaboration)
+                self.dialogues=DialogueStore(self.collaboration,durable=getattr(config,'cwa_collaboration_cognition_mode','legacy')=='durable-high')
                 if not config.collaboration_cognition_enabled:
                     self.dialogues.disable()
                 from collaboration_shared import configure as configure_shared
@@ -1252,7 +1252,7 @@ class AgentRelay:
             from mission_goal_cognitive_runtime import route_allowed as goal_route_allowed
             if not goal_route_allowed(self,client,params):
                 raise ValueError('cwa_goal_dispatch_route_denied')
-        elif purpose in ('collaboration.natural','collaboration.project') and getattr(self.config,'cwa_collaboration_cognition_mode','legacy') == 'durable-high':
+        elif purpose in ('collaboration.natural','collaboration.project','collaboration.dialogue') and getattr(self.config,'cwa_collaboration_cognition_mode','legacy') == 'durable-high':
             from collaboration_cognitive_runtime import route_allowed as collaboration_route_allowed
             if not collaboration_route_allowed(self,purpose,client,params):
                 raise ValueError('cwa_collaboration_dispatch_route_denied')
@@ -2856,7 +2856,7 @@ class AgentRelay:
                                       development_enabled=self.config.mission_execution_enabled,
                                       owners=self.config.mission_allowed_user_ids,
                                       shared_work_enabled=self.config.collaboration_shared_work,
-                                      shared_integration_enabled=self.config.collaboration_shared_integration)
+                                      shared_integration_enabled=self.config.collaboration_shared_integration,host=self)
                     self._tick_colab_native_bridge(dialogues,generation)
                     self._tick_shared_work(dialogues,generation)
                     if self.config.collaboration_shared_integration and permitted():
