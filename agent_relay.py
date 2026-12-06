@@ -1252,7 +1252,7 @@ class AgentRelay:
             from mission_goal_cognitive_runtime import route_allowed as goal_route_allowed
             if not goal_route_allowed(self,client,params):
                 raise ValueError('cwa_goal_dispatch_route_denied')
-        elif purpose in ('collaboration.natural','collaboration.project','collaboration.dialogue') and getattr(self.config,'cwa_collaboration_cognition_mode','legacy') == 'durable-high':
+        elif purpose in ('collaboration.natural','collaboration.project','collaboration.dialogue','collaboration.peer_review','collaboration.shared_goal') and getattr(self.config,'cwa_collaboration_cognition_mode','legacy') == 'durable-high':
             from collaboration_cognitive_runtime import route_allowed as collaboration_route_allowed
             if not collaboration_route_allowed(self,purpose,client,params):
                 raise ValueError('cwa_collaboration_dispatch_route_denied')
@@ -2731,7 +2731,7 @@ class AgentRelay:
         try:
             result=tick(dialogues,self.collaboration_client,generation,self.config.mission_allowed_user_ids,
                 permitted=permitted,verify=lambda cp,live:self._verify_shared_checkpoint(cp,live,generation),
-                send=self._cwa_send,cwa_client=self._collaboration_cwa_client,forbidden_ids=forbidden)
+                send=self._cwa_send,cwa_client=self._collaboration_cwa_client,forbidden_ids=forbidden,host=self)
         finally:
             self._native_worker_lock.release()
         if result and permitted():
@@ -2863,7 +2863,7 @@ class AgentRelay:
                         from collaboration_integration import tick
                         tick(dialogues,self.collaboration_client,generation,self.config.mission_allowed_user_ids,
                              permitted=permitted,send=self._cwa_send,cwa_client=self._collaboration_cwa_client,
-                             forbidden_ids=forbidden,revision_enabled=self.config.collaboration_shared_revision)
+                             forbidden_ids=forbidden,revision_enabled=self.config.collaboration_shared_revision,host=self)
                         self._tick_shared_completion(dialogues,generation,permitted,forbidden)
                 if natural is not None and permitted() and (not arbitration or selected in ("dynamic","project","natural")):
                     # Reuse the isolated collaboration CWA lane serially, not
