@@ -25,7 +25,7 @@ class CognitionGatewayTests(TestCase):
     def model(self,text):
         opener=Mock()
         opener.open.side_effect=lambda *a,**kw:response(text)
-        return GatewayCognition(ProposalTransport("groq","test-model","k"*32,opener=opener)),opener
+        return GatewayCognition(ProposalTransport("openai","test-model","k"*32,opener=opener)),opener
 
     def test_mission_claim_and_decision_without_cwa_or_remote_id(self):
         f=missions.CognitionTests()
