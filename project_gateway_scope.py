@@ -106,6 +106,56 @@ def task_contract(db,g,task_key):
         repository_id=scope["repository_id"],base=scope["base"],base_tree=scope["base_tree"],paths=paths)
 
 
+def child_contract(m):
+    """Historical shape only; never a substitute for the live parent gate."""
+    try:
+        origin=m.get("agency_origin")
+        if not isinstance(origin,dict) or m.get("shared_origin") is not None:
+            return None
+        c=origin.get("gateway_contract")
+        if (not isinstance(c,dict) or set(c)!={"schema","scope_sha256","repository_id","base","base_tree","paths"}
+                or c["schema"]!="project.gateway-child.v1"
+                or origin.get("settlement_policy")!=REMOTE_SETTLEMENT_POLICY
+                or origin.get("runtime_policy")!="continuous_activity_v1"
+                or not isinstance(c["scope_sha256"],str)
+                or len(c["scope_sha256"])!=64
+                or any(x not in "0123456789abcdef" for x in c["scope_sha256"])):
+            return None
+        data={k:c[k] for k in ("repository_id","base","base_tree","paths")}
+        if normalize(data)!=data:
+            return None
+        return c
+    except (ValueError,TypeError,KeyError,AttributeError,RecursionError):
+        return None
+
+
+def live_child(db,m,policy,now):
+    """Revalidate local authority in the caller's journal snapshot."""
+    try:
+        c=child_contract(m)
+        if c is None or not m["created_at"]<=now<m["expires_at"]:
+            return None
+        from project_agency_admission import _parent
+        from project_mission_fence import reason
+        parent=_parent(db,m["agency_origin"])
+        if (parent is None or not route_live(db,parent[0],policy)
+                or reason(db,m,now) is not None):
+            return None
+        return c
+    except (ValueError,TypeError,KeyError,AttributeError,RecursionError):
+        return None
+
+
+def remote_origin_live(db,m,policy,now):
+    """Preserve the existing shared lane and separately admit agency children."""
+    from collaboration_protocol import encode
+    if m.get("agency_origin") is not None:
+        return live_child(db,m,policy,now) is not None
+    origin=m.get("shared_origin")
+    return bool(isinstance(origin,dict) and origin.get("dynamic")
+                and encode(origin).decode("utf-8") in policy.dynamic_origins)
+
+
 class ProjectGatewayScope:
     def __init__(self,kernel):
         self.kernel=kernel
