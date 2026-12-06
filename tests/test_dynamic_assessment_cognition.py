@@ -31,7 +31,7 @@ class DynamicAssessmentCognitionTests(TestCase):
             control=f.control,_shutdown=Event(),_mission_policy=lambda generation:None)
         return f,host,lane
 
-    def transport(self,f,host,source,*,interrupt=False,wrong_model=False):
+    def transport(self,f,host,source,*,interrupt=False,wrong_model=False,wrapped=False):
         calls=[]
         def send(prompt,**params):
             from cwa_decision_receipts import PROMPT_SUFFIX
@@ -47,7 +47,10 @@ class DynamicAssessmentCognitionTests(TestCase):
             calls.append(prompt)
             if interrupt:
                 raise KeyboardInterrupt()
-            return SimpleNamespace(text=json.dumps(d),submitted_user_message_id="user",
+            raw=json.dumps(d)
+            if wrapped:
+                raw="```json\n"+raw+"\n```"
+            return SimpleNamespace(text=raw,submitted_user_message_id="user",
                 conversation=SimpleNamespace(conversation_id="fresh-assessment",message_id="assistant",finish_reason="stop"),
                 request=SimpleNamespace(requested_model="gpt-6-2-thinking",sent_model="gpt-6-2-thinking",
                     observed_model="gpt-6-2" if wrong_model else "gpt-6-2-thinking",
@@ -76,7 +79,7 @@ class DynamicAssessmentCognitionTests(TestCase):
             with self.subTest(source=source):
                 f,host,lane=self.fixture(source)
                 used=self.used(f,source)
-                calls=self.transport(f,host,source)
+                calls=self.transport(f,host,source,wrapped=True)
                 with patch.object(lane,"finish",side_effect=KeyboardInterrupt):
                     with self.assertRaises(KeyboardInterrupt):
                         self.run_lane(f,host,lane)
