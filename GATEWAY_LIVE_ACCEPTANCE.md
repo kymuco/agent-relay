@@ -1,10 +1,13 @@
-# CR-07 — bounded live CWA Gateway acceptance
+# CR-06 — bounded live CWA Gateway pre-acceptance
 
 Status: updated procedure for the CR-06 candidate only; not a live result,
 production authorization or evidence of completed CR-05/06 CI.
-Baseline: `5f22612b8b68de9349cd5e6e3afcbc29654b63c9` (SEC-02e4).
+Historical baseline: `5f22612b8b68de9349cd5e6e3afcbc29654b63c9` (SEC-02e4).
 CI: https://github.com/kymuco/agent-relay/actions/runs/47500052910
-Both Linux jobs passed before this procedure was prepared.
+Both historical Linux jobs passed before this procedure was prepared.
+The full CR-07 objective settlement experiment additionally needs independent
+source review, objective assessment and closure; this bounded mutation procedure
+alone is not evidence of that complete lifecycle.
 
 ## 1. Boundary
 
