@@ -35,8 +35,12 @@ def resolve_env_profile(env):
     """
     from project_cognitive_runtime import mode as validate_durable
     profile = env.get("CWA_COGNITION_PROFILE", "custom").strip().lower()
-    if profile not in ("custom", "durable-native"):
-        raise ValueError("CWA_COGNITION_PROFILE must be custom or durable-native")
+    if profile not in ("custom", "durable-native", "protected-cwa"):
+        raise ValueError("CWA_COGNITION_PROFILE must be custom, durable-native or protected-cwa")
+    if profile == "protected-cwa" and (
+            env.get("GATEWAY_MODE", "off").strip().lower() != "experimental"
+            or env.get("GATEWAY_MODEL_PROVIDER", "").strip() != "cwa"):
+        raise ValueError("protected-cwa requires experimental CWA Gateway")
     defaults = {
         "CWA_MODEL": ("model", "gpt-6", "gpt-6-2-thinking"),
         "CWA_REASONING_EFFORT": ("effort", "high", "high"),
@@ -54,6 +58,13 @@ def resolve_env_profile(env):
             if name in env and env[name].strip().lower() != durable:
                 raise ValueError("durable-native conflicts with " + name)
             result[field] = durable
+        elif profile == "protected-cwa":
+            # Gateway owns its temporary routes; never enable the Native
+            # persistent cognition adapters inside the protected profile.
+            target = durable if field in ("model", "effort") else legacy
+            if name in env and env[name].strip().lower() != target:
+                raise ValueError("protected-cwa conflicts with " + name)
+            result[field] = target
         else:
             value = env.get(name, legacy).strip().lower()
             if field in ("model", "effort"):
