@@ -16,12 +16,20 @@ def enabled(host):
 
 def route_allowed(host, purpose, client, params):
     from chatgpt_web_adapter import BrowserlessHTTPClient
-    return (enabled(host) and not isolated(host) and purpose in (*LANES, 'collaboration.dialogue')
+    from shared_review_cognition import PURPOSE_FILES
+    fields={"conversation", "temporary", "verify_final_text", "on_dispatch_identity"}
+    if purpose in PURPOSE_FILES:
+        fields.add("media")
+        media=params.get("media")
+        from pathlib import Path
+        if type(media) is not list or len(media)!=1 or not isinstance(media[0],(str,Path)) or Path(media[0]).name!=PURPOSE_FILES[purpose]:
+            return False
+    return (enabled(host) and not isolated(host) and purpose in (*LANES, 'collaboration.dialogue', *PURPOSE_FILES)
             and type(client) is BrowserlessHTTPClient
             and client is getattr(host, "_collaboration_cwa_client", None)
             and client is not getattr(host, "client", None)
             and host.config.model == "gpt-6-2-thinking" and host.config.effort == "high"
-            and set(params) == {"conversation", "temporary", "verify_final_text", "on_dispatch_identity"}
+            and set(params) == fields
             and params["conversation"] is None and params["temporary"] is False
             and params["verify_final_text"] is True and callable(params["on_dispatch_identity"]))
 
