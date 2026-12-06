@@ -37,6 +37,75 @@ def normalize(value):
                 base_tree=value["base_tree"],paths=sorted(paths))
 
 
+REMOTE_SETTLEMENT_POLICY=dict(schema_version=1,mode="bounded_gateway_evidence_and_settlement",
+    source_reads=1,completion_attempts=1,replay_interrupted=False,semantic_repair=False)
+
+
+def registered_scope(db,pid,owner,chat,agent_id):
+    """Revalidate the exact persisted owner receipt, without network I/O."""
+    from project_mission_fence import exists
+    require(exists(db,"project_gateway_scopes"),"gateway_project_scope_missing")
+    p=db.execute("SELECT alias,repository FROM persistent_projects WHERE id=? AND owner=? AND chat=?",
+                 (pid,owner,chat)).fetchone()
+    require(p is not None,"project_not_found")
+    row=db.execute("SELECT body,sha256 FROM project_gateway_scopes WHERE project_id=?",(pid,)).fetchone()
+    require(row is not None,"gateway_project_scope_missing")
+    body=json.loads(row[0])
+    require(type(body) is dict and set(body)=={"schema","project_id","alias","repository","agent_id",
+            "owner","chat","source_message_id","created_at","scope"}
+            and canonical(body)==row[0] and digest(body)==row[1]
+            and body["schema"]==SCHEMA and body["project_id"]==pid
+            and (body["alias"],body["repository"])==p
+            and body["agent_id"]==agent_id and body["owner"]==owner and body["chat"]==chat
+            and normalize(body["scope"])==body["scope"],"gateway_project_scope_corrupt")
+    receipt=db.execute("""SELECT owner,kind,request,result_id,created_at FROM project_changes
+        WHERE chat=? AND message_id=?""",(chat,body["source_message_id"])).fetchone()
+    require(receipt==(owner,"gateway_project_scope_registered",
+        canonical(dict(project_id=pid,scope=body["scope"])),row[1],body["created_at"]),
+        "gateway_project_scope_receipt")
+    return body,row[1]
+
+
+def parent_scope(db,g):
+    p=g["project"]
+    body,sha=registered_scope(db,p["id"],g["owner"],g["chat"],g["agent_id"])
+    require(sha==g["gateway_scope_sha256"] and body["alias"]==p["alias"]
+            and body["repository"]==p["repository"],"agency_gateway_scope_changed")
+    return body["scope"]
+
+
+def route_live(db,g,policy):
+    try:
+        scope=parent_scope(db,g)
+        p=g["project"]
+        return (policy.project_agency_enabled and policy.agency_runtime_enabled
+                and policy.execution_enabled and g["owner"] in policy.owners
+                and g["chat"]==policy.chat_id and g["generation"]==policy.generation
+                and policy.projects.get(p["alias"])==p["repository"]
+                and (p["alias"],p["repository"],scope["repository_id"]) in policy.agency_gateway_projects)
+    except (ValueError,TypeError,KeyError,AttributeError,RecursionError):
+        return False
+
+
+def task_contract(db,g,task_key):
+    scope=parent_scope(db,g)
+    oid=g["objective"]["id"]
+    require(db.execute("SELECT project_id FROM project_objectives WHERE id=?",(oid,)).fetchone()
+            ==(g["project"]["id"],),"agency_gateway_objective")
+    from project_commitment_mapping import mapped
+    require(not mapped(db,oid),"gateway_project_shared_origin")
+    _,tasks=TaskGraph._load(db,oid)
+    task=tasks.get(task_key)
+    require(task is not None and fingerprint(db,oid,task_key) is not None,
+            "gateway_project_task_not_ready")
+    require(not task["depends_on"],"gateway_project_dependency_uncomposed")
+    paths=task.get("gateway_paths")
+    require(type(paths) is list and paths_valid(tuple(paths))
+            and paths==sorted(paths) and set(paths)<=set(scope["paths"]),"gateway_project_task_scope")
+    return dict(schema="project.gateway-child.v1",scope_sha256=g["gateway_scope_sha256"],
+        repository_id=scope["repository_id"],base=scope["base"],base_tree=scope["base_tree"],paths=paths)
+
+
 class ProjectGatewayScope:
     def __init__(self,kernel):
         self.kernel=kernel
@@ -71,25 +140,10 @@ class ProjectGatewayScope:
 
     def _read(self,db,pid,owner,policy,selected):
         p=self.kernel.project(db,pid,owner,policy)
-        row=db.execute("SELECT body,sha256 FROM project_gateway_scopes WHERE project_id=?",(pid,)).fetchone()
-        require(row is not None,"gateway_project_scope_missing")
-        body=json.loads(row[0])
-        require(type(body) is dict and set(body)=={"schema","project_id","alias","repository","agent_id",
-                "owner","chat","source_message_id","created_at","scope"}
-                and canonical(body)==row[0] and digest(body)==row[1]
-                and body["schema"]==SCHEMA and body["project_id"]==pid
-                and body["alias"]==p["alias"] and body["repository"]==p["repository"]
-                and body["agent_id"]==self.kernel.journal.agent_id
-                and body["owner"]==owner and body["chat"]==policy.chat_id
-                and normalize(body["scope"])==body["scope"],"gateway_project_scope_corrupt")
-        receipt=db.execute("""SELECT owner,kind,request,result_id,created_at FROM project_changes
-            WHERE chat=? AND message_id=?""",(policy.chat_id,body["source_message_id"])).fetchone()
-        require(receipt==(owner,"gateway_project_scope_registered",
-            canonical(dict(project_id=pid,scope=body["scope"])),row[1],body["created_at"]),
-            "gateway_project_scope_receipt")
+        body,sha=registered_scope(db,pid,owner,policy.chat_id,self.kernel.journal.agent_id)
         current=p["scope_current"] and selected.get(p["alias"])==(
             p["repository"],body["scope"]["repository_id"])
-        return dict(contract=body,scope_sha256=row[1],route_current=current,
+        return dict(contract=body,scope_sha256=sha,route_current=current,
                     root_observed=False,execution_authorized=False)
 
     def show(self,pid,*,owner,policy,selected):
