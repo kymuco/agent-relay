@@ -18,7 +18,7 @@ def safe_code(value, fallback="initiative_format"):
     return value if isinstance(value, str) and value in CODES else fallback
 
 
-def initialize(db):
+def initialize(db, *, durable=False):
     db.execute("""CREATE TABLE IF NOT EXISTS negotiation_diagnostics (
         event_id TEXT PRIMARY KEY, dialogue_id TEXT NOT NULL,
         reason TEXT NOT NULL)""")
@@ -27,8 +27,9 @@ def initialize(db):
         attempt INTEGER NOT NULL, state TEXT NOT NULL,
         reason TEXT NOT NULL, snapshot BLOB NOT NULL)""")
     # A claimed repair may have been submitted before a crash. Never replay it.
-    db.execute("""UPDATE negotiation_recovery SET state='blocked',
-        reason='interrupted' WHERE state='claimed'""")
+    if not durable:
+        db.execute("""UPDATE negotiation_recovery SET state='blocked',
+            reason='interrupted' WHERE state='claimed'""")
 
 
 def actionable(caps):

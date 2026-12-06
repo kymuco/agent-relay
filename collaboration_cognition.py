@@ -60,7 +60,7 @@ class DialogueStore:
             initiative.initialize(db)
             shared.initialize(db)
             tasks.initialize(db)
-            recovery.initialize(db)
+            recovery.initialize(db,durable=durable)
             liveness.initialize(db)
             from collaboration_integration import initialize as initialize_integration
             initialize_integration(db)
@@ -222,7 +222,7 @@ class DialogueStore:
                 from formal_dialogue_cognitive_runtime import live
                 valid=valid and durable_policy is not None and live(db,self,claim,**durable_policy)
             outcome=failure or "discarded"
-            if self.durable and not valid:
+            if self.durable and not valid and failure is None:
                 outcome="discarded"
                 reason="discarded"
             reply_id=None

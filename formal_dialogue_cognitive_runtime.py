@@ -23,6 +23,19 @@ def startup(db, durable):
             AND NOT EXISTS (SELECT 1 FROM project_cognitive_responses r
                 WHERE r.purpose=? AND r.attempt_id=dialogue_turns.event_id
                 AND r.receipt IS NOT NULL)""", (PURPOSE,))
+        # A claimed repair survives only with its corresponding claimed turn
+        # and exact saved repair snapshot. Other uncertain repairs stay blocked.
+        for sid,root,attempt in db.execute("SELECT dialogue_id,root_id,attempt FROM negotiation_recovery WHERE state='claimed'").fetchall():
+            matches=[]
+            for (raw,) in db.execute("""SELECT s.snapshot FROM formal_cognitive_claims s
+                JOIN dialogue_turns t ON t.event_id=s.event_id
+                WHERE t.dialogue_id=? AND t.state='claimed'""",(sid,)):
+                claim=decode(raw)
+                repair=claim.get("recovery") or {}
+                if repair.get("root_id")==root and repair.get("attempt")==attempt:
+                    matches.append(claim)
+            if len(matches)!=1:
+                db.execute("UPDATE negotiation_recovery SET state='blocked',reason='interrupted' WHERE dialogue_id=?",(sid,))
     else:
         db.execute("UPDATE dialogue_turns SET state='interrupted' WHERE state='claimed'")
 
