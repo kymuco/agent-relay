@@ -125,5 +125,15 @@ def terminal_context(db,oid,p,owner,chat,agent_id):
                 criteria=[dict(criterion_id=x["criterion_id"],status=x["status"],
                     reason=x["reason"][:240]) for x in ev["criteria"][:8]] if ev else [],
                 source="historical_model_assessment",authority="none")
+        if "gateway_contract" in (g.get("agency_origin") or {}):
+            from mission_remote_goal_state import summary
+            remote=summary(db,mid)
+            if remote:
+                result["assessment"]=dict(state=remote["state"],reason=remote["reason"],
+                    contract_sha256=remote["contract_sha256"],evaluation_sha256=remote["evaluation_sha256"],
+                    criteria=remote["criteria"],source="historical_remote_model_assessment",authority="none")
+            if status=="completed" and completion and completion["completion_kind"]=="host_admitted_remote_model_assessment":
+                result["remote_result"]=dict(head_sha=completion["head_sha"],branch=completion["branch"],
+                    evidence_kind="workflow_status_only",integrated_into_base=False)
         items.append(result)
     return dict(total=count,items=items,authority="none")
