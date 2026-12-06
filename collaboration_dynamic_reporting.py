@@ -45,13 +45,19 @@ def visible_text(m,result,payload):
     # Do not echo untrusted worker prose, private evidence or model claims.
     if payload["status"]=="completed":
         head=payload["head_sha"]
+        # Repository names can contain the reserved protocol-marker prefix.
+        # Keep the existing rendering for previously admitted reports; use a
+        # plain full SHA when a link would violate the visible-text contract.
+        link=f"[commit `{head[:12]}`](https://github.com/{m['repository']}/commit/{head})"
+        reference=link if "agentrelay-" not in link.casefold() else f"commit `{head}`"
         text=(f"I've recorded the local completion of this commitment on "
-              f"[commit `{head[:12]}`](https://github.com/{m['repository']}/commit/{head}). "
+              f"{reference}. "
               "The result is still on an isolated branch; it has not been merged by this mission. "
               f"Completion record digest: `{payload['evidence_sha256']}`. "
               "Please verify the result independently before relying on it.")
         branch=result.get("branch")
-        if isinstance(branch,str) and re.fullmatch(r"[A-Za-z0-9_./-]{1,200}",branch):
+        if (isinstance(branch,str) and re.fullmatch(r"[A-Za-z0-9_./-]{1,200}",branch)
+                and "agentrelay-" not in branch.casefold()):
             text+=f" Branch: `{branch}`."
         if "evidence" in payload:
             d=payload["evidence"]
