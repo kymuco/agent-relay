@@ -243,6 +243,26 @@ class RemoteGoal:
                 (state,now,reason,encode(result) if result is not None else None,
                  digest(result) if result is not None else None,req["mission_id"])).rowcount==1
 
+    def criterion_status(self,mission,owner,criterion):
+        """Owner-scoped diagnostic. No raw model reasons or source in group."""
+        if not mission or mission.get("owner_user_id")!=owner:
+            return "Remote Goal Evaluation · criterion unavailable"
+        with closing(self.store.journal._connect()) as db:
+            self.store.journal._check_identity(db)
+            row=read(db,mission["mission_id"])
+            if (not row or not row["evaluation"]
+                    or (mission.get("remote_goal") or {}).get("evaluation_sha256")!=row["evaluation_sha256"]):
+                return "Remote Goal Evaluation · criterion unavailable"
+            item=next((x for x in row["evaluation"]["criteria"]
+                       if x["criterion_id"]==criterion),None)
+            if not item:
+                return "Remote Goal Evaluation · criterion unavailable"
+            return "\n".join(["Remote Goal Evaluation · "+criterion+" · "+item["status"],
+                "Evidence: "+", ".join(item["evidence_ids"]),
+                "Evaluation: "+row["evaluation_sha256"],
+                "Model rationale is retained in the local Host journal, not published to the group.",
+                "Assessment only; no completion or execution authority."])
+
     def recover(self):
         with closing(self.store.journal._connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
