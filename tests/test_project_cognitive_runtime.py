@@ -4,10 +4,13 @@ from types import SimpleNamespace
 from threading import Event
 from unittest import TestCase
 import json
+import sqlite3
 
 from agent_control import ControlState
 from cognitive_response_contract import bind_intent, bind_dispatch, Observation, capture_receipt, encode_receipt, restore_receipt
-from project_cognitive_runtime import turn, recover_lane, claim_or_pending
+from project_cognitive_runtime import turn, recover_lane, claim_or_pending, route_allowed
+from project_kernel import canonical
+from project_planning import prompt as planning_prompt
 import test_project_intent_cognition as intent_fixture
 import test_project_planning as planning_fixture
 import test_project_consolidation as knowledge_fixture
@@ -98,6 +101,62 @@ class ProjectCognitiveRuntimeTests(TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertTrue(lane.finish(claim, policy, decision=d, cid=cid))
                 self.assertFalse(lane.finish(claim, policy, decision=d, cid=cid))
+
+    def test_planning_prompt_roundtrip_preserves_exact_wire_bytes(self):
+        f, host, lane, policy, purpose, claim = self.fixture("planning")
+        reordered = json.loads(canonical(claim))
+        self.assertEqual(reordered, claim)
+        self.assertEqual(planning_prompt(reordered), planning_prompt(claim))
+
+    def test_stop_after_ack_fences_settlement_without_second_send(self):
+        f, host, lane, policy, purpose, claim = self.fixture("intent")
+        calls = self.transport(host, lane, json.dumps(f.decision(claim)), after=host.control.stop)
+        d, cid = turn(host, lane, claim, policy.generation, purpose)
+        self.assertTrue(host.control.paused)
+        self.assertIsNone(host.control.admit(policy.generation,
+            lambda: lane.finish(claim, policy, decision=d, cid=cid)))
+        self.assertTrue(lane.finish(claim, replace(policy, generation=host.control.generation()),
+                                    permitted=False))
+        self.assertIsNone(f.view(claim["intent_id"])["model_proposal"])
+        self.assertEqual(len(calls), 1)
+
+    def test_second_attempt_cannot_reuse_previous_user_identity(self):
+        f, host, lane, policy, purpose, claim = self.fixture("intent")
+        calls = self.transport(host, lane, json.dumps(f.decision(claim)))
+        d,cid = turn(host,lane,claim,policy.generation,purpose)
+        self.assertTrue(lane.finish(claim,policy,decision=d,cid=cid))
+        f.receive(msg=3)
+        second = lane.claim(policy)
+        self.assertIsNotNone(second)
+        # Reused ID rejected at the pre-POST callback; no second send.
+        # Use a transport that does not assume a single journal row.
+        second_calls = []
+        def duplicate(prompt, **params):
+            params["on_dispatch_identity"](dict(conversation_id=None, parent_message_id="root2",
+                                                 user_message_id="u", temporary=False))
+            second_calls.append(prompt)
+        host._cwa_send = duplicate
+        with self.assertRaises((ValueError, sqlite3.IntegrityError)):
+            turn(host,lane,second,policy.generation,purpose)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(second_calls, [])
+
+    def test_exact_native_callback_route(self):
+        from chatgpt_web_adapter import BrowserlessHTTPClient
+        from unittest.mock import Mock
+        client = object.__new__(BrowserlessHTTPClient)
+        host = SimpleNamespace(config=SimpleNamespace(cwa_project_cognition_mode="durable-high",
+                   model="gpt-6-2-thinking", effort="high"),
+                   client=Mock(), intent_cognition=SimpleNamespace(client=client))
+        params = dict(conversation=None, temporary=False, verify_final_text=True,
+                      on_dispatch_identity=lambda prepared: None)
+        self.assertTrue(route_allowed(host,"project.intent",client,params))
+        self.assertFalse(route_allowed(host,"project.planning",client,params))
+        self.assertFalse(route_allowed(host,"project.intent",Mock(),params))
+        self.assertFalse(route_allowed(host,"project.intent",client,{**params,"temporary":True}))
+        self.assertFalse(route_allowed(host,"project.intent",client,{**params,"verify_final_text":False}))
+        host._gateway_cwa_blocked=True
+        self.assertFalse(route_allowed(host,"project.intent",client,params))
 
     def test_wrong_model_no_receipt_no_replay(self):
         f, host, lane, policy, purpose, claim = self.fixture("intent")
