@@ -262,6 +262,7 @@ class Config:
     cwa_project_cognition_mode: str = 'legacy'
     cwa_goal_cognition_mode: str = 'legacy'
     cwa_mission_cognition_mode: str = 'legacy'
+    cwa_collaboration_cognition_mode: str = 'legacy'
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -329,6 +330,7 @@ class Config:
         project_mode = project_cognition_mode(os.getenv('CWA_PROJECT_COGNITION_MODE', 'legacy').strip().lower())
         goal_mode = project_cognition_mode(os.getenv('CWA_GOAL_COGNITION_MODE', 'legacy').strip().lower())
         mission_mode = project_cognition_mode(os.getenv('CWA_MISSION_COGNITION_MODE', 'legacy').strip().lower())
+        collaboration_mode = project_cognition_mode(os.getenv('CWA_COLLABORATION_COGNITION_MODE', 'legacy').strip().lower())
         work_enabled = os.getenv('WORK_ENABLED', 'off').strip().lower() in ('on', 'true', '1')
         work_allowed = numeric_ids(os.getenv('WORK_ALLOWED_USER_IDS', ''), 'WORK_ALLOWED_USER_IDS')
         work_projects = os.getenv('WORK_PROJECTS', '').strip()
@@ -396,6 +398,7 @@ class Config:
             cwa_project_cognition_mode=project_mode,
             cwa_goal_cognition_mode=goal_mode,
             cwa_mission_cognition_mode=mission_mode,
+            cwa_collaboration_cognition_mode=collaboration_mode,
             state_file=os.getenv('STATE_FILE', '.agent-relay-state.json'),
             control_file=os.getenv('CONTROL_FILE', '.agent-relay-control.json'),
             min_interval_seconds=interval,
@@ -713,6 +716,9 @@ class AgentRelay:
                 self._gateway_cwa_blocked or config.model != 'gpt-6-2-thinking' or config.effort != 'high'
                 or not config.mission_cognition_enabled):
             raise ValueError('Durable mission cognition requires a native GPT-6.2 High mission profile')
+        if project_cognition_mode(getattr(config,'cwa_collaboration_cognition_mode','legacy')) == 'durable-high' and (
+                self._gateway_cwa_blocked or config.model != 'gpt-6-2-thinking' or config.effort != 'high'):
+            raise ValueError('Durable collaboration cognition requires a native GPT-6.2 High profile')
         if self._gateway_cwa_blocked:
             validate_profile(config)
             (client,coordinator_client,developer_client,image_client,mission_client,
@@ -1039,7 +1045,7 @@ class AgentRelay:
                     self._natural_reader=NaturalReader(self.natural_collaboration,reader.request)
                     if getattr(config,"collaboration_natural_dialogue",False):
                         from collaboration_natural_dialogue import NaturalDialogue
-                        self.natural_dialogue=NaturalDialogue(self.natural_collaboration)
+                        self.natural_dialogue=NaturalDialogue(self.natural_collaboration,durable=getattr(config,'cwa_collaboration_cognition_mode','legacy')=='durable-high')
                         self._natural_post_request=GitHubDiscussion(config.collaboration_token,
                             config.collaboration_id,accounts,config.collaboration_threads).request
                         if getattr(config,"collaboration_dynamic_negotiation",False):
@@ -1056,7 +1062,7 @@ class AgentRelay:
                                 self.dynamic_native=DynamicNative(self.dynamic_negotiation)
                         if getattr(config,"collaboration_project_initiative",False):
                             from collaboration_project import ProjectContext
-                            self.project_context=ProjectContext(self.natural_collaboration)
+                            self.project_context=ProjectContext(self.natural_collaboration,durable=getattr(config,'cwa_collaboration_cognition_mode','legacy')=='durable-high')
             elif config.collaboration_transport=='http':
                 self.collaboration_client = MailboxClient(config.collaboration_url,config.collaboration_token)
                 self.collaboration = CollaborationStore(profile_directory(config.agent_profile)/'collaboration.sqlite3',
@@ -1246,6 +1252,10 @@ class AgentRelay:
             from mission_goal_cognitive_runtime import route_allowed as goal_route_allowed
             if not goal_route_allowed(self,client,params):
                 raise ValueError('cwa_goal_dispatch_route_denied')
+        elif purpose in ('collaboration.natural','collaboration.project') and getattr(self.config,'cwa_collaboration_cognition_mode','legacy') == 'durable-high':
+            from collaboration_cognitive_runtime import route_allowed as collaboration_route_allowed
+            if not collaboration_route_allowed(self,purpose,client,params):
+                raise ValueError('cwa_collaboration_dispatch_route_denied')
         elif "on_dispatch_identity" in params and (isolated(self)
                 or self.config.cwa_decision_mode != 'temporary-instant'
                 or purpose != 'collaboration.dynamic_negotiation'):
@@ -2883,12 +2893,12 @@ class AgentRelay:
                         if not progressed:
                             progressed=project_run(project,self.control,self._collaboration_cwa_client,self._cwa_send,
                                 generation=generation,owners=self.config.mission_allowed_user_ids,
-                                permitted=permitted,forbidden_ids=forbidden)
+                                permitted=permitted,forbidden_ids=forbidden,host=self)
                     if turn("natural") and not progressed and not publish_once(natural,self._natural_post_request,self.control,
                             generation=generation,owners=self.config.mission_allowed_user_ids,permitted=permitted):
                         run_turn(natural,self.control,self._collaboration_cwa_client,self._cwa_send,
                             generation=generation,owners=self.config.mission_allowed_user_ids,
-                            permitted=permitted,forbidden_ids=forbidden)
+                            permitted=permitted,forbidden_ids=forbidden,host=self)
                 if events and self._run_permitted(generation):
                     lines=["Collaboration · received (no execution)"]+[
                         f'{e["sender"]} · {e["type"]} · {e["commitment_id"] or e["event_id"]}' for e in events]
