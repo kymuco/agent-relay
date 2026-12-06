@@ -103,10 +103,18 @@ def checkpoint(m,binding,loop,operations):
             return None
         g=binding.grant
         origin=m.get("shared_origin")
-        if (not g.valid() or not valid_origin(origin) or not origin.get("dynamic")
+        if m.get("agency_origin") is not None:
+            from project_gateway_scope import child_contract
+            c=child_contract(m)
+            if (c is None or c["repository_id"]!=g.repository_id or tuple(c["paths"])!=g.paths
+                    or c["base"]["sha"]!=g.base_sha or c["base_tree"]!=binding.base_tree
+                    or (m.get("integration") or {}).get("base_ref")!=c["base"]["ref"]):
+                return None
+        elif (not valid_origin(origin) or not origin.get("dynamic")
                 or origin["dynamic"]["repository"]!=g.repository
-                or origin["dynamic"]["owner"]!=g.owner or tuple(origin["paths"])!=g.paths
-                or g.authority_id!=binding.mission_id or g.authority_id!=m["mission_id"]
+                or origin["dynamic"]["owner"]!=g.owner or tuple(origin["paths"])!=g.paths):
+            return None
+        if (not g.valid() or g.authority_id!=binding.mission_id or g.authority_id!=m["mission_id"]
                 or g.agent_id!=m["agent_id"] or g.owner!=m["owner_user_id"]
                 or g.chat!=m["chat_id"] or g.generation!=m["generation"]
                 or g.repository!=m["repository"] or g.branch!=m["integration_branch"]
@@ -114,7 +122,7 @@ def checkpoint(m,binding,loop,operations):
                 or m.get("renewal") or m.get("max_tasks")!=1 or m.get("max_worker_turns")!=1
                 or m.get("used_tasks")!=1 or m.get("used_worker_turns")!=1
                 or m.get("merge_allowed") is not False or m.get("scope")!="isolated_branches_only"
-                or m.get("semantic_repair") or m.get("agency_origin")
+                or m.get("semantic_repair")
                 or g.operations!=("read_file","create_branch","commit_files")):
             return None
         cp=snapshot_candidate({**m,"status":"active"})
