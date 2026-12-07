@@ -4847,7 +4847,7 @@ class AgentRelay:
                     lines.extend([f'Ветка: {report.branch}',
                         f'https://github.com/{report.repository}/tree/{report.commit_sha}',
                         f'https://github.com/{report.repository}/commit/{report.commit_sha}'])
-                 try:
+                try:
                     self.api.call("sendMessage",{"chat_id":self.config.chat_id,
                         "text":"\n".join(lines)[:3900],
                         "link_preview_options":{"is_disabled":True}})
