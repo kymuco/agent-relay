@@ -82,6 +82,49 @@ class RemoteGoalTests(TestCase):
         self.assertIn("untrusted DATA",prompt(self.m,c))
         self.assertIn("not structured test output",prompt(self.m,c))
 
+    def test_pa01d2_base_and_head_are_distinct_observed_evidence(self):
+        legacy=self.contract()
+        from mission_remote_evidence import observe,valid_observation
+        with (patch("mission_remote_evidence.observe_source",return_value=(self.obs["source"],"")),
+              patch("mission_remote_evidence.read_blob",return_value=b"old\n") as read):
+            obs,reason=observe(self.cp,permitted=lambda:True,enabled=True,comparative=True)
+        self.assertEqual(reason,"")
+        self.assertTrue(valid_observation(self.cp,obs))
+        read.assert_called_once_with(self.cp["source_request"]["repository"],self.f.old,
+                                     permitted=read.call_args.kwargs["permitted"])
+        c=_build(self.m,self.cp,obs)
+        self.assertIsNotNone(c)
+        self.assertNotEqual(c["contract_sha256"],legacy["contract_sha256"])
+        by_id={e["evidence_id"]:e for e in c["evidence"]}
+        self.assertEqual(by_id["RB01"]["facts"]["content"],"old\n")
+        self.assertEqual(by_id["RB01"]["facts"]["commit_sha"],self.cp["source_request"]["parent_sha"])
+        self.assertEqual(by_id["RF01"]["facts"]["commit_sha"],self.f.final)
+        self.assertIn("Compare matching paths",prompt(self.m,c))
+        self.assertFalse(by_id["RV01"]["facts"]["structured_test_results"])
+        self.assertTrue(parse(self.response(c,["RB01","RF01","RQ01","RV01"]),c)["all_satisfied"])
+        self.assertEqual(self.contract(),legacy)
+        for field,value in (("base_sha","f"*40),("total_bytes",99),("files",[])):
+            bad=deepcopy(obs)
+            bad["base_source"][field]=value
+            self.assertFalse(valid_observation(self.cp,bad))
+            self.assertIsNone(_build(self.m,self.cp,bad))
+        bad=deepcopy(obs)
+        bad["base_source"]["files"][0]["content"]="different"
+        self.assertFalse(valid_observation(self.cp,bad))
+
+    def test_pa01d2_wrong_old_blob_or_revocation_blocks_comparative_acquisition(self):
+        from mission_remote_evidence import observe
+        with (patch("mission_remote_evidence.observe_source",return_value=(self.obs["source"],"")),
+              patch("mission_remote_evidence.read_blob",return_value=b"wrong")):
+            self.assertEqual(observe(self.cp,permitted=lambda:True,enabled=True,comparative=True),
+                             (None,"blob_invalid"))
+        states=iter([True,False])
+        with (patch("mission_remote_evidence.observe_source",return_value=(self.obs["source"],"")),
+              patch("mission_remote_evidence.read_blob") as read):
+            self.assertEqual(observe(self.cp,permitted=lambda:next(states),enabled=True,comparative=True),
+                             (None,"grant_or_checkpoint_changed"))
+            read.assert_not_called()
+
     def test_model_assessment_requires_remote_refs_and_never_authorizes(self):
         c=self.contract()
         out=parse(self.response(c,["RF01","RQ01"]),c)
