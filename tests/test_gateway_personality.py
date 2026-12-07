@@ -9,6 +9,7 @@ from gateway_cognition import GatewayCognition
 from gateway_cwa import GatewayCwaTransport
 from gateway_runtime import GatewayRuntime
 from gateway_bootstrap import factory_from_env
+from chatgpt_web_adapter.exceptions import RequestError
 from cwa_cognitive_profiles import resolve_env_profile
 
 
@@ -56,6 +57,20 @@ class TrustedPersonalityTests(TestCase):
         self.assertNotIn("history",prompt.lower())
         self.assertNotIn("media",self.calls[0][2])
         self.permitted.assert_called_with(4)
+
+    def test_factory_personality_plain_text_and_optional_trailer(self):
+        text="Я передам поручение."
+        with self.send(text=text):
+            result=self.lane.reply(self.message,4,factory_projects={"demo":"owner/demo"},
+                factory_token="current-token",factory_context="Host activity: running")
+        self.assertEqual(result,text)
+        prompt=self.calls[-1][1]
+        self.assertIn("ordinary conversation",prompt)
+        self.assertIn("current-token",prompt)
+        self.assertIn("Host activity: running",prompt)
+        self.assertIn("web search, GitHub inspection",prompt)
+        self.assertNotIn("Do not call connectors",prompt)
+        self.assertTrue(prompt.endswith(self.message["text"]))
 
     def test_peer_non_owner_forward_reply_and_attachment_never_reach_client(self):
         bad=[{**self.message,"from":dict(id=10,is_bot=True)},
@@ -112,6 +127,36 @@ class TrustedPersonalityTests(TestCase):
             AgentRelay._gateway_main_reply(h,{**self.message,"reply_to_message":{}},4)
             temporary.assert_called_once()
             self.assertEqual(h.api.call.call_args.args[1]["text"],"temporary")
+
+    def test_safe_pre_dispatch_diagnostic_never_logs_provider_body(self):
+        secret="sensitive-provider-response-fixture"
+        error=RequestError("conversation prepare rejected: status=403: "+secret,
+            status_code=403,request_stage="conversation_prepare",body_preview=secret)
+        with patch.object(BrowserlessHTTPClient,"send",side_effect=error) as send, \
+                self.assertLogs("agentrelay",level="WARNING") as logs:
+            with self.assertRaisesRegex(ValueError,"gateway_personality_unavailable"):
+                self.lane.reply(self.message,4)
+            self.assertEqual(send.call_count,1)
+        report=" ".join(logs.output)
+        self.assertIn("phase=pre_dispatch",report)
+        self.assertIn("ack=no",report)
+        self.assertIn("request_stage=conversation_prepare",report)
+        self.assertIn("http=403",report)
+        self.assertNotIn(secret,report)
+        self.assertNotIn(self.message["text"],report)
+
+    def test_ack_rejection_diagnostic_does_not_log_claim(self):
+        claim=dict(source=dict(text=self.message["text"],owner=10,chat=-123,
+            message_id=5,generation=4),catalog=[],claim_sha256="f"*64)
+        reject=Mock(return_value=False)
+        with self.send(), self.assertLogs("agentrelay",level="WARNING") as logs:
+            with self.assertRaisesRegex(ValueError,"gateway_personality_unavailable"):
+                self.lane.reply(self.message,4,natural_claim=claim,natural_ack=reject)
+        reject.assert_called_once()
+        report=" ".join(logs.output)
+        self.assertIn("phase=dispatch_ack",report)
+        self.assertIn("reason=natural_ack_denied",report)
+        self.assertNotIn(claim["claim_sha256"],report)
 
     def test_configuration_is_opt_in_and_preserves_native_defaults(self):
         profile=dict(CWA_COGNITION_PROFILE="protected-cwa",GATEWAY_MODE="experimental",

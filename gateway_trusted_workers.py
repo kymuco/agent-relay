@@ -3,12 +3,15 @@
 Host routing/ownership only, NOT connector sandboxing. Native accounts can
 exercise their configured connector privileges outside Host enforcement.
 Never route a protected repository, autonomous mission or peer instruction
-through these persistent work chats. No new chats, retries or fallback.
+through these persistent work chats. Factory mode may create missing work
+chats lazily; no retries or fallback to another existing conversation.
 """
 from dataclasses import dataclass
 from types import MappingProxyType
 from contextlib import closing
 import sqlite3
+from threading import Lock
+from time import time
 
 from action_policy import Source, Decision, explicit_write, request_digest
 from capability_gateway import REPOSITORY, BRANCH
@@ -25,10 +28,12 @@ class NativeWork:
     source: Source
     decision: Decision
     request: str
+    factory: bool = False
 
 
 class TrustedNativeWorkers:
-    def __init__(self, coordinator, developer, registry, projects, owners):
+    def __init__(self, coordinator, developer, registry, projects, owners, *, factory_enabled=False,
+                 parallel_clients=None):
         require(type(coordinator) is BrowserlessHTTPClient
                 and type(developer) is BrowserlessHTTPClient and coordinator is not developer
                 and type(registry) is ChatRegistry, "trusted_native_clients")
@@ -38,10 +43,34 @@ class TrustedNativeWorkers:
                 for k,v in projects.items()), "trusted_native_projects")
         self.coordinator, self.developer, self.registry = coordinator, developer, registry
         self.projects, self.owners = MappingProxyType(dict(projects)), owners
-        self.ids = MappingProxyType({lane: registry.get(lane) for lane in ("coordinator","developer")})
-        require(all(identity(cid) for cid in self.ids.values())
-                and len({registry.main_id, *self.ids.values()}) == 3,
+        self.factory_enabled = factory_enabled is True
+        extras=dict(parallel_clients or {})
+        require(all(ChatRegistry.valid_lane(lane) and lane.startswith("developer-")
+                    and type(client) is BrowserlessHTTPClient for lane,client in extras.items()),
+                "trusted_native_parallel_clients")
+        self.clients=MappingProxyType(dict(coordinator=coordinator,developer=developer,**extras))
+        self.parallel_clients=MappingProxyType(extras)
+        require(len({id(c) for c in self.clients.values()})==len(self.clients),
+                "trusted_native_parallel_clients")
+        self._ids = {lane: registry.get(lane) for lane in self.clients}
+        self.ids = MappingProxyType(self._ids)
+        saved=[cid for cid in self.ids.values() if cid is not None]
+        require(all(identity(cid) for cid in saved)
+                and len({registry.main_id, *saved}) == len(saved)+1
+                and (self.factory_enabled or len(saved)==len(self.ids)),
                 "trusted_native_existing_chats_required")
+        self._chat_locks={lane:Lock() for lane in self.clients}
+        self._states={}
+        self._state_lock=Lock()
+
+    def chat_states(self, projects):
+        """Bounded Host observations, not private conversation contents."""
+        with self._state_lock:
+            return [dict(lane=lane,role="coordinator" if lane=="coordinator" else "developer",
+                         **(self._states[lane] if lane in self._states
+                            and projects.get(self._states[lane]["project"])==self._states[lane]["repository"]
+                            else {"state":"not_observed"}))
+                    for lane in self.clients]
 
     def allowed(self, host, project, repository):
         return (self.projects.get(project) == repository
@@ -50,8 +79,8 @@ class TrustedNativeWorkers:
                 and project in host.config.action_auto_projects
                 and not route_required(host, project, repository))
 
-    def authorize(self, host, observation, decision, source, message):
-        """Only exact, current, direct /execute start from a configured owner."""
+    def authorize(self, host, observation, decision, source, message, *, factory=False):
+        """Admit a current direct owner request; natural factory is explicit opt-in."""
         if (type(source) is not Source or type(decision) is not Decision
                 or type(message) is not dict or BLOCKED_FIELDS.intersection(message)
                 or decision.decision != "allow" or not matches(decision.proposal_id, DIGEST_RE)
@@ -71,14 +100,24 @@ class TrustedNativeWorkers:
                 or type(request) is not str or request_digest(request) != source.request_sha256
                 or not host._run_permitted(source.generation)):
             return None
-        explicit = explicit_write(request,host.bot_username)
-        if (explicit is None or explicit.action != "start_work"
-                or explicit.arguments != observation.arguments
-                or explicit.arguments["project"] != decision.project
-                or explicit.arguments["delegation"] != decision.delegation
-                or not self.allowed(host,decision.project,decision.repository)):
+        if not self.allowed(host,decision.project,decision.repository):
             return None
-        return NativeWork(source,decision,request)
+        if factory:
+            from capability_registry import BY_ACTION
+            if (not self.factory_enabled or request.lstrip().startswith("/")
+                    or decision.delegation!="coordinated"
+                    or observation.arguments != dict(project=decision.project,
+                        delegation="coordinated",task=request)
+                    or not BY_ACTION["start_work"].valid_arguments(observation.arguments)):
+                return None
+        else:
+            explicit = explicit_write(request,host.bot_username)
+            if (explicit is None or explicit.action != "start_work"
+                    or explicit.arguments != observation.arguments
+                    or explicit.arguments["project"] != decision.project
+                    or explicit.arguments["delegation"] != decision.delegation):
+                return None
+        return NativeWork(source,decision,request,factory=factory)
 
     def background(self, host, admission, *, work_id, project, repo, task,
                    generation, branch, delegation, human_request, permitted):
@@ -87,11 +126,15 @@ class TrustedNativeWorkers:
                 "trusted_native_binding")
         src, decision = admission.source, admission.decision
         command = explicit_write(human_request,host.bot_username)
+        scope_ok = (self.factory_enabled and delegation=="coordinated"
+                    and task==human_request and not human_request.lstrip().startswith("/")
+                    if admission.factory else
+                    command is not None and command.action=="start_work"
+                    and command.arguments==dict(project=project,delegation=delegation,task=task))
         require(human_request == admission.request and request_digest(human_request) == src.request_sha256
                 and generation == src.generation and project == decision.project
                 and repo == decision.repository and delegation == decision.delegation
-                and command is not None and command.action == "start_work"
-                and command.arguments == dict(project=project,delegation=delegation,task=task)
+                and scope_ok
                 and matches(branch, BRANCH) and branch.startswith("agentrelay/bot-"+str(host.bot_id)+"/"),
                 "trusted_native_binding")
         # Verify the existing one-shot dispatch record, without creating another grant.
@@ -101,10 +144,9 @@ class TrustedNativeWorkers:
                 (src.bot_id,src.chat_id,src.message_id)).fetchone()
         require(row == (src.update_id,decision.proposal_id,generation), "trusted_native_claim")
 
-        def live():
+        def binding_live():
             item=host.work.native_binding(work_id)
-            return (permitted() and host._run_permitted(generation)
-                    and host.work.active(work_id) and self.allowed(host,project,repo)
+            return (host.work.active(work_id) and self.allowed(host,project,repo)
                     and src.user_id in self.owners
                     and src.user_id in host.config.allowed_user_ids
                     and src.user_id in host.config.work_allowed_user_ids
@@ -116,18 +158,49 @@ class TrustedNativeWorkers:
                          item.get("delegation"),item.get("task")) ==
                         (project,repo,branch,delegation,task[:500]))
 
+        def live():
+            return permitted() and host._run_permitted(generation) and binding_live()
+
         require(live(), "trusted_native_stale")
+        store=getattr(host,"collaboration",None)
+
+        def peer_context():
+            return store.factory_context(repo) if self.factory_enabled and store is not None and live() else {}
+
+        def peer_send(peer,text,thread):
+            # Keep the original authorization; the peer decides whether its own
+            # active goal permits the suggestion. This does not start peer work.
+            if store is None or not live():
+                return None
+            def enqueue():
+                # ControlState.admit already holds the non-reentrant generation
+                # lock. Recheck only the work binding here, not permits/live.
+                if binding_live():
+                    return store.say(peer,repo,text,thread=thread,factory=True)
+            return host.control.admit(generation,enqueue)
+
+        def state(lane, **fields):
+            with self._state_lock:
+                old=self._states.get(lane,{})
+                if old.get("work_id")!=work_id:
+                    old={}
+                self._states[lane]=dict(old,project=project,repository=repo,work_id=work_id,
+                                        observed_at=int(time()),**fields)
 
         def send(prompt, *, purpose, client, **params):
             lane=purpose.removeprefix(f"work#{work_id}.")
-            expected={"coordinator":self.coordinator,"developer":self.developer}
-            require(lane in expected and purpose==f"work#{work_id}.{lane}"
-                    and client is expected[lane]
-                    and self.registry.get(lane)==self.ids[lane]
-                    and params==dict(model="gpt-6-2-thinking",reasoning_effort="high",
-                                     conversation=self.ids[lane])
-                    and live(), "trusted_native_route")
+            require(lane in self.clients and purpose==f"work#{work_id}.{lane}"
+                    and client is self.clients[lane], "trusted_native_route")
+            with self._chat_locks[lane]:
+                return send_locked(lane,prompt,client,params)
+
+        def send_locked(lane,prompt,client,params):
             cid=self.ids[lane]
+            expected=dict(model="gpt-6-2-thinking",reasoning_effort="high")
+            if cid is not None:
+                expected["conversation"]=cid
+            require(self.registry.get(lane)==cid and params==expected and live()
+                    and (cid is not None or self.factory_enabled), "trusted_native_route")
             edge=None
             def ack(value):
                 nonlocal edge
@@ -139,25 +212,41 @@ class TrustedNativeWorkers:
                         "trusted_native_ack")
                 edge=dict(value)
                 return None
+            state(lane,state="generating",wait_reason="")
             try:
-                result=client.send(prompt,**params,temporary=False,verify_final_text=True,
+                result=client.send(prompt,**dict(params,conversation=cid),temporary=False,verify_final_text=True,
                                    on_dispatch_identity=ack)
                 c,r=result.conversation,result.request
+                returned=c.conversation_id
                 require(edge is not None and r.parent_message_id==edge["parent_message_id"]
                         and result.submitted_user_message_id==edge["user_message_id"]
-                        and c.conversation_id==r.conversation_id==cid
+                        and identity(returned)
+                        and (returned==r.conversation_id==cid if cid is not None else
+                             r.conversation_id in (None,returned)
+                             and returned not in (edge["parent_message_id"],edge["user_message_id"]))
                         and identity(c.message_id)
-                        and c.message_id not in (cid,edge["parent_message_id"],edge["user_message_id"])
-                        and r.temporary is False and r.is_continuation is True
+                        and c.message_id not in (returned,edge["parent_message_id"],edge["user_message_id"])
+                        and r.temporary is False and r.is_continuation is (cid is not None)
                         and r.requested_model==r.sent_model==r.observed_model=="gpt-6-2-thinking"
                         and r.requested_reasoning_effort=="high"
                         and r.sent_reasoning_effort==r.observed_reasoning_effort=="extended"
                         and r.has_media is False and not r.handoff_recovery_mode
                         and c.finish_reason=="stop" and live(), "trusted_native_response")
+                if cid is None:
+                    # The first real work turn creates the chat. Persist the
+                    # canonical returned identity before any next dispatch.
+                    # ChatRegistry enforces uniqueness including other lanes
+                    # and the Personality; ProfileOwnership enforces profiles.
+                    self.registry.remember(lane,returned)
+                    self._ids[lane]=returned
+                state(lane,state="response_received")
                 return result
             except Exception:
+                state(lane,state="unknown")
                 raise ValueError("trusted_native_response_unavailable") from None
 
         return BackgroundDeveloper(self.coordinator,self.developer,self.registry,send,
             agent_name=host.agent_name,github_login=host.config.work_github_login,
-            model="gpt-6-2-thinking")
+            model="gpt-6-2-thinking",parallel_clients=self.parallel_clients if self.factory_enabled else {},
+            on_chat_state=state,peer_context=peer_context if self.factory_enabled else None,
+            peer_send=peer_send if self.factory_enabled else None)

@@ -117,12 +117,40 @@ class CollaborationStore:
             self._apply(db,event,"out",thread)
         return event
 
-    def say(self,peer,repository,text,*,thread=None):
-        event=message(self.agent,peer,repository,text)
+    def say(self,peer,repository,text,*,thread=None,factory=False):
+        event=message(self.agent,peer,repository,text,factory=factory)
         with closing(self.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
             self._apply(db,event,"out",thread)
         return event
+
+    def factory_context(self,repository):
+        """Only factory messages for this configured repo; no implicit grants."""
+        if repository not in self.repositories:
+            return {}
+        routes=sorted(t for t in self.threads if t.rsplit("#",1)[0]==repository)
+        if self.threads and not routes:
+            return {}
+        with closing(self.connect()) as db:
+            rows=db.execute("""SELECT e.body,e.sent,r.thread,
+                    max(CASE WHEN e.direction='in' THEN e.seq ELSE 0 END) OVER ()
+                FROM events e LEFT JOIN event_routes r ON r.event_id=e.event_id
+                WHERE e.outcome='applied' AND json_valid(CAST(e.body AS TEXT))
+                  AND json_extract(CAST(e.body AS TEXT),'$.type')='factory.message'
+                  AND json_extract(CAST(e.body AS TEXT),'$.payload.repository')=?
+                ORDER BY e.seq DESC LIMIT 20""",(repository,)).fetchall()
+        messages=[]
+        for raw,sent,thread,_ in reversed(rows):
+            e=decode(raw)
+            other=e["recipient"] if e["sender"]==self.agent else e["sender"]
+            if other not in self.peers or (self.threads and thread not in routes):
+                continue
+            messages.append(dict(event_id=e["event_id"],sender=e["sender"],
+                recipient=e["recipient"],text=e["payload"]["text"],thread=thread,
+                delivery=("received" if e["recipient"]==self.agent else "sent" if sent else "queued")))
+        return dict(agent=self.agent,repository=repository,peers=sorted(self.peers),
+                    threads=routes,messages=messages,
+                    received_cursor=rows[0][3] if rows else 0)
 
     def transition(self,cid,kind,payload=None):
         with closing(self.connect()) as db,db:

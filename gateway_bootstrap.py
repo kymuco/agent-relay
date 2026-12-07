@@ -61,8 +61,10 @@ def factory_from_env(env,config):
         raise ValueError("gateway_personality_ack_invalid")
     native_ack=env.get("GATEWAY_TRUSTED_NATIVE_ACK","off").strip().lower()
     native_raw=env.get("GATEWAY_TRUSTED_NATIVE_PROJECTS","").strip()
-    if native_ack not in ("off","on") or (native_ack=="on") != bool(native_raw):
+    if native_ack not in ("off","on","factory") or (native_ack!="off") != bool(native_raw):
         raise ValueError("gateway_trusted_native_ack_required")
+    if native_ack=="factory" and (personality_ack!="on" or getattr(config,"project_natural_control",False)):
+        raise ValueError("native_factory_requires_personality_and_no_legacy_natural_control")
     native_aliases=tuple(x.strip() for x in native_raw.split(",")) if native_raw else ()
     if (len(native_aliases)>16 or len(set(native_aliases))!=len(native_aliases)
             or any(not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}",x) for x in native_aliases)):
@@ -70,7 +72,7 @@ def factory_from_env(env,config):
     if mode=="off":
         if agency_ack=="on":
             raise ValueError("gateway_agency_requires_cwa_gateway")
-        if native_ack=="on":
+        if native_ack!="off":
             raise ValueError("gateway_trusted_native_requires_cwa_gateway")
         if personality_ack=="on":
             raise ValueError("gateway_personality_requires_cwa_gateway")
@@ -154,7 +156,7 @@ def factory_from_env(env,config):
         def forbidden():
             ids = {config.conversation_id}
             if registry is not None:
-                ids.update(registry.get(lane) for lane in ("coordinator", "developer", "mission"))
+                ids.update(registry.registered().values())
             return {x for x in ids if x}
         proposer=GatewayCwaTransport(BrowserlessHTTPClient(auth_file=str(auth_path)),
             host.events,host.control,forbidden=forbidden,
@@ -173,7 +175,11 @@ def factory_from_env(env,config):
             native_workers=TrustedNativeWorkers(
                 BrowserlessHTTPClient(auth_file=str(auth_path)),
                 BrowserlessHTTPClient(auth_file=str(developer_path)),
-                registry,native_projects,native_owners)
+                registry,native_projects,native_owners,factory_enabled=native_ack=="factory",
+                parallel_clients={lane:BrowserlessHTTPClient(auth_file=str(developer_path))
+                    for lane in sorted({lane for lane in registry.registered() if lane.startswith("developer-")}
+                                       | {"developer-01","developer-02"})}
+                    if native_ack=="factory" else {})
         adapter=GitHubMutationAdapter(token,opener=build_opener(ProxyHandler({}),NoRedirect()))
         ledger=GatewayLedger(host.events,host.control)
         from project_commitment_execution import allowed_in_transaction

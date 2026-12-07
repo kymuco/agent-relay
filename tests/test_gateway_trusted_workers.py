@@ -115,6 +115,70 @@ class MixedWorkersTests(TestCase):
         self.assertEqual([c[2]["conversation"] for c in self.calls],["old-controller","old-developer"])
         self.assertFalse(self.claims.claim(self.source,self.decision.proposal_id))
 
+    def test_continuous_coordinator_reuses_native_chats_and_verified_branch(self):
+        import json
+        from test_feedback_loop import ci_for, identity_for, route as verification_route
+        h=self.host
+        admission=self.admit()
+        wid=self.reserve()
+        h._background=Mock()
+        h.control=self.control
+        h.progress=None
+        h.api=Mock()
+        h.feedback_projects=frozenset()
+        h.artifact_projects=frozenset()
+        h.diagnostic_projects=frozenset()
+        h.local_tests={}
+        h.workspace_root=None
+        h.config.work_max_rounds=1
+        h.config.work_ci_verify=True
+        h.config.work_ci_wait_seconds=0
+        h._verification_capabilities=lambda project: {"cloud_ci":True,"local_presets":[]}
+        h._gateway_runtime.projects={"protected":("owner/protected",55)}
+        shas=["a"*40,"b"*40,"c"*40]
+        coordinator=[
+            dict(action="delegate",instruction="Implement the first part"),
+            dict(action="delegate",instruction="Fix the failed check"),
+            dict(action="delegate",instruction="Implement the remaining part"),
+            dict(action="finish",message="Objective achieved; checks passed."),
+        ]
+        developer=[dict(status="ready",repository="owner/native",branch=self.branch,
+            commit_sha=sha,summary="Work "+str(i),verification=verification_route())
+            for i,sha in enumerate(shas)]
+        original_fake=self.fake_send
+        # Retain the fixture's exact native dispatch ACK/response identity checks.
+        with original_fake():
+            send=BrowserlessHTTPClient.send
+            def fake(client,prompt,**kw):
+                result=send(client,prompt,**kw)
+                result.text=json.dumps((coordinator if client is self.coordinator else developer).pop(0))
+                return result
+            with patch.object(BrowserlessHTTPClient,"send",fake), \
+                 patch("agent_relay.verify_remote_branch",return_value=True), \
+                 patch("agent_relay.read_commit_identity",side_effect=[
+                     identity_for(sha,shas[i-1] if i else None) for i,sha in enumerate(shas)]), \
+                 patch("agent_relay.observe_ci",side_effect=[
+                     ci_for(shas[0],"failed"),ci_for(shas[1],"passed"),ci_for(shas[2],"passed")]) as ci:
+                AgentRelay._run_github_work(h,(wid,"native","implement feature"),
+                    self.source.generation,branch=self.branch,human_request=self.request,
+                    delegation="coordinated",native_admission=admission)
+        self.assertEqual(coordinator,[])
+        self.assertEqual(developer,[])
+        self.assertEqual(ci.call_count,3)
+        self.assertEqual([c[2]["conversation"] for c in self.calls],
+                         ["old-controller","old-developer"]*3+["old-controller"])
+        for i,call in enumerate([c for c in self.calls if c[0] is self.developer][1:]):
+            self.assertIn(shas[i],call[1])
+            self.assertIn(self.branch,call[1])
+            self.assertIn("implement feature",call[1])
+        snap=self.work.feedback_snapshot(wid)
+        self.assertEqual(snap["status"],"completed")
+        self.assertEqual(snap["stage"],3)
+        self.assertEqual(snap["result"]["commit_sha"],shas[-1])
+        self.assertEqual(snap["result"]["feedback"]["status"],"coordinator_finished")
+        self.assertEqual(snap["result"]["feedback"]["commits"],shas)
+        self.assertEqual(snap["result"]["coordinator_summary"],"Objective achieved; checks passed.")
+
     def test_owner_peer_forward_protected_alias_and_wrong_task_denied(self):
         for changes in ({"from":{"id":11,"is_bot":False}},
                         {"from":{"id":10,"is_bot":True}},{"forward_origin":{}},
@@ -173,6 +237,269 @@ class MixedWorkersTests(TestCase):
             self.message,h.work_repos)
         self.assertEqual(h._run_github_work.call_count,1)
 
+    def test_factory_natural_submission_preserves_owner_intention_and_deduplicates(self):
+        from action_bridge import Observation, ObservationJournal
+        h=self.host
+        self.workers.factory_enabled=True
+        h._background=Mock()
+        h._native_worker_lock=Lock()
+        h._shutdown=Event()
+        h.control=self.control
+        h.progress=None
+        h.action_journal=ObservationJournal(str(self.root/"observations.json"))
+        h._start_managed_thread=lambda thread:thread.run()
+        h._run_github_work=Mock()
+        h._evaluate_native=lambda *args,**kw:AgentRelay._evaluate_native(h,*args,**kw)
+        h._dispatch_native_action=lambda *args,**kw:AgentRelay._dispatch_native_action(h,*args,**kw)
+        request="@ragna продолжи разработку native по roadmap"
+        msg={**self.message,"text":request}
+        raw="Хорошо, передам фабрике.\n[[agentrelay_action]]\n"+__import__("json").dumps(
+            dict(turn="token",project="native")
+            )+"\n[[/agentrelay_action]]"
+        personality=Mock()
+        personality.reply.return_value=raw
+        with patch("agent_relay.new_turn_token",return_value="token"):
+            reply=AgentRelay._factory_personality_reply(h,personality,self.workers,msg,
+                self.source.generation,1)
+            self.assertIn("Хорошо, передам фабрике.",reply)
+            self.assertIn("принята",reply)
+            self.assertNotIn("agentrelay_action",reply)
+            self.assertIsNone(AgentRelay._factory_personality_reply(h,personality,self.workers,msg,
+                self.source.generation,1))
+            personality.reply.return_value="Работа продолжается."
+            self.assertEqual(AgentRelay._factory_personality_reply(h,personality,self.workers,
+                {**msg,"text":"@ragna как дела?","message_id":7},self.source.generation,2),
+                "Работа продолжается.")
+        h._run_github_work.assert_called_once()
+        self.assertEqual(h._run_github_work.call_args.args[0][2],request)
+        admitted=h._run_github_work.call_args.kwargs["native_admission"]
+        self.assertTrue(admitted.factory)
+        self.assertEqual(admitted.request,request)
+        worker=self.workers.background(h,admitted,work_id=1,project="native",repo="owner/native",
+            task=request,generation=self.source.generation,branch=self.work.record["branch"],
+            delegation="coordinated",human_request=request,permitted=lambda:True)
+        self.assertIsNotNone(worker)
+        self.workers.factory_enabled=False
+        with self.assertRaises(ValueError):
+            self.workers.background(h,admitted,work_id=1,project="native",repo="owner/native",
+                task=request,generation=self.source.generation,branch=self.work.record["branch"],
+                delegation="coordinated",human_request=request,permitted=lambda:True)
+
+    def test_parallel_native_developers_use_distinct_chats_and_branches(self):
+        import json
+        from threading import Barrier
+        from test_feedback_loop import ci_for, identity_for, route as verification_route
+        from github_work import parse_coordinator
+        self.registry.remember("developer-01","parallel-one")
+        self.registry.remember("developer-02","parallel-two")
+        extra={lane:object.__new__(BrowserlessHTTPClient)
+               for lane in ("developer-01","developer-02")}
+        self.workers=TrustedNativeWorkers(self.coordinator,self.developer,self.registry,
+            {"native":"owner/native"},frozenset({10}),factory_enabled=True,parallel_clients=extra)
+        self.host._gateway_runtime.native_workers=self.workers
+        admission=self.admit()
+        wid=self.reserve()
+        worker=self.background(admission,wid)
+        barrier=Barrier(2,timeout=5)
+        branch_by_lane={}
+        shas={"developer-01":"b"*40,"developer-02":"c"*40}
+        base="a"*40
+        def fake(client,prompt,**kw):
+            lane=next(k for k,v in extra.items() if v is client)
+            cid=self.registry.get(lane)
+            self.assertEqual(kw["conversation"],cid)
+            kw["on_dispatch_identity"](dict(conversation_id=cid,
+                parent_message_id="parent",user_message_id="user",temporary=False))
+            import re
+            branch=re.search(r"create EXACTLY this isolated work branch: ([^ .]+)",prompt).group(1)
+            branch_by_lane[lane]=branch
+            self.assertIn(base,prompt)
+            barrier.wait()
+            self.assertTrue(all(row["state"]=="generating" for row in
+                self.workers.chat_states({"native":"owner/native"})
+                if row["lane"].startswith("developer-")))
+            barrier.wait()
+            return SimpleNamespace(text=json.dumps(dict(status="ready",repository="owner/native",
+                branch=branch,commit_sha=shas[lane],summary="Implemented",verification=verification_route())),
+                submitted_user_message_id="user",request=SimpleNamespace(conversation_id=cid,
+                    parent_message_id="parent",requested_model="gpt-6-2-thinking",
+                    sent_model="gpt-6-2-thinking",observed_model="gpt-6-2-thinking",
+                    requested_reasoning_effort="high",sent_reasoning_effort="extended",
+                    observed_reasoning_effort="extended",temporary=False,is_continuation=True,
+                    has_media=False,handoff_recovery_mode=None),
+                conversation=SimpleNamespace(conversation_id=cid,message_id="assistant",finish_reason="stop"))
+        with patch.object(BrowserlessHTTPClient,"send",fake), \
+             patch("github_work.remote_branch_absent",return_value=True), \
+             patch("github_work.verify_remote_branch",return_value=True), \
+             patch("feedback_loop.read_commit_identity",side_effect=lambda repo,sha,**kw:identity_for(sha,base)), \
+             patch("github_ci.observe_ci",side_effect=lambda repo,branch,sha,**kw:ci_for(sha,"passed")):
+            results=worker.parallel_work(work_id=wid,repo="owner/native",branch=self.branch,base_sha=base,
+                authorized_task="implement feature",human_request=self.request,
+                instructions=["Part A","Part B"],workdir=self.root,ci_wait=0,permitted=lambda:True)
+        self.assertEqual(len(set(branch_by_lane.values())),2)
+        self.assertEqual([r["status"] for r in results],["verified","verified"])
+        self.assertEqual({r["commit_sha"] for r in results},set(shas.values()))
+        self.assertEqual(self.registry.registered(),ChatRegistry(str(self.root/"chats.json")).registered())
+        self.assertEqual(parse_coordinator('{"action":"delegate_parallel","instructions":["A","B"]}',
+            first=False,continuous=True,parallel_slots=2),("delegate_parallel",["A","B"]))
+        with self.assertRaises(ValueError):
+            parse_coordinator('{"action":"delegate_parallel","instructions":["A","B"]}',
+                first=False,continuous=True,parallel_slots=1)
+
+    def test_coordinator_can_send_and_receive_factory_notes_in_normal_turn(self):
+        import json
+        from collaboration_state import CollaborationStore
+        from collaboration_protocol import message
+        self.workers.factory_enabled=True
+        self.host.control=self.control
+        self.host.collaboration=CollaborationStore(self.root/"peer.sqlite3","ragna",
+            ["wolf"],["owner/native"])
+        store=self.host.collaboration
+        store.receive(message("wolf","ragna","owner/native","I am implementing B.",factory=True))
+        admission=self.admit()
+        wid=self.reserve()
+        worker=self.background(admission,wid)
+        with self.fake_send():
+            send=BrowserlessHTTPClient.send
+            def fake(client,prompt,**kw):
+                result=send(client,prompt,**kw)
+                self.assertIn("I am implementing B.",prompt)
+                result.text=json.dumps(dict(action="delegate",instruction="Implement A",
+                    peer_messages=[dict(peer="wolf",text="I will implement A.",thread=None)]))
+                return result
+            with patch.object(BrowserlessHTTPClient,"send",fake):
+                result=worker.next_step(work_id=wid,project="native",repo="owner/native",
+                    task="implement feature",report="verified",permitted=lambda:True)
+        self.assertEqual(result,("delegate","Implement A"))
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(store.pending()[0]["payload"]["text"],"I will implement A.")
+        self.assertEqual(store.pending()[0]["type"],"factory.message")
+        self.assertEqual(store.recent(),[])
+
+    def test_wait_peer_only_resumes_for_new_incoming_same_repository_note(self):
+        import json
+        from collaboration_state import CollaborationStore
+        from collaboration_protocol import message
+        self.workers.factory_enabled=True
+        self.host.control=self.control
+        self.host.collaboration=CollaborationStore(self.root/"wait.sqlite3","ragna",
+            ["wolf"],["owner/native","owner/other"])
+        store=self.host.collaboration
+        old=message("wolf","ragna","owner/native","Old note",factory=True)
+        store.receive(old)
+        worker=self.background(self.admit(),self.reserve())
+        waiting=Mock(return_value=True)
+        replies=[dict(action="wait_peer",message="Waiting for B"),
+                 dict(action="delegate",instruction="Integrate B")]
+        def poll(seconds):
+            self.assertEqual(len(self.calls),1)
+            self.assertEqual(self.workers.chat_states({"native":"owner/native"})[0]["state"],"waiting_peer")
+            if pause.call_count==1:
+                store.receive(old)  # duplicate
+                store.say("wolf","owner/native","Outgoing note",factory=True)
+                store.receive(message("wolf","ragna","owner/other","Wrong repo",factory=True))
+            else:
+                store.receive(message("wolf","ragna","owner/native","B ready at verified branch",factory=True))
+        with self.fake_send():
+            send=BrowserlessHTTPClient.send
+            def fake(client,prompt,**kw):
+                result=send(client,prompt,**kw)
+                if len(self.calls)==2:
+                    self.assertIn("B ready at verified branch",prompt)
+                result.text=json.dumps(replies.pop(0))
+                return result
+            with patch.object(BrowserlessHTTPClient,"send",fake), \
+                 patch("github_work.sleep",side_effect=poll) as pause:
+                decision=worker.next_step(work_id=1,project="native",repo="owner/native",
+                    task="implement feature",report="verified base",permitted=lambda:True,on_wait=waiting)
+        self.assertEqual(decision,("delegate","Integrate B"))
+        self.assertEqual(pause.call_count,2)
+        self.assertEqual([c[2]["conversation"] for c in self.calls],["old-controller"]*2)
+        self.assertEqual([c.args for c in waiting.call_args_list],[(True,"Waiting for B"),(False,"Waiting for B")])
+        self.assertTrue(self.work.active(1))
+
+    def test_wait_peer_stops_without_another_model_turn(self):
+        from collaboration_state import CollaborationStore
+        self.workers.factory_enabled=True
+        self.host.control=self.control
+        self.host.collaboration=CollaborationStore(self.root/"stop-wait.sqlite3","ragna",
+            ["wolf"],["owner/native"])
+        worker=self.background(self.admit(),self.reserve())
+        with self.fake_send():
+            send=BrowserlessHTTPClient.send
+            def fake(client,prompt,**kw):
+                result=send(client,prompt,**kw)
+                result.text='{"action":"wait_peer","message":"Waiting for peer"}'
+                return result
+            with patch.object(BrowserlessHTTPClient,"send",fake), \
+                 patch("github_work.sleep",side_effect=lambda _:self.control.stop()) as pause:
+                decision=worker.next_step(work_id=1,project="native",repo="owner/native",
+                    task="implement feature",report="verified",permitted=lambda:self.control.permits(self.source.generation),
+                    on_wait=lambda *args:True)
+        self.assertIsNone(decision)
+        self.assertEqual(pause.call_count,1)
+        self.assertEqual(len(self.calls),1)
+
+    def test_wait_peer_reply_arriving_during_coordinator_turn_is_not_lost(self):
+        from collaboration_state import CollaborationStore
+        from collaboration_protocol import message
+        self.workers.factory_enabled=True
+        self.host.control=self.control
+        self.host.collaboration=CollaborationStore(self.root/"race-wait.sqlite3","ragna",
+            ["wolf"],["owner/native"])
+        store=self.host.collaboration
+        worker=self.background(self.admit(),self.reserve())
+        with self.fake_send():
+            send=BrowserlessHTTPClient.send
+            def fake(client,prompt,**kw):
+                result=send(client,prompt,**kw)
+                if len(self.calls)==1:
+                    store.receive(message("wolf","ragna","owner/native","Already answered",factory=True))
+                    result.text='{"action":"wait_peer","message":"Waiting for peer"}'
+                else:
+                    self.assertIn("Already answered",prompt)
+                    result.text='{"action":"finish","message":"Goal achieved"}'
+                return result
+            with patch.object(BrowserlessHTTPClient,"send",fake),patch("github_work.sleep") as pause:
+                decision=worker.next_step(work_id=1,project="native",repo="owner/native",
+                    task="implement feature",report="verified",permitted=lambda:True,on_wait=lambda *args:True)
+        pause.assert_not_called()
+        self.assertEqual(decision,("finish","Goal achieved"))
+        self.assertEqual(len(self.calls),2)
+
+    def test_factory_creates_missing_work_chats_on_first_use_and_reuses_them(self):
+        registry=ChatRegistry(str(self.root/"fresh.json"),main_id="main")
+        extra=object.__new__(BrowserlessHTTPClient)
+        self.workers=TrustedNativeWorkers(self.coordinator,self.developer,registry,
+            {"native":"owner/native"},frozenset({10}),factory_enabled=True,
+            parallel_clients={"developer-01":extra})
+        self.host._gateway_runtime.native_workers=self.workers
+        self.assertEqual(registry.registered(),{})
+        worker=self.background(self.admit(),self.reserve())
+        clients={self.coordinator:"new-coordinator",self.developer:"new-developer",extra:"new-extra"}
+        calls=[]
+        def fake(client,prompt,**kw):
+            cid=kw["conversation"]
+            returned=clients[client]
+            calls.append(cid)
+            kw["on_dispatch_identity"](dict(conversation_id=cid,
+                parent_message_id="parent",user_message_id="user",temporary=False))
+            return SimpleNamespace(text="synthetic",submitted_user_message_id="user",
+                request=SimpleNamespace(conversation_id=returned,parent_message_id="parent",
+                    requested_model="gpt-6-2-thinking",sent_model="gpt-6-2-thinking",
+                    observed_model="gpt-6-2-thinking",requested_reasoning_effort="high",
+                    sent_reasoning_effort="extended",observed_reasoning_effort="extended",
+                    temporary=False,is_continuation=cid is not None,has_media=False,
+                    handoff_recovery_mode=None),
+                conversation=SimpleNamespace(conversation_id=returned,message_id="assistant",finish_reason="stop"))
+        with patch.object(BrowserlessHTTPClient,"send",fake):
+            for lane,client in (("coordinator",self.coordinator),("developer",self.developer),("developer-01",extra)):
+                self.assertEqual(worker._turn(lane,client,"first task",work_id=1),"synthetic")
+                self.assertEqual(worker._turn(lane,client,"next task",work_id=1),"synthetic")
+        self.assertEqual(calls,[None,"new-coordinator",None,"new-developer",None,"new-extra"])
+        self.assertEqual(ChatRegistry(str(self.root/"fresh.json"),main_id="main").registered(),
+            {"coordinator":"new-coordinator","developer":"new-developer","developer-01":"new-extra"})
+
     def test_missing_persistent_chat_and_overlapping_runtime_rejected(self):
         empty=ChatRegistry(str(self.root/"empty.json"),main_id="main")
         with self.assertRaises(ValueError):
@@ -199,6 +526,11 @@ class MixedWorkersTests(TestCase):
             GATEWAY_MODEL_PROVIDER="cwa",GATEWAY_GITHUB_TOKEN_FILE="token",
             GATEWAY_TRUSTED_NATIVE_ACK="on",GATEWAY_TRUSTED_NATIVE_PROJECTS="native")
         self.assertTrue(callable(factory_from_env(env,cfg)))
+        with self.assertRaises(ValueError):
+            factory_from_env({**env,"GATEWAY_TRUSTED_NATIVE_ACK":"factory"},cfg)
+        cfg.conversation_id="main"
+        self.assertTrue(callable(factory_from_env({**env,"GATEWAY_TRUSTED_NATIVE_ACK":"factory",
+            "GATEWAY_TRUSTED_PERSONALITY_ACK":"on"},cfg)))
         for key,value in (("GATEWAY_TRUSTED_NATIVE_ACK","off"),
             ("GATEWAY_TRUSTED_NATIVE_PROJECTS","protected"),("GATEWAY_TRUSTED_NATIVE_PROJECTS","other"),
             ("GATEWAY_MODEL_PROVIDER","groq"),("GATEWAY_MODE","off")):

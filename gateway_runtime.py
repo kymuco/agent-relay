@@ -55,7 +55,7 @@ class GatewayRuntime:
             from gateway_trusted_workers import TrustedNativeWorkers
             if type(native_workers) is not TrustedNativeWorkers or type(propose) is not GatewayCwaTransport:
                 raise ValueError("trusted_native_runtime")
-            clients=[propose._client,native_workers.coordinator,native_workers.developer]
+            clients=[propose._client,*native_workers.clients.values()]
             if personality is not None:
                 clients.append(personality._client)
             if (len({id(c) for c in clients})!=len(clients)

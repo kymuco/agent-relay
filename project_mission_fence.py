@@ -118,17 +118,23 @@ class MissionFence:
         return self.kernel.change(owner,policy,message_id,"task_mission_bound",
             dict(objective_id=oid,key=k,mission_id=mid,revision=revision),apply)
 
+    @staticmethod
+    def apply_pause(db,pid,value,now):
+        """Internal effect; caller must validate owner, scope and transaction."""
+        require(db.in_transaction and type(value) is bool,"mission_pause")
+        db.execute("""INSERT INTO project_mission_control VALUES (?,?)
+            ON CONFLICT(project_id) DO UPDATE SET paused=excluded.paused""",(pid,int(value)))
+        invalidate(db,now)
+        if value:
+            from project_agency_planning import invalidate_plans
+            invalidate_plans(db,now,project_id=pid)
+
     def set_pause(self,pid,value,*,owner,policy,message_id):
         pid=ident(pid)
         require(type(value) is bool,"mission_pause")
         def apply(db,now):
             self.kernel.project(db,pid,owner,policy,writable=True)
-            db.execute("""INSERT INTO project_mission_control VALUES (?,?)
-                ON CONFLICT(project_id) DO UPDATE SET paused=excluded.paused""",(pid,int(value)))
-            invalidate(db,now)
-            if value:
-                from project_agency_planning import invalidate_plans
-                invalidate_plans(db,now,project_id=pid)
+            self.apply_pause(db,pid,value,now)
             return pid
         return self.kernel.change(owner,policy,message_id,"project_mission_control",
             dict(project_id=pid,paused=value),apply)

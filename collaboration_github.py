@@ -24,8 +24,8 @@ MAX_RESPONSE_BYTES=8*1024*1024
 def render(event):
     validate(event)
     p=event["payload"]
-    if event["type"]=="conversation.message":
-        visible=p["text"]
+    if event["type"] in ("conversation.message","factory.message"):
+        visible=("Factory coordination: " if event["type"]=="factory.message" else "")+p["text"]
     elif event["type"]=="shared.mission.offered":
         m=p["manifest"]
         visible="Shared mission: "+m["goal"]+"\n\n"+"\n".join("- "+x for x in m["criteria"])+"\n\nManifest SHA-256: "+p["manifest_sha256"]

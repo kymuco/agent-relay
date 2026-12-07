@@ -63,7 +63,7 @@ def validate(event):
         return validate_event(event)
     if event["type"] in ("shared.mission.offered","shared.mission.joined"):
         return validate_shared(event)
-    if event["type"]=="conversation.message":
+    if event["type"] in ("conversation.message","factory.message"):
         if (not matches(event["event_id"],ID_RE) or not matches(event["collaboration_id"],ID_RE)
                 or event["commitment_id"] is not None or event["previous_event_id"] is not None
                 or not matches(event["sender"],AGENT_RE) or not matches(event["recipient"],AGENT_RE)
@@ -128,8 +128,8 @@ def proposal(sender,recipient,repository,sha,goal,criteria):
         payload=dict(goal=goal,repository=repository,commit_sha=sha,mode="read_only_review",criteria=criteria))
 
 
-def message(sender,recipient,repository,text,*,collaboration_id=None):
-    return validate(dict(protocol=PROTOCOL,type="conversation.message",event_id=new_id(),
+def message(sender,recipient,repository,text,*,collaboration_id=None,factory=False):
+    return validate(dict(protocol=PROTOCOL,type="factory.message" if factory else "conversation.message",event_id=new_id(),
         collaboration_id=collaboration_id or new_id(),commitment_id=None,previous_event_id=None,sender=sender,
         recipient=recipient,payload=dict(repository=repository,text=text)))
 
@@ -141,7 +141,7 @@ def advance(current,event):
     commitment record, not a permission to run tools.
     """
     validate(event)
-    if event["type"]=="conversation.message":
+    if event["type"] in ("conversation.message","factory.message"):
         raise ProtocolError("not_a_commitment")
     kind=event["type"].split(".")[1]
     if current is None:

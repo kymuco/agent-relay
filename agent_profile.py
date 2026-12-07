@@ -148,7 +148,9 @@ class ProfileOwnership:
                 raise ValueError("Conversation or bot belongs to another profile") from exc
 
     def _claim(self, db, lane: str, cid: str):
-        if lane not in {"main", "coordinator", "developer", "mission"} or not isinstance(cid, str) or not cid:
+        if (not isinstance(lane,str) or (lane not in {"main", "coordinator", "developer", "mission"}
+                and re.fullmatch(r"developer-0[1-8]",lane) is None)
+                or not isinstance(cid, str) or not cid):
             raise ValueError("Invalid profile conversation identity")
         db.execute("INSERT OR IGNORE INTO conversations VALUES (?, ?, ?)",
                    (self.profile, lane, cid))

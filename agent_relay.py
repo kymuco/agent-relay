@@ -258,6 +258,7 @@ class Config:
     project_intent_enabled: bool = False
     project_intent_cognition: bool = False
     project_intent_cognition_ack: bool = False
+    project_natural_control: bool = False
     cwa_decision_mode: str = 'legacy'
     cwa_project_cognition_mode: str = 'legacy'
     cwa_goal_cognition_mode: str = 'legacy'
@@ -479,6 +480,7 @@ class Config:
             project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
             project_intent_cognition=os.getenv('PROJECT_INTENT_COGNITION','off').strip().lower()=='on',
             project_intent_cognition_ack=os.getenv('PROJECT_INTENT_READ_ONLY_ACK','off').strip().lower()=='on',
+            project_natural_control=os.getenv('PROJECT_NATURAL_CONTROL_ACK','off').strip().lower()=='on',
             collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
@@ -731,6 +733,15 @@ class AgentRelay:
                     self._gateway_cognition = GatewayCognition(self._gateway_runtime.propose)
                     if self.mission_cognition is not None:
                         self.mission_cognition.stateless = self._gateway_cognition.mission_text
+            self.project_natural_control=None
+            if getattr(config,"project_natural_control",False):
+                from gateway_personality import TrustedPersonality
+                from project_natural_control import NaturalControl
+                if (self._gateway_runtime is None or type(self._gateway_runtime.personality) is not TrustedPersonality
+                        or not self._agency_gateway_projects() or self.project_agency is None
+                        or self.project_task_graph is None):
+                    raise ValueError("Natural project control requires trusted Personality and protected Gateway agency")
+                self.project_natural_control=NaturalControl(self.project_agency,self.project_task_graph)
         except BaseException:
             if self.profile_lease is not None:
                 self.profile_lease.close()
@@ -1496,6 +1507,7 @@ class AgentRelay:
                 return
             if self._consume_project_intent(update):
                 return
+            self._capture_natural_project(update)
             self.cursor.advance(update_id + 1)  # at-most-once CWA admission
         message = update.get('message') or {}
         chat = message.get('chat') or {}
@@ -1590,7 +1602,7 @@ class AgentRelay:
         from gateway_isolation import isolated
         if isolated(self):
             if addressed and not sender_is_bot:
-                self._gateway_main_reply(message,run_generation)
+                self._gateway_main_reply(message,run_generation,update_id=update_id)
             return
         # GIFs can arrive as MP4 documents or Telegram animations. Do not
         # auto-reply or send them to CWA on normal group traffic.
@@ -2011,7 +2023,112 @@ class AgentRelay:
                 self._stop_peer_reply()
             LOG.error('Ответ не завершён · update=%s · %s · без повтора', update_id, type(exc).__name__)
 
-    def _gateway_main_reply(self,message,generation):
+    def _capture_natural_project(self,update):
+        """Record eligible direct owner input before advancing Telegram cursor."""
+        lane=getattr(self,"project_natural_control",None)
+        if lane is None:
+            return False
+        runtime=getattr(self,"_gateway_runtime",None)
+        personality=getattr(runtime,"personality",None)
+        message=update.get("message") or {}
+        if (personality is None or not personality.accepts(message)
+                or not is_addressed(message,self.bot_username,self.bot_id,self.config.peers,
+                    self.config.allowed_user_ids,self.config.peer_bot_ids,self.config.bot_aliases)):
+            return False
+        generation=self.control.generation()
+        policy=self._mission_policy(generation)
+        if message["from"]["id"] not in policy.owners or not self._run_permitted(generation):
+            return False
+        try:
+            self.control.admit(generation,lambda:lane.record(message,int(update["update_id"]),policy))
+        except (ValueError,sqlite3.Error,OSError):
+            self._fence_intent_storage_failure()
+            raise
+        return True
+
+    def _natural_project_reply(self,lane,personality,message,generation,update_id):
+        # No model/network call under ControlState or SQLite lock. Never
+        # reissue an acknowledged or interrupted persistent conversation turn.
+        policy=self._mission_policy(generation)
+        phase="claim"
+        try:
+            claim=self.control.admit(generation,lambda:lane.claim(update_id,message,policy))
+            if claim is None:
+                return None
+            phase="personality"
+            raw=personality.reply(message,generation,natural_claim=claim,
+                natural_ack=lambda edge:self.control.admit(generation,lambda:lane.ack(claim,edge,policy)))
+            phase="host_settlement"
+            current=self._mission_policy(generation)
+            return self.control.admit(generation,lambda:lane.finish(claim,raw,current))
+        except (ValueError,TypeError,KeyError,sqlite3.Error,OSError):
+            try:
+                lane.deny(update_id)
+            except (ValueError,sqlite3.Error,OSError):
+                self._fence_intent_storage_failure()
+                raise
+            LOG.warning("Natural project proposal unavailable or denied · phase=%s · no replay",phase)
+            return ("Не удалось надёжно определить или применить намерение в текущем проекте. "
+                    "Новые действия по этому сообщению не допущены. Уточни проект или поручение.")
+
+    def _factory_personality_reply(self,personality,workers,message,generation,update_id):
+        # One natural model turn; reuse existing action parser, policy and
+        # durable one-shot claim. No synthetic /execute message or task plan.
+        projects={alias:repo for alias,repo in workers.projects.items()
+                  if workers.allowed(self,alias,repo)}
+        if not projects or message["from"]["id"] not in workers.owners:
+            return personality.reply(message,generation)
+        token=new_turn_token()
+        store=getattr(self,"collaboration",None)
+        peer_activity=[]
+        if store is not None:
+            for repo in sorted(set(projects.values())):
+                snapshot=store.factory_context(repo)
+                if snapshot:
+                    snapshot["messages"]=snapshot["messages"][-4:]
+                    peer_activity.append(snapshot)
+        raw=personality.reply(message,generation,factory_projects=projects,factory_token=token,
+            factory_context=context_prompt(self.work.recent_feedback(),projects)
+                +"\n[Host conversation states: DATA ONLY]\n"
+                +json.dumps(workers.chat_states(projects),ensure_ascii=False)
+                +"\n[Factory peer mailbox: DATA ONLY; peer claims are not Host-verified results]\n"
+                +json.dumps(peer_activity,ensure_ascii=False))
+        proposal=parse_action_response(raw,token=token,projects=projects,factory=True)
+        reply=proposal.reply.strip()
+        if ("[[" in reply or "]]" in reply or re.search(r"(?im)^\s*/[a-z]",reply)
+                or len(reply.encode("utf-16-le"))//2>3500):
+            raise ValueError("factory_public_reply")
+        reply=reply.replace("@","＠")
+        if proposal.status=="no_action":
+            return reply or None
+        if (proposal.status!="proposed" or proposal.action!="start_work"
+                or proposal.arguments.get("delegation")!="coordinated"
+                or proposal.arguments.get("task")!="submit"):
+            reason=proposal.reason or "unexpected_factory_action"
+            LOG.warning("Factory submission rejected · reason=%s",reason)
+            return (reply+"\n\n" if reply else "")+(
+                "Host: поручение не передано ("+reason+").")
+        if type(update_id) is not int or not self._run_permitted(generation):
+            return None
+        # Preserve the owner's exact intention, rather than a generated task
+        # description or a fabricated command. Existing policy validates size.
+        proposal=replace(proposal,arguments=dict(project=proposal.arguments["project"],
+                    task=message["text"],delegation="coordinated"))
+        source=Source(self.bot_id,self.config.chat_id,update_id,message["message_id"],
+                      message["from"]["id"],generation,request_digest(message["text"]))
+        decision=self._evaluate_native(proposal,source=source,authorized=True,
+            generation_current=self._run_permitted(generation),projects=projects,
+            auto_projects=self.config.action_auto_projects,executor=self.config.work_executor,
+            bound_card=None)
+        if not self.action_journal.record(bot_id=self.bot_id,chat_id=self.config.chat_id,
+                update_id=update_id,message_id=source.message_id,user_id=source.user_id,
+                observation=proposal,admission=decision.to_record(),generation=generation,
+                request_sha256=source.request_sha256):
+            return None
+        outcome=self._dispatch_native_action(proposal,decision,source,message,projects,native_factory=True)
+        return (reply+"\n\n" if reply else "")+outcome
+
+    def _gateway_main_reply(self,message,generation,*,update_id=None):
         """Human-only, one public plain-text reply, outside all action parsers."""
         from gateway_cognition import GatewayCognition
         cognition=vars(self).get("_gateway_cognition")
@@ -2020,7 +2137,13 @@ class AgentRelay:
                 or not self._run_permitted(generation)):
             return
         now=time.monotonic()
-        if now-self.last_send_time<self.config.min_interval_seconds:
+        lane=getattr(self,"project_natural_control",None)
+        personality_candidate=getattr(getattr(self,"_gateway_runtime",None),"personality",None)
+        factory_workers=getattr(getattr(self,"_gateway_runtime",None),"native_workers",None)
+        factory_mode=getattr(factory_workers,"factory_enabled",False) is True
+        natural=((lane is not None or factory_mode) and update_id is not None
+                 and personality_candidate is not None and personality_candidate.accepts(message))
+        if not natural and now-self.last_send_time<self.config.min_interval_seconds:
             return
         self.last_send_time=now
         try:
@@ -2034,7 +2157,18 @@ class AgentRelay:
                         or cognition._transport is not runtime.propose):
                     raise ValueError("gateway_personality_route_denied")
                 if personality.accepts(message):
-                    text=personality.reply(message,generation)
+                    if factory_mode:
+                        text=self._factory_personality_reply(personality,factory_workers,message,generation,update_id)
+                        if text is None:
+                            return
+                    elif lane is not None:
+                        if update_id is None:
+                            return
+                        text=self._natural_project_reply(lane,personality,message,generation,update_id)
+                        if text is None:
+                            return
+                    else:
+                        text=personality.reply(message,generation)
                 else:
                     # Ineligible input does not enter the trusted persistent chat.
                     text=cognition.main_text(agent_name=self.agent_name,message=message,
@@ -2148,8 +2282,11 @@ class AgentRelay:
                     continue
                 if self._consume_project_intent(item, acknowledge=False):
                     continue
-                self.cursor.advance(update_id + 1)
                 message = item.get('message') or {}
+                date=message.get("date")
+                if type(date) is int and date>startup_epoch:
+                    self._capture_natural_project(item)
+                self.cursor.advance(update_id + 1)
                 control = self._control_command(message)
                 if control:
                     # Respect human stop/resume written while offline, but
@@ -2929,9 +3066,28 @@ class AgentRelay:
                             generation=generation,owners=self.config.mission_allowed_user_ids,
                             permitted=permitted,forbidden_ids=forbidden,host=self)
                 if events and self._run_permitted(generation):
-                    lines=["Collaboration · received (no execution)"]+[
-                        f'{e["sender"]} · {e["type"]} · {e["commitment_id"] or e["event_id"]}' for e in events]
-                    self.api.call("sendMessage",{"chat_id":self.config.chat_id,"text":"\n".join(lines)[:3900]})
+                    # Factory notes are intended for the configured work channel.
+                    # GitHub keeps the readable discussion; local mailbox exposes
+                    # the text to the operator rather than opaque event IDs.
+                    for e in events:
+                        if e["type"]!="factory.message":
+                            continue
+                        repo=e["payload"]["repository"]
+                        text=f'Factory · {e["sender"]} → {e["recipient"]} · {repo}\n'
+                        if self.config.collaboration_transport=="github":
+                            links=[f'https://github.com/{t.rsplit("#",1)[0]}/issues/{t.rsplit("#",1)[1]}'
+                                   for t in self.config.collaboration_threads if t.rsplit("#",1)[0]==repo]
+                            text+="Discussion: "+ " ".join(links)
+                        else:
+                            text+=e["payload"]["text"].replace("@","＠")
+                        if self._run_permitted(generation):
+                            self.api.call("sendMessage",{"chat_id":self.config.chat_id,
+                                "text":text[:3900],"link_preview_options":{"is_disabled":True}})
+                    other=[e for e in events if e["type"]!="factory.message"]
+                    if other and self._run_permitted(generation):
+                        lines=["Collaboration · received (no execution)"]+[
+                            f'{e["sender"]} · {e["type"]} · {e["commitment_id"] or e["event_id"]}' for e in other]
+                        self.api.call("sendMessage",{"chat_id":self.config.chat_id,"text":"\n".join(lines)[:3900]})
             except Exception as exc:
                 LOG.warning("Collaboration sync deferred (%s)",type(exc).__name__)
         self._collaboration_thread=threading.Thread(target=exchange,name="AgentRelayCollaboration",daemon=True)
@@ -3762,7 +3918,7 @@ class AgentRelay:
                         auto_projects=auto_projects, executor=executor, work=work,
                         bound_card=bound_card)
 
-    def _dispatch_native_action(self, observation, decision, source, message, projects) -> str:
+    def _dispatch_native_action(self, observation, decision, source, message, projects, *, native_factory=False) -> str:
         """Live in-memory proposal only; reserve under the stop-generation lock."""
         if decision is None or decision.decision != 'allow':
             reason = decision.reason if decision is not None else 'invalid_proposal'
@@ -3809,7 +3965,7 @@ class AgentRelay:
         # A model proposal is not execution intent. Check the actual current
         # human command, independently of the proposal token.
         explicit = explicit_write(message['text'], self.bot_username)
-        if (explicit is None or explicit.action != observation.action
+        if not native_factory and (explicit is None or explicit.action != observation.action
                 or explicit.arguments != observation.arguments):
             return ('Host: действие не запущено (explicit_write_required). '
                     'Используй /execute@' + self.bot_username +
@@ -3818,6 +3974,8 @@ class AgentRelay:
         starting = observation.action == 'start_work'
         from gateway_isolation import isolated
         native_admission = None
+        if native_factory and (not isolated(self) or not starting):
+            return 'Host: фабрика недоступна.'
         if isolated(self):
             from gateway_runtime import GatewayRuntime
             from gateway_trusted_workers import TrustedNativeWorkers
@@ -3825,7 +3983,8 @@ class AgentRelay:
             workers = runtime.native_workers if type(runtime) is GatewayRuntime else None
             if not starting or type(workers) is not TrustedNativeWorkers:
                 return 'Host: в защищённом профиле ручное Native-исполнение недоступно для этого действия.'
-            native_admission = workers.authorize(self, observation, decision, source, message)
+            native_admission = (workers.authorize(self, observation, decision, source, message,factory=True)
+                                if native_factory else workers.authorize(self, observation, decision, source, message))
             if native_admission is None:
                 return 'Host: ручная Native-задача не допущена; защищённые проекты используют Gateway.'
         task = observation.arguments['task']
@@ -3972,6 +4131,8 @@ class AgentRelay:
         gateway_result = None
         stage = 'delegation'
         feedback_attempts = 0
+        factory_mode = native_admission is not None and delegation == 'coordinated'
+        factory_message = ''
         try:
             if delegation not in ('direct', 'coordinated'):
                 raise ValueError('Unknown delegation route')
@@ -4009,6 +4170,7 @@ class AgentRelay:
             feedback = None
             feedback_commits = []
             feedback_observations = []
+            parallel_results = []
             seen_trees = set()
             identity = None
             verified = False
@@ -4249,6 +4411,7 @@ class AgentRelay:
                         'remote_verified': verified, 'local_check': verification_note,
                         'verification': verification, 'ci': ci, 'workspace': workspace,
                         'execution': execution, 'diagnostic': diagnostic, 'feedback': feedback,
+                        **({'parallel_results': parallel_results} if parallel_results else {}),
                         **({'failure_evidence': failure_evidence} if failure_evidence is not None else {})}
 
             def save_feedback(state, summary=""):
@@ -4259,6 +4422,14 @@ class AgentRelay:
                 LOG.info('GitHub-задача #%s · feedback=%s · attempts=%s',
                          work_id, state, feedback_attempts)
                 return self.work.checkpoint_result(work_id, current_evidence())
+
+            def factory_wait(waiting, reason):
+                if not permitted():
+                    return False
+                note=('Coordinator ждёт сообщения коллеги: '+reason if waiting else
+                      'Coordinator получил новое сообщение коллеги')
+                return (save_feedback('coordinator_wait' if waiting else 'evaluating',reason if waiting else '')
+                        and self.work.update(work_id,'running',rounds,note=note[:350]))
 
             while True:
                 if not permitted():
@@ -4338,7 +4509,7 @@ class AgentRelay:
                              work_id, diagnostic['status'], diagnostic['reason'] or '-')
                     if not self.work.checkpoint_result(work_id, current_evidence()):
                         return
-                if not feedback_enabled or not verified or report.status != 'ready':
+                if not (feedback_enabled or factory_mode) or not verified or report.status != 'ready':
                     break
                 if not feedback_commits or feedback_commits[-1] != report.commit_sha:
                     feedback_commits.append(report.commit_sha)
@@ -4347,11 +4518,11 @@ class AgentRelay:
                     'sha': report.commit_sha, 'route': verification['route'] if verification else '',
                     'ci': ci['status'] if ci else '', 'local': execution['status'] if execution else '',
                     'diagnostic': diagnostic['status'] if diagnostic else '', 'issue': issue})
-                if not issue:
+                if not issue and not factory_mode:
                     if not save_feedback('resolved' if feedback_attempts else 'not_needed'):
                         return
                     break
-                if not repairable(verification, ci, execution):
+                if issue and not repairable(verification, ci, execution):
                     if not save_feedback('nonrepairable'):
                         return
                     break
@@ -4359,6 +4530,66 @@ class AgentRelay:
                     if not save_feedback('human_amendments_pending'):
                         return
                     break
+                if factory_mode:
+                    stage = 'feedback coordinator'
+                    if not save_feedback('evaluating'):
+                        return
+                    decision = background.next_step(work_id=work_id, project=project, repo=repo,
+                        task=original_task, report=json.dumps(current_evidence(),ensure_ascii=False),
+                        permitted=permitted,allow_parallel=not issue,on_wait=factory_wait,
+                        can_wait=lambda:not self.work.pending_snapshot())
+                    if decision is None or not permitted():
+                        return
+                    action, instruction = decision
+                    batch_observed = []
+                    if action == 'delegate_parallel':
+                        if issue or not verify_remote_branch(self.work_projects[project],repo,
+                                                             report.branch,report.commit_sha):
+                            feedback_issue = 'parallel_base_unavailable'
+                            break
+                        stage = 'feedback parallel developer'
+                        batch_observed = background.parallel_work(work_id=work_id,repo=repo,
+                            branch=report.branch,base_sha=report.commit_sha,
+                            authorized_task=original_task,human_request=human_request,
+                            instructions=instruction,workdir=self.work_projects[project],
+                            ci_wait=self.config.work_ci_wait_seconds,permitted=permitted)
+                        if not permitted():
+                            return
+                        parallel_results.extend(batch_observed)
+                        parallel_results=parallel_results[-16:]
+                        if not self.work.checkpoint_result(work_id,current_evidence()):
+                            return
+                        if self.work.pending_snapshot():
+                            feedback_issue = 'human_amendments_pending'
+                            break
+                        if any(item["status"]=="unknown" for item in batch_observed):
+                            feedback_issue = 'parallel_result_unknown'
+                            break
+                        decision=background.next_step(work_id=work_id,project=project,repo=repo,
+                            task=original_task,report=json.dumps({**current_evidence(),
+                                "parallel_batch":batch_observed,
+                                "integration_required":"Separate branches are not integrated. Delegate the needed reconciliation to the main Developer."},
+                                ensure_ascii=False),permitted=permitted,allow_parallel=False,
+                            on_wait=factory_wait,can_wait=lambda:not self.work.pending_snapshot())
+                        if decision is None or not permitted():
+                            return
+                        action,instruction=decision
+                        if action=="finish":
+                            feedback_issue='parallel_integration_required'
+                            factory_message=instruction
+                            break
+                    if action != 'delegate':
+                        factory_message = instruction
+                        if action == 'wait':
+                            feedback_issue = 'coordinator_wait'
+                        if not save_feedback('coordinator_wait' if action == 'wait' else
+                                             'coordinator_finished', instruction):
+                            return
+                        break
+                    if self.work.pending_snapshot():
+                        if not save_feedback('human_amendments_pending'):
+                            return
+                        break
                 # Before a new model write, verify the exact branch still points
                 # to the prior SHA and pin its source tree. API failure is a stop,
                 # not a reason to download/execute the repository.
@@ -4391,6 +4622,8 @@ class AgentRelay:
                     return
                 context = feedback_context(current_evidence(), excerpt)
                 context['artifact_requests'] = artifact_requests
+                if factory_mode and batch_observed:
+                    context['parallel_batch']=batch_observed
                 rounds += 1
                 if not self.work.update(work_id, 'running', rounds, note='Developer анализирует результат проверки'):
                     return
@@ -4402,11 +4635,18 @@ class AgentRelay:
                 scope = original_task
                 if authorized_amendments:
                     scope += '\nHuman-authorized amendments: ' + json.dumps(authorized_amendments, ensure_ascii=False)
-                candidate = background.repair(
-                    work_id=work_id, repo=repo, branch=report.branch,
-                    previous_sha=report.commit_sha, authorized_task=scope,
-                    human_request=human_request or original_task, feedback=context,
-                    verification_capabilities=self._verification_capabilities(project), permitted=permitted)
+                if factory_mode:
+                    candidate = background.continue_work(
+                        work_id=work_id, repo=repo, branch=report.branch,
+                        previous_sha=report.commit_sha, authorized_task=scope,
+                        human_request=human_request or original_task, instruction=instruction,
+                        observed=context, verification_capabilities=caps, permitted=permitted)
+                else:
+                    candidate = background.repair(
+                        work_id=work_id, repo=repo, branch=report.branch,
+                        previous_sha=report.commit_sha, authorized_task=scope,
+                        human_request=human_request or original_task, feedback=context,
+                        verification_capabilities=self._verification_capabilities(project), permitted=permitted)
                 if candidate is None or not permitted():
                     return
                 if candidate.status == 'blocked':
@@ -4457,7 +4697,10 @@ class AgentRelay:
                 failure_evidence = None
                 local_outputs.clear()
                 failure_output.clear()
-                if not preserves_checks(old_plan, verification):
+                if not (preserves_checks(old_plan, verification) or
+                        (factory_mode and old_plan.get('route') in ('none', 'unspecified')
+                         and old_plan.get('admission') != 'denied'
+                         and verification.get('admission') == 'admitted')):
                     feedback_issue = 'verification_weakened'
                     if not save_feedback(feedback_issue):
                         return
@@ -4494,6 +4737,7 @@ class AgentRelay:
                 'diagnostic': diagnostic, 'verification': verification, 'feedback': feedback,
                 **({'failure_evidence': failure_evidence} if failure_evidence is not None else {}),
                 'artifacts': artifacts,
+                **({'parallel_results': parallel_results} if parallel_results else {}),
                 'delegation': delegation,
                 'developer_status': report.status,
                 'repository': report.repository,
@@ -4504,7 +4748,11 @@ class AgentRelay:
                 'local_check': verification_note,
                 'pending_amendments': len(self.work.pending_snapshot()),
             }, ensure_ascii=False)
-            if delegation == 'coordinated':
+            if factory_mode:
+                # The same Coordinator has already decided after each observed
+                # result. A blocked/uncertain worker must not trigger a blind replay.
+                message = factory_message
+            elif delegation == 'coordinated':
                 stage = 'coordinator work review'
                 if not self.work.update(work_id, 'running', rounds, note='Coordinator проверяет отчёт'):
                     return
@@ -4541,6 +4789,9 @@ class AgentRelay:
             if feedback_issue:
                 target_status = 'needs_review'
                 title = 'Коммит подтверждён ранее; Feedback Loop: ' + feedback_issue
+            if factory_mode and target_status == 'completed' and not factory_message:
+                target_status = 'needs_review'
+                title = 'Coordinator не подтвердил достижение цели; ' + (feedback or {}).get('status', 'blocked')
             if verified and any(a['required'] and a['status'] != 'available' for a in artifacts):
                 target_status = 'needs_review'
                 title = 'Коммит подтверждён; обязательные артефакты недоступны'
@@ -4588,6 +4839,20 @@ class AgentRelay:
                               if feedback is not None else '') +
                              ''.join('\n' + artifact_label(a, include_url=True) for a in artifacts))[:3900],
                 })
+            if factory_mode and self._run_permitted(generation):
+                # A verified commit is not necessarily on the owner's intended
+                # target branch. Always show its actual location and Coordinator verdict.
+                lines=[f'Factory #{work_id} · {status}',message[:1000]]
+                if verified and report.status=="ready":
+                    lines.extend([f'Ветка: {report.branch}',
+                        f'https://github.com/{report.repository}/tree/{report.commit_sha}',
+                        f'https://github.com/{report.repository}/commit/{report.commit_sha}'])
+                try:
+                    self.api.call("sendMessage",{"chat_id":self.config.chat_id,
+                        "text":"\n".join(lines)[:3900],
+                        "link_preview_options":{"is_disabled":True}})
+                except Exception:
+                    LOG.warning("Factory result links unavailable")
             LOG.info('GitHub-задача #%s: %s · итераций %s',
                      work_id, status, rounds)
         except Exception as exc:
@@ -4603,12 +4868,12 @@ class AgentRelay:
                     LOG.warning('Post-commit failure observation unavailable (%s)',type(checkpoint_exc).__name__)
             # A failed/ambiguous feedback turn never erases prior verified evidence.
             terminal = 'needs_review' if stage.startswith('feedback') or feedback_attempts else 'failed'
-            if feedback_attempts:
+            if feedback_attempts or (factory_mode and stage.startswith('feedback')):
                 try:
                     save_feedback('ambiguous', 'Сбой этапа; автоматический повтор запрещён')
                 except Exception:
                     LOG.warning('Feedback checkpoint unavailable')
-            self.work.update(work_id, terminal, rounds if feedback_attempts else 0,
+            self.work.update(work_id, terminal, rounds if feedback_attempts or factory_mode else 0,
                              note='Ошибка этапа: ' + stage[:100])
             status_edited = (
                 self.progress.update(work_id, terminal,
@@ -6733,7 +6998,15 @@ class AgentRelay:
                         continue
                     if self._consume_project_intent(item):
                         continue
+                    natural_captured=self._capture_natural_project(item)
                     self.cursor.advance(update_id + 1)
+                    if natural_captured:
+                        if not self.control.paused:
+                            try:
+                                work_queue.put_nowait((item,self.control.generation()))
+                            except queue.Full:
+                                LOG.warning("Natural owner message recorded but queue full; no replay")
+                        continue
                     if self._handle_progress_callback(item):
                         continue
                     message = item.get('message') or {}

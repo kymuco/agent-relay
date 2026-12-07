@@ -194,6 +194,26 @@ class AgencyAdmission:
             db.execute("INSERT INTO project_task_mission_bindings VALUES (?,?,?,?,?)",
                 (mid,oid,t["key"],c["fingerprint"],rev))
             require(parent_reason(db,m,int(self.missions.clock())) is None,"agency_parent_not_live")
+            # A ready, independently scoped single-file task already contains
+            # the concrete instruction and acceptance criteria. Reuse it rather
+            # than pay for another model to paraphrase it. Consume the existing
+            # proposal slot and record its actual Host provenance. Dispatch,
+            # scope validation, Developer and verification remain unchanged.
+            if (automatic and standing_authority.is_standing(g)
+                    and len((origin.get("gateway_contract") or {}).get("paths",[]))==1
+                    and 0<len(m["goal"])<=1600):
+                from capability_registry import BY_ACTION
+                args=dict(project=m["project"],task=m["goal"],delegation="direct")
+                if BY_ACTION["start_work"].valid_arguments(args):
+                    decision=dict(action="propose_task",
+                        reason="Host direct task: reused the admitted project task verbatim; no planning model call.",
+                        task=m["goal"])
+                    require(db.execute("""UPDATE mission_cognition
+                        SET state='observed',claimed_at=?,ended_at=?,decision_body=?
+                        WHERE mission_id=? AND state='ready'""",
+                        (m["created_at"],m["created_at"],json.dumps(decision,ensure_ascii=False),mid)).rowcount==1,
+                        "agency_direct_task_missing")
+                    m=self.missions._with_cognition(db,m)
             return m
 
 

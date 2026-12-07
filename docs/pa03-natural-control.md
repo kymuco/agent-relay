@@ -1,0 +1,160 @@
+# PA-03a — Natural owner delegation (draft)
+
+Issue #24. One persistent GPT-6.2 High Personality turn returns a strict typed
+proposal, not an executable command. Host validates the actual Telegram source,
+current standing parent and graph snapshot, then can append one independent
+scoped task or apply the existing pause/resume/revoke fence. No new authority,
+merge, direct worker dispatch, dependency composition, arbitrary graph editing
+or automatic scope expansion. ActivityRuntime performs ordinary bounded admission.
+
+Opt-in: PROJECT_NATURAL_CONTROL_ACK=on with the existing protected Gateway agency
+and GATEWAY_TRUSTED_PERSONALITY_ACK=on. Commands remain available. Fresh addressed
+direct owner text only; ordinary discussion/clarification uses the same persistent
+conversation without task creation when the envelope selects talk/clarify.
+Interpretation is fallible; standing authority is the actual effect boundary, not
+proof of semantic intent. Multiple objectives require exact target disambiguation.
+Catalog limited to eight standing objectives; no silent truncation.
+
+Source receipt before Telegram cursor, exact claim, persisted CWA dispatch ACK,
+atomic typed local effect and decision receipt. Interrupted or ambiguous turns are
+not replayed; queued work lost on restart or queue overflow needs a fresh message.
+No automatic execution of historical backlog. Public effect/status feedback is
+Host-generated, not model claims. Natural pause has model latency and may lose a
+race to a graph update; /stop remains the immediate global emergency control.
+External submissions already sent cannot be undone. A project pause preserves the
+standing parent; revoke withdraws the selected grant. Global /stop changes the
+control generation and has the existing stronger invalidation semantics.
+
+The trusted persistent account may have plugins outside Host enforcement; the
+prompt prohibits tools but does not technically sandbox them. Separate protected
+Developer and Gateway remain mandatory for Host execution. This is a controlled
+draft, not a live result. Natural first-time authority setup, wider project
+discovery, broader directions, task revision/priority and reply-context delegation
+are not yet implemented. LIVE-16 remains pending.
+
+## LIVE-16 pre-dispatch incident
+
+Three owner messages were recorded and claimed but had no persisted dispatch ACK
+or admitted decision. The old generic failure cannot distinguish adapter bootstrap,
+conversation attachment, request preparation, identity validation or local ACK
+rejection. PA-03a.2 logs fixed phases, allowlisted request stages and HTTP status
+only, not raw provider errors, IDs or messages. No replay, alternate chat, model
+fallback, permission or effect changes. For named Ragna profiles configure
+BOT_ALIASES=Ragna,Рагна explicitly.
+
+## Direct single-file task fast path
+
+For automatically admitted standing Gateway children with one exact writable
+path and a goal fitting the existing task proposal contract, the Host copies
+the admitted task description verbatim into the existing initial proposal slot.
+The reason explicitly identifies the Host source and absence of a model call.
+This consumes the existing decision slot, does not add authority and is atomic
+with child admission. All Developer, dispatch, CI and settlement checks remain.
+Other missions retain the existing planner. Measure actual latency on a later
+comparable live run; this change alone does not shorten post-CI review.
+
+## Native continuous factory (separate from protected Gateway missions)
+
+The existing explicitly admitted trusted Native coordinated route now keeps its
+Coordinator and Developer conversations alive across verified work results.
+Coordinator may delegate another concrete task within the original human goal,
+finish or report a blocker. Subsequent Developer turns use the same branch and
+exact observed parent. Existing feedback checkpoints, CI and no-progress checks
+are reused; no new planner, assessor, database or configuration switch. Direct
+Native and Gateway mission routes are unchanged. A connector's actual privileges
+remain those of its configured account, not the prompt. The current single
+worker slot and interruption-on-restart behavior remain; parallelism, project
+continuity across restarts and natural Personality submission are not yet part
+of this change.
+
+### Native factory Personality interface
+
+The existing trusted Native opt-in accepts a new explicit value
+`GATEWAY_TRUSTED_NATIVE_ACK=factory`. Keep the exact Native project allowlist
+and separate persistent Coordinator/Developer conversations, and enable trusted
+Personality. Disable `PROJECT_NATURAL_CONTROL_ACK` for this Personality mode;
+protected projects retain their Gateway routes and cannot be silently moved to
+Native. Existing `on` remains explicit /execute only. Ordinary dialogue is
+plain prose; the existing optional action trailer submits the exact current
+owner message to the coordinated factory, not a model-authored task plan.
+Host validates the source, scope and existing one-shot dispatch claim. Recent
+scoped work snapshots provide read-only context to Personality. No automatic
+replay or concurrent Native slots are introduced. This is a trusted connector
+route, not an enforceable repository ACL. Peer dialogue and distributed work
+remain separate follow-ups. The factory currently stops at a wait decision or
+an interrupted/ambiguous operation; no automatic wake/reconciliation yet.
+
+### Personality tools and parallel Native workers
+
+Personality keeps its normal native tools; the factory is a delegation target,
+not a replacement for ChatGPT. The owner turn receives scoped Host task history
+and per-lane activity snapshots (no private chat transcript). Native connector
+permissions remain external to Host enforcement.
+
+Register existing distinct conversations as developer-01 through developer-08
+in the existing work chat registry, while the profile is stopped. In factory
+mode each registered slot gets its own CWA client. A Coordinator may delegate
+2 or more independent subtasks after the main working commit is verified.
+They run concurrently on separate branches from that exact commit; Host observes
+branch/parent and cloud CI separately. The Coordinator gets their reports and
+must delegate needed reconciliation to the main Developer before finishing.
+There is no automatic merge or claim that separate branch success implies
+integration. Unknown responses stop automatic continuation; live concurrency
+with the actual ChatGPT account still needs testing. The existing single active
+factory, primary initial serial step, and restart behavior remain unchanged.
+
+### Direct factory-to-factory coordination
+
+Factory mode reuses the configured CollaborationStore and HTTP mailbox or
+GitHub discussion transport. The existing message envelope has a separate
+`factory.message` type to keep these notes out of legacy dialogue cognition.
+Both profiles (and the HTTP mailbox server if used) need the updated code.
+On each existing Coordinator turn, include the configured same-repository
+peer mailbox and allow optional `peer_messages` alongside its normal decision.
+No additional model role or invocation. Notes use existing durable outbox,
+authentication, repository/thread scope and deduplication. GitHub delivery may
+make notes public; only send work information appropriate to the configured
+channel. Personality receives recent scoped peer notes and local chat state.
+Peer claims are not independent Host evidence or authority. Both factories
+must already have owner-authorized work in the same repository; a note does
+not launch an idle peer, grant connector privileges, or wake a stopped task.
+Waiting/restart recovery, continuous shared task claiming and integration of
+independently produced branches still require live validation and further work.
+
+### Waiting for a peer without losing the active work
+
+After a verified worker result, a Native Coordinator with configured peer
+mailbox can choose `wait_peer` (ordinary `wait` remains a terminal blocker).
+The current work slot stays active; its verified evidence and wait reason are
+checkpointed and visible to Personality. The existing work thread checks the
+local durable mailbox once a second. No model is called while waiting. A new
+applied incoming factory note in the same repository advances the incoming
+sequence cursor and resumes the exact Coordinator conversation, including if
+the note arrived during the decision turn. Old, duplicate, outgoing, and
+other-repository notes do not wake it. Stop/generation invalidation ends the
+wait; a pending human clarification takes the existing needs-review path.
+This is in-process continuation, not restart recovery or a grant to an idle
+peer. The first Coordinator turn still starts with delegation, and a waiting
+factory retains the existing single work slot. No new service or DB is needed.
+
+### Lazy work chat creation in factory mode
+
+Factory mode no longer requires manually registered Coordinator or Developer
+chats. Existing bindings are reused; missing lanes start a persistent CWA
+conversation on the first actual authorized turn, verify its response identity,
+and persist the returned conversation through the existing registry. Two extra
+Developer slots are available by default and their chats are created only when
+used. No empty bootstrap model turns. The explicit legacy Native mode retains
+its existing-chat contract; the Personality is never automatically replaced.
+
+### Factory LIVE-01 follow-up: visibility and natural submission
+
+Factory Personality only needs a compact current-turn/project trailer, while
+Host constructs the original-owner task and coordinated delegation. Legacy
+full trailers still work. Explicit rejection reasons are visible; ordinary
+conversation remains action-free. No automatic retry or new authority.
+Factory notes now show their content on the configured local Telegram
+interface for HTTP, or a link to the configured GitHub discussion for GitHub
+transport. A terminal factory report includes the actual verified commit and
+branch and the Coordinator's verdict, without exposing private chat IDs.
+Existing isolated working branches are unchanged by this patch.

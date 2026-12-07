@@ -16,7 +16,7 @@ _REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
 _STATES = ("evaluating", "resolved", "not_needed", "developer_finished",
            "developer_blocked", "identity_unavailable", "remote_changed",
            "no_progress", "verification_weakened", "nonrepairable",
-           "human_amendments_pending", "ambiguous")
+           "human_amendments_pending", "ambiguous", "coordinator_finished", "coordinator_wait")
 _MAX_BODY = 1024 * 1024
 
 
