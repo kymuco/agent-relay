@@ -136,3 +136,13 @@ wait; a pending human clarification takes the existing needs-review path.
 This is in-process continuation, not restart recovery or a grant to an idle
 peer. The first Coordinator turn still starts with delegation, and a waiting
 factory retains the existing single work slot. No new service or DB is needed.
+
+### Lazy work chat creation in factory mode
+
+Factory mode no longer requires manually registered Coordinator or Developer
+chats. Existing bindings are reused; missing lanes start a persistent CWA
+conversation on the first actual authorized turn, verify its response identity,
+and persist the returned conversation through the existing registry. Two extra
+Developer slots are available by default and their chats are created only when
+used. No empty bootstrap model turns. The explicit legacy Native mode retains
+its existing-chat contract; the Personality is never automatically replaced.

@@ -468,6 +468,39 @@ class MixedWorkersTests(TestCase):
         self.assertEqual(decision,("finish","Goal achieved"))
         self.assertEqual(len(self.calls),2)
 
+    def test_factory_creates_missing_work_chats_on_first_use_and_reuses_them(self):
+        registry=ChatRegistry(str(self.root/"fresh.json"),main_id="main")
+        extra=object.__new__(BrowserlessHTTPClient)
+        self.workers=TrustedNativeWorkers(self.coordinator,self.developer,registry,
+            {"native":"owner/native"},frozenset({10}),factory_enabled=True,
+            parallel_clients={"developer-01":extra})
+        self.host._gateway_runtime.native_workers=self.workers
+        self.assertEqual(registry.registered(),{})
+        worker=self.background(self.admit(),self.reserve())
+        clients={self.coordinator:"new-coordinator",self.developer:"new-developer",extra:"new-extra"}
+        calls=[]
+        def fake(client,prompt,**kw):
+            cid=kw["conversation"]
+            returned=clients[client]
+            calls.append(cid)
+            kw["on_dispatch_identity"](dict(conversation_id=cid,
+                parent_message_id="parent",user_message_id="user",temporary=False))
+            return SimpleNamespace(text="synthetic",submitted_user_message_id="user",
+                request=SimpleNamespace(conversation_id=returned,parent_message_id="parent",
+                    requested_model="gpt-6-2-thinking",sent_model="gpt-6-2-thinking",
+                    observed_model="gpt-6-2-thinking",requested_reasoning_effort="high",
+                    sent_reasoning_effort="extended",observed_reasoning_effort="extended",
+                    temporary=False,is_continuation=cid is not None,has_media=False,
+                    handoff_recovery_mode=None),
+                conversation=SimpleNamespace(conversation_id=returned,message_id="assistant",finish_reason="stop"))
+        with patch.object(BrowserlessHTTPClient,"send",fake):
+            for lane,client in (("coordinator",self.coordinator),("developer",self.developer),("developer-01",extra)):
+                self.assertEqual(worker._turn(lane,client,"first task",work_id=1),"synthetic")
+                self.assertEqual(worker._turn(lane,client,"next task",work_id=1),"synthetic")
+        self.assertEqual(calls,[None,"new-coordinator",None,"new-developer",None,"new-extra"])
+        self.assertEqual(ChatRegistry(str(self.root/"fresh.json"),main_id="main").registered(),
+            {"coordinator":"new-coordinator","developer":"new-developer","developer-01":"new-extra"})
+
     def test_missing_persistent_chat_and_overlapping_runtime_rejected(self):
         empty=ChatRegistry(str(self.root/"empty.json"),main_id="main")
         with self.assertRaises(ValueError):

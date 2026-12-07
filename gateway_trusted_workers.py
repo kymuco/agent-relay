@@ -3,7 +3,8 @@
 Host routing/ownership only, NOT connector sandboxing. Native accounts can
 exercise their configured connector privileges outside Host enforcement.
 Never route a protected repository, autonomous mission or peer instruction
-through these persistent work chats. No new chats, retries or fallback.
+through these persistent work chats. Factory mode may create missing work
+chats lazily; no retries or fallback to another existing conversation.
 """
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -51,10 +52,14 @@ class TrustedNativeWorkers:
         self.parallel_clients=MappingProxyType(extras)
         require(len({id(c) for c in self.clients.values()})==len(self.clients),
                 "trusted_native_parallel_clients")
-        self.ids = MappingProxyType({lane: registry.get(lane) for lane in self.clients})
-        require(all(identity(cid) for cid in self.ids.values())
-                and len({registry.main_id, *self.ids.values()}) == len(self.ids)+1,
+        self._ids = {lane: registry.get(lane) for lane in self.clients}
+        self.ids = MappingProxyType(self._ids)
+        saved=[cid for cid in self.ids.values() if cid is not None]
+        require(all(identity(cid) for cid in saved)
+                and len({registry.main_id, *saved}) == len(saved)+1
+                and (self.factory_enabled or len(saved)==len(self.ids)),
                 "trusted_native_existing_chats_required")
+        self._chat_locks={lane:Lock() for lane in self.clients}
         self._states={}
         self._state_lock=Lock()
 
@@ -184,14 +189,18 @@ class TrustedNativeWorkers:
 
         def send(prompt, *, purpose, client, **params):
             lane=purpose.removeprefix(f"work#{work_id}.")
-            expected=self.clients
-            require(lane in expected and purpose==f"work#{work_id}.{lane}"
-                    and client is expected[lane]
-                    and self.registry.get(lane)==self.ids[lane]
-                    and params==dict(model="gpt-6-2-thinking",reasoning_effort="high",
-                                     conversation=self.ids[lane])
-                    and live(), "trusted_native_route")
+            require(lane in self.clients and purpose==f"work#{work_id}.{lane}"
+                    and client is self.clients[lane], "trusted_native_route")
+            with self._chat_locks[lane]:
+                return send_locked(lane,prompt,client,params)
+
+        def send_locked(lane,prompt,client,params):
             cid=self.ids[lane]
+            expected=dict(model="gpt-6-2-thinking",reasoning_effort="high")
+            if cid is not None:
+                expected["conversation"]=cid
+            require(self.registry.get(lane)==cid and params==expected and live()
+                    and (cid is not None or self.factory_enabled), "trusted_native_route")
             edge=None
             def ack(value):
                 nonlocal edge
@@ -205,20 +214,31 @@ class TrustedNativeWorkers:
                 return None
             state(lane,state="generating",wait_reason="")
             try:
-                result=client.send(prompt,**params,temporary=False,verify_final_text=True,
+                result=client.send(prompt,**dict(params,conversation=cid),temporary=False,verify_final_text=True,
                                    on_dispatch_identity=ack)
                 c,r=result.conversation,result.request
+                returned=c.conversation_id
                 require(edge is not None and r.parent_message_id==edge["parent_message_id"]
                         and result.submitted_user_message_id==edge["user_message_id"]
-                        and c.conversation_id==r.conversation_id==cid
+                        and identity(returned)
+                        and (returned==r.conversation_id==cid if cid is not None else
+                             r.conversation_id in (None,returned)
+                             and returned not in (edge["parent_message_id"],edge["user_message_id"]))
                         and identity(c.message_id)
-                        and c.message_id not in (cid,edge["parent_message_id"],edge["user_message_id"])
-                        and r.temporary is False and r.is_continuation is True
+                        and c.message_id not in (returned,edge["parent_message_id"],edge["user_message_id"])
+                        and r.temporary is False and r.is_continuation is (cid is not None)
                         and r.requested_model==r.sent_model==r.observed_model=="gpt-6-2-thinking"
                         and r.requested_reasoning_effort=="high"
                         and r.sent_reasoning_effort==r.observed_reasoning_effort=="extended"
                         and r.has_media is False and not r.handoff_recovery_mode
                         and c.finish_reason=="stop" and live(), "trusted_native_response")
+                if cid is None:
+                    # The first real work turn creates the chat. Persist the
+                    # canonical returned identity before any next dispatch.
+                    # ChatRegistry enforces uniqueness including other lanes
+                    # and the Personality; ProfileOwnership enforces profiles.
+                    self.registry.remember(lane,returned)
+                    self._ids[lane]=returned
                 state(lane,state="response_received")
                 return result
             except Exception:

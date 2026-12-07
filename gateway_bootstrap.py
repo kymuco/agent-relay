@@ -177,7 +177,8 @@ def factory_from_env(env,config):
                 BrowserlessHTTPClient(auth_file=str(developer_path)),
                 registry,native_projects,native_owners,factory_enabled=native_ack=="factory",
                 parallel_clients={lane:BrowserlessHTTPClient(auth_file=str(developer_path))
-                    for lane in registry.registered() if lane.startswith("developer-")}
+                    for lane in sorted({lane for lane in registry.registered() if lane.startswith("developer-")}
+                                       | {"developer-01","developer-02"})}
                     if native_ack=="factory" else {})
         adapter=GitHubMutationAdapter(token,opener=build_opener(ProxyHandler({}),NoRedirect()))
         ledger=GatewayLedger(host.events,host.control)
