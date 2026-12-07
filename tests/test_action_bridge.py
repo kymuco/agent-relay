@@ -65,6 +65,19 @@ class ProtocolTests(unittest.TestCase):
                 self.assertIsNone(result.action)
         self.assertEqual(self.parse(trailer(), None).reason, "ineligible_turn")
 
+    def test_factory_compact_submission_is_scoped_to_current_turn_and_alias(self):
+        def compact(**fields):
+            return "Обычный ответ\n"+OPEN+"\n"+json.dumps(fields)+"\n"+CLOSE
+        raw=compact(turn=TOKEN,project="demo")
+        parsed=parse_action_response(raw,token=TOKEN,projects=PROJECTS,factory=True)
+        self.assertEqual(parsed.status,"proposed")
+        self.assertEqual(parsed.arguments,{"project":"demo","task":"submit","delegation":"coordinated"})
+        self.assertEqual(self.parse(raw).status,"rejected")
+        for bad in (compact(turn="old",project="demo"),compact(turn=TOKEN,project="other"),
+                    compact(turn=TOKEN,project=[]),compact(turn=TOKEN,project="demo",task="override"),
+                    raw+"\nextra",raw.replace('"turn":','"turn":"duplicate","turn":')):
+            self.assertEqual(parse_action_response(bad,token=TOKEN,projects=PROJECTS,factory=True).status,"rejected")
+
     def test_journal_is_bounded_and_deduplicates(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "journal.json"

@@ -254,8 +254,7 @@ class MixedWorkersTests(TestCase):
         request="@ragna продолжи разработку native по roadmap"
         msg={**self.message,"text":request}
         raw="Хорошо, передам фабрике.\n[[agentrelay_action]]\n"+__import__("json").dumps(
-            dict(version=1,turn="token",action="start_work",
-                arguments=dict(project="native",task="submit",delegation="coordinated"))
+            dict(turn="token",project="native")
             )+"\n[[/agentrelay_action]]"
         personality=Mock()
         personality.reply.return_value=raw

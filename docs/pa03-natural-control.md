@@ -146,3 +146,15 @@ and persist the returned conversation through the existing registry. Two extra
 Developer slots are available by default and their chats are created only when
 used. No empty bootstrap model turns. The explicit legacy Native mode retains
 its existing-chat contract; the Personality is never automatically replaced.
+
+### Factory LIVE-01 follow-up: visibility and natural submission
+
+Factory Personality only needs a compact current-turn/project trailer, while
+Host constructs the original-owner task and coordinated delegation. Legacy
+full trailers still work. Explicit rejection reasons are visible; ordinary
+conversation remains action-free. No automatic retry or new authority.
+Factory notes now show their content on the configured local Telegram
+interface for HTTP, or a link to the configured GitHub discussion for GitHub
+transport. A terminal factory report includes the actual verified commit and
+branch and the Coordinator's verdict, without exposing private chat IDs.
+Existing isolated working branches are unchanged by this patch.

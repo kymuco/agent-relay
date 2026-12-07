@@ -86,7 +86,7 @@ def _unique(pairs):
 
 
 def parse_action_response(text: str, *, token: str | None,
-                          projects: Mapping[str, str]) -> Observation:
+                          projects: Mapping[str, str], factory: bool = False) -> Observation:
     positions = [i for mark in (OPEN, CLOSE) if (i := text.find(mark)) >= 0]
     if not positions:
         return Observation(text, "no_action")
@@ -113,6 +113,16 @@ def parse_action_response(text: str, *, token: str | None,
         obj = json.loads(raw, object_pairs_hook=_unique)
     except (ValueError, RecursionError):
         return reject("invalid_json")
+    # In factory mode the model only selects a configured project. Host
+    # supplies the original owner's task and coordinated delegation itself.
+    if factory and type(obj) is dict and set(obj)=={"turn","project"}:
+        if obj["turn"] != token:
+            return reject("invalid_envelope")
+        alias=obj["project"]
+        if type(alias) is not str or alias not in projects:
+            return reject("invalid_project_or_task")
+        return Observation(reply,"proposed",True,"start_work",
+                           dict(project=alias,task="submit",delegation="coordinated"))
     if (type(obj) is not dict or set(obj) != {"version", "turn", "action", "arguments"}
             or type(obj["version"]) is not int or obj["version"] != 1
             or obj["turn"] != token):
