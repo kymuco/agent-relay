@@ -41,3 +41,14 @@ rejection. PA-03a.2 logs fixed phases, allowlisted request stages and HTTP statu
 only, not raw provider errors, IDs or messages. No replay, alternate chat, model
 fallback, permission or effect changes. For named Ragna profiles configure
 BOT_ALIASES=Ragna,Рагна explicitly.
+
+## Direct single-file task fast path
+
+For automatically admitted standing Gateway children with one exact writable
+path and a goal fitting the existing task proposal contract, the Host copies
+the admitted task description verbatim into the existing initial proposal slot.
+The reason explicitly identifies the Host source and absence of a model call.
+This consumes the existing decision slot, does not add authority and is atomic
+with child admission. All Developer, dispatch, CI and settlement checks remain.
+Other missions retain the existing planner. Measure actual latency on a later
+comparable live run; this change alone does not shorten post-CI review.

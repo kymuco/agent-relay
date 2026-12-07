@@ -74,7 +74,20 @@ class NaturalTests(TestCase):
         self.assertEqual(self.f.used(),0)
         out=self.a.tick()
         self.assertEqual(out["grant_id"],self.gid)
-        self.assertEqual(self.f.m.latest(self.f.p)["agency_origin"]["task_key"],"natural-"+format(self.n,"x"))
+        m=self.f.m.latest(self.f.p)
+        self.assertEqual(m["agency_origin"]["task_key"],"natural-"+format(self.n,"x"))
+        self.assertEqual(m["cognition"]["state"],"observed")
+        self.assertEqual(m["cognition"]["decision"]["task"],t["description"])
+        self.assertIn("no planning model call",m["cognition"]["decision"]["reason"])
+        self.assertEqual(m["criteria"],t["criteria"])
+        self.assertEqual(m["used_decisions"],1)
+        self.assertEqual(m["used_worker_turns"],0)
+        self.assertIsNone(self.f.m.claim_cognition(self.f.p))
+        from mission_admission import AdmissionFacts
+        dispatch=self.f.m.reserve_dispatch(self.f.p,AdmissionFacts(True,False,{"status":"idle","id":0}))
+        self.assertIsNotNone(dispatch)
+        self.assertEqual(dispatch["mission_id"],m["mission_id"])
+        self.assertFalse(dispatch["merge_allowed"])
 
     def test_pause_assign_resume_then_revoke(self):
         self.finish(self.claim("Рагна, приостанови Demo"),"pause")
