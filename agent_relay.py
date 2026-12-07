@@ -2050,12 +2050,15 @@ class AgentRelay:
         # No model/network call under ControlState or SQLite lock. Never
         # reissue an acknowledged or interrupted persistent conversation turn.
         policy=self._mission_policy(generation)
+        phase="claim"
         try:
             claim=self.control.admit(generation,lambda:lane.claim(update_id,message,policy))
             if claim is None:
                 return None
+            phase="personality"
             raw=personality.reply(message,generation,natural_claim=claim,
                 natural_ack=lambda edge:self.control.admit(generation,lambda:lane.ack(claim,edge,policy)))
+            phase="host_settlement"
             current=self._mission_policy(generation)
             return self.control.admit(generation,lambda:lane.finish(claim,raw,current))
         except (ValueError,TypeError,KeyError,sqlite3.Error,OSError):
@@ -2064,7 +2067,7 @@ class AgentRelay:
             except (ValueError,sqlite3.Error,OSError):
                 self._fence_intent_storage_failure()
                 raise
-            LOG.warning("Natural project proposal unavailable or denied; no replay")
+            LOG.warning("Natural project proposal unavailable or denied · phase=%s · no replay",phase)
             return ("Не удалось надёжно определить или применить намерение в текущем проекте. "
                     "Новые действия по этому сообщению не допущены. Уточни проект или поручение.")
 

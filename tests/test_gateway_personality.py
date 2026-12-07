@@ -9,6 +9,7 @@ from gateway_cognition import GatewayCognition
 from gateway_cwa import GatewayCwaTransport
 from gateway_runtime import GatewayRuntime
 from gateway_bootstrap import factory_from_env
+from chatgpt_web_adapter.exceptions import RequestError
 from cwa_cognitive_profiles import resolve_env_profile
 
 
@@ -112,6 +113,36 @@ class TrustedPersonalityTests(TestCase):
             AgentRelay._gateway_main_reply(h,{**self.message,"reply_to_message":{}},4)
             temporary.assert_called_once()
             self.assertEqual(h.api.call.call_args.args[1]["text"],"temporary")
+
+    def test_safe_pre_dispatch_diagnostic_never_logs_provider_body(self):
+        secret="sensitive-provider-response-fixture"
+        error=RequestError("conversation prepare rejected: status=403: "+secret,
+            status_code=403,request_stage="conversation_prepare",body_preview=secret)
+        with patch.object(BrowserlessHTTPClient,"send",side_effect=error) as send, \
+                self.assertLogs("agentrelay",level="WARNING") as logs:
+            with self.assertRaisesRegex(ValueError,"gateway_personality_unavailable"):
+                self.lane.reply(self.message,4)
+            self.assertEqual(send.call_count,1)
+        report=" ".join(logs.output)
+        self.assertIn("phase=pre_dispatch",report)
+        self.assertIn("ack=no",report)
+        self.assertIn("request_stage=conversation_prepare",report)
+        self.assertIn("http=403",report)
+        self.assertNotIn(secret,report)
+        self.assertNotIn(self.message["text"],report)
+
+    def test_ack_rejection_diagnostic_does_not_log_claim(self):
+        claim=dict(source=dict(text=self.message["text"],owner=10,chat=-123,
+            message_id=5,generation=4),catalog=[],claim_sha256="f"*64)
+        reject=Mock(return_value=False)
+        with self.send(), self.assertLogs("agentrelay",level="WARNING") as logs:
+            with self.assertRaisesRegex(ValueError,"gateway_personality_unavailable"):
+                self.lane.reply(self.message,4,natural_claim=claim,natural_ack=reject)
+        reject.assert_called_once()
+        report=" ".join(logs.output)
+        self.assertIn("phase=dispatch_ack",report)
+        self.assertIn("reason=natural_ack_denied",report)
+        self.assertNotIn(claim["claim_sha256"],report)
 
     def test_configuration_is_opt_in_and_preserves_native_defaults(self):
         profile=dict(CWA_COGNITION_PROFILE="protected-cwa",GATEWAY_MODE="experimental",

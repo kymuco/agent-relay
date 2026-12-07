@@ -31,3 +31,13 @@ Developer and Gateway remain mandatory for Host execution. This is a controlled
 draft, not a live result. Natural first-time authority setup, wider project
 discovery, broader directions, task revision/priority and reply-context delegation
 are not yet implemented. LIVE-16 remains pending.
+
+## LIVE-16 pre-dispatch incident
+
+Three owner messages were recorded and claimed but had no persisted dispatch ACK
+or admitted decision. The old generic failure cannot distinguish adapter bootstrap,
+conversation attachment, request preparation, identity validation or local ACK
+rejection. PA-03a.2 logs fixed phases, allowlisted request stages and HTTP status
+only, not raw provider errors, IDs or messages. No replay, alternate chat, model
+fallback, permission or effect changes. For named Ragna profiles configure
+BOT_ALIASES=Ragna,Рагна explicitly.

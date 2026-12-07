@@ -9,7 +9,9 @@ import re
 from threading import Lock
 
 from chatgpt_web_adapter import BrowserlessHTTPClient
-from cognitive_response_contract import identity, require
+from cognitive_response_contract import ContractError, identity, require
+from chatgpt_web_adapter.exceptions import RequestError, AuthError
+from relay_logging import LOG
 
 BLOCKED_FIELDS = frozenset((
     "forward_origin", "forward_date", "forward_from", "forward_from_chat",
@@ -19,6 +21,59 @@ BLOCKED_FIELDS = frozenset((
     "video_note", "sticker", "contact", "location", "poll", "paid_media",
 ))
 MAX_TEXT = 12000
+
+# Log only known stages and codes, never provider bodies, exception text,
+# conversation IDs, prompts or credentials.
+_REQUEST_STAGES = frozenset((
+    "chat_requirements", "conversation_prepare", "conversation_fetch",
+    "conversation_stream", "conversation_list", "transport",
+))
+_CONTRACT_CODES = frozenset((
+    "gateway_personality_input", "natural_personality_source",
+    "gateway_personality_stopped", "gateway_personality_dispatch",
+    "natural_ack_denied", "gateway_personality_response",
+    "natural_personality_envelope", "gateway_personality_reply",
+))
+_REQUEST_CODES = {
+    "HTTP bootstrap did not establish device context": "bootstrap_context_missing",
+    "dispatch identity payload unavailable": "dispatch_payload_missing",
+    "dispatch identity messages unavailable": "dispatch_messages_missing",
+    "dispatch identity requires exactly one final user message": "dispatch_user_shape",
+    "dispatch identity has invalid user or parent id": "dispatch_user_parent_identity",
+    "dispatch identity has invalid conversation id": "dispatch_conversation_identity",
+    "dispatch identity temporary flag mismatch": "dispatch_temporary_mismatch",
+    "duplicate dispatch identity event": "dispatch_duplicate",
+    "dispatch identity event missing": "dispatch_event_missing",
+    "dispatch identity not acknowledged before stream": "dispatch_ack_missing",
+    "dispatch identity callback must return None": "dispatch_callback_return",
+    "conversation prepare response missing conduit token": "prepare_conduit_missing",
+    "chat-requirements token is missing": "requirements_token_missing",
+}
+
+
+def _failure(exc, phase, acknowledged):
+    reason, stage, status = "unexpected", "unknown", "-"
+    if isinstance(exc, ContractError):
+        code = str(exc)
+        reason = code if code in _CONTRACT_CODES else "local_contract"
+    elif isinstance(exc, AuthError):
+        reason = "adapter_auth"
+    elif isinstance(exc, RequestError):
+        reason = _REQUEST_CODES.get(str(exc), "adapter_request")
+        value = exc.request_stage
+        if type(value) is str and value in _REQUEST_STAGES:
+            stage = value
+        value = exc.status_code
+        if type(value) is int and 100 <= value <= 599:
+            status = str(value)
+    elif isinstance(exc, OSError):
+        reason = "local_or_transport_io"
+    elif isinstance(exc, TypeError):
+        reason = "type_error"
+    elif isinstance(exc, ValueError):
+        reason = "local_or_adapter_value"
+    LOG.warning("Personality denied · phase=%s · ack=%s · reason=%s · request_stage=%s · http=%s",
+                phase, "yes" if acknowledged else "no", reason, stage, status)
 
 
 class TrustedPersonality:
@@ -46,6 +101,8 @@ class TrustedPersonality:
                 and not text.lstrip().startswith("/"))
 
     def reply(self, message, generation, *, natural_claim=None, natural_ack=None):
+        phase = "input"
+        edge = None
         try:
             require(self.accepts(message), "gateway_personality_input")
             # Only this exact owner's current text is passed, not an automatic
@@ -65,9 +122,9 @@ class TrustedPersonality:
                         and natural_claim["source"]["generation"]==generation,"natural_personality_source")
                 prompt=natural_prompt(natural_claim)
 
-            edge = None
             def acknowledge(prepared):
-                nonlocal edge
+                nonlocal edge, phase
+                phase = "dispatch_identity"
                 require(edge is None and self._permitted(generation), "gateway_personality_stopped")
                 require(type(prepared) is dict and set(prepared) == {
                     "conversation_id", "parent_message_id", "user_message_id", "temporary"}
@@ -79,16 +136,26 @@ class TrustedPersonality:
                              prepared["user_message_id"]}) == 3,
                     "gateway_personality_dispatch")
                 if natural_claim is not None:
+                    phase = "dispatch_ack"
                     require(natural_ack(dict(prepared)) is True,"natural_ack_denied")
                 edge = dict(prepared)
+                phase = "await_response"
+                return None
+
+            def observe(event):
+                nonlocal phase
+                if isinstance(event, dict) and event.get("type") == "conversation_prepare_succeeded" and edge is None:
+                    phase = "prepare_succeeded"
                 return None
 
             with self._lock:
                 require(self._permitted(generation), "gateway_personality_stopped")
+                phase = "pre_dispatch"
                 result = self._client.send(prompt, model="gpt-6-2-thinking",
                     reasoning_effort="high", conversation=self.conversation_id,
                     temporary=False, verify_final_text=True,
-                    on_dispatch_identity=acknowledge)
+                    on_dispatch_identity=acknowledge, on_event=observe)
+                phase = "response_identity"
                 c, r = result.conversation, result.request
                 require(edge is not None and r.parent_message_id == edge["parent_message_id"]
                         and result.submitted_user_message_id == edge["user_message_id"]
@@ -103,6 +170,7 @@ class TrustedPersonality:
                         and r.has_media is False and not r.handoff_recovery_mode
                         and c.finish_reason == "stop"
                         and self._permitted(generation), "gateway_personality_response")
+            phase = "response_envelope"
             text = result.text
             if natural_claim is not None:
                 # Structured proposal is private to the Host, never posted.
@@ -113,5 +181,6 @@ class TrustedPersonality:
                     and len(text.encode("utf-16-le")) // 2 <= 3900,
                     "gateway_personality_reply")
             return text.strip().replace("@", "＠")
-        except Exception:
+        except Exception as exc:
+            _failure(exc, phase, edge is not None)
             raise ValueError("gateway_personality_unavailable") from None
