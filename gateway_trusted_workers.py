@@ -139,10 +139,9 @@ class TrustedNativeWorkers:
                 (src.bot_id,src.chat_id,src.message_id)).fetchone()
         require(row == (src.update_id,decision.proposal_id,generation), "trusted_native_claim")
 
-        def live():
+        def binding_live():
             item=host.work.native_binding(work_id)
-            return (permitted() and host._run_permitted(generation)
-                    and host.work.active(work_id) and self.allowed(host,project,repo)
+            return (host.work.active(work_id) and self.allowed(host,project,repo)
                     and src.user_id in self.owners
                     and src.user_id in host.config.allowed_user_ids
                     and src.user_id in host.config.work_allowed_user_ids
@@ -153,6 +152,9 @@ class TrustedNativeWorkers:
                     and (item.get("project"),item.get("repository"),item.get("branch"),
                          item.get("delegation"),item.get("task")) ==
                         (project,repo,branch,delegation,task[:500]))
+
+        def live():
+            return permitted() and host._run_permitted(generation) and binding_live()
 
         require(live(), "trusted_native_stale")
         store=getattr(host,"collaboration",None)
@@ -166,7 +168,9 @@ class TrustedNativeWorkers:
             if store is None or not live():
                 return None
             def enqueue():
-                if live():
+                # ControlState.admit already holds the non-reentrant generation
+                # lock. Recheck only the work binding here, not permits/live.
+                if binding_live():
                     return store.say(peer,repo,text,thread=thread,factory=True)
             return host.control.admit(generation,enqueue)
 
