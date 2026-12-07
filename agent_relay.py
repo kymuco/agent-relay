@@ -6101,7 +6101,7 @@ class AgentRelay:
             projects=self._remote_evidence_projects()
             return self.control.admit(generation,lambda:lane.live(cp,policy,projects)) is True
         try:
-            observation,reason=observe(cp,permitted=permitted,enabled=True)
+            observation,reason=observe(cp,permitted=permitted,enabled=True,comparative=True)
         except Exception as exc:
             LOG.warning("Remote evidence unavailable (%s)",type(exc).__name__)
         finally:
