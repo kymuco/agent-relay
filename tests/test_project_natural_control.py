@@ -175,6 +175,7 @@ class NaturalTests(TestCase):
 
     def model(self,h,stop=False,action="assign"):
         def fake(client,prompt,**kw):
+            self.assertIs(client,h._gateway_runtime.personality._client)
             self.assertEqual(kw["conversation"],"main")
             self.assertEqual(kw["reasoning_effort"],"high")
             self.assertFalse(kw["temporary"])
@@ -190,7 +191,8 @@ class NaturalTests(TestCase):
                     sent_model="gpt-6-2-thinking",observed_model="gpt-6-2-thinking",
                     requested_reasoning_effort="high",sent_reasoning_effort="extended",
                     observed_reasoning_effort="extended",has_media=False,handoff_recovery_mode=None))
-        return patch.object(BrowserlessHTTPClient,"send",side_effect=fake)
+        # Autospec preserves instance-method binding: fake receives the actual client.
+        return patch.object(BrowserlessHTTPClient,"send",autospec=True,side_effect=fake)
 
     def test_host_real_personality_ack_and_public_result(self):
         h=self.host()
@@ -204,6 +206,10 @@ class NaturalTests(TestCase):
         public=h.api.call.call_args.args[1]["text"]
         self.assertIn("Добавила задачу",public)
         self.assertNotIn("claim_sha256",public)
+        with self.f.k.transaction() as db:
+            state,ack=db.execute("SELECT state,ack FROM project_natural_messages WHERE update_id=101").fetchone()
+            self.assertEqual(state,"applied")
+            self.assertEqual(json.loads(ack)["user_message_id"],"user")
         self.assertEqual(self.f.used(),0)
         self.assertIsNotNone(self.a.tick())
 
@@ -211,8 +217,17 @@ class NaturalTests(TestCase):
         h=self.host()
         msg=self.message("@ragnacobot добавь документацию в Demo",101)
         self.assertTrue(AgentRelay._capture_natural_project(h,dict(update_id=101,message=msg)))
-        with self.model(h,stop=True):
+        with self.model(h,stop=True) as model:
             AgentRelay._gateway_main_reply(h,msg,0,update_id=101)
+            self.assertEqual(model.call_count,1)
+        # Prove the stop actually occurred after the durable dispatch ACK.
+        self.assertTrue(h.control.paused)
+        self.assertEqual(h.control.generation(),1)
+        with self.f.k.transaction() as db:
+            state,ack=db.execute("SELECT state,ack FROM project_natural_messages WHERE update_id=101").fetchone()
+            self.assertEqual(state,"denied")
+            self.assertEqual(json.loads(ack)["user_message_id"],"user")
+            self.assertIsNone(db.execute("SELECT 1 FROM project_changes WHERE message_id=101").fetchone())
         h.api.call.assert_not_called()
         self.assertEqual(self.f.g.snapshot(self.f.oid,owner=10,policy=self.f.p)["revision"],2)
         self.assertEqual(self.f.used(),0)
