@@ -25,10 +25,14 @@ import test_mission_gateway_loop as fixture
 
 
 class RemoteLifecycleTests(TestCase):
-    def setUp(self):
+    def make_loop(self):
         f=fixture.DeveloperLoopTests()
         self.addCleanup(f.doCleanups)
         f.setUp()
+        return f
+
+    def setUp(self):
+        f=self.make_loop()
         self.f=f
         self.store=f.f.store
         self.policy=f.f.policy
@@ -36,9 +40,10 @@ class RemoteLifecycleTests(TestCase):
         self.mid=self.b.mission_id
         self.projects={"demo":(self.b.grant.repository,self.b.grant.repository_id)}
         self.raw=b"def boundary(x):\n    return x >= 0\n"
-        replies=iter([json.dumps(dict(action="read_file",path="a.py")),
+        path=self.b.grant.paths[0]
+        replies=iter([json.dumps(dict(action="read_file",path=path)),
             json.dumps(dict(action="commit_files",edits=[
-                dict(path="a.py",mode="replace",text=self.raw.decode())]))])
+                dict(path=path,mode="replace",text=self.raw.decode())]))])
         result=f.run_loop(lambda _:next(replies))
         self.assertEqual(result.state,"commit_observed")
         self.head=result.commit_sha
@@ -65,8 +70,8 @@ class RemoteLifecycleTests(TestCase):
         self.assertEqual(m["integration"]["head_sha"],self.head)
         def leaf(path,blob):
             return dict(path=path,type="blob",mode="100644",sha=blob)
-        before={"a.py":leaf("a.py",f.blob),"test_a.py":leaf("test_a.py","f"*40)}
-        after={**before,"a.py":leaf("a.py",git_blob(self.raw))}
+        before={path:leaf(path,f.blob),"test_a.py":leaf("test_a.py","f"*40)}
+        after={**before,path:leaf(path,git_blob(self.raw))}
         comparison=compare_trees(before,after)
         reg=self.store.claim_regression(self.policy)
         self.assertIsNotNone(reg)
@@ -89,7 +94,7 @@ class RemoteLifecycleTests(TestCase):
         self.assertIsNone(self.store.claim_review(self.policy,remote_projects=self.projects))
         s=cp["source_request"]
         source=dict(schema_version=1,request_sha256=digest(s),commit_sha=self.head,
-                    total_bytes=len(self.raw),files=[text_record("a.py",git_blob(self.raw),self.raw)])
+                    total_bytes=len(self.raw),files=[text_record(path,git_blob(self.raw),self.raw)])
         obs=dict(checkpoint_sha256=cp["checkpoint_sha256"],source=source,ci=cp["ci"],
                  execution_authorized=False,semantic_certification=False)
         self.assertTrue(acquisition.finish(cp,self.policy,self.projects,observation=obs,permitted=True))

@@ -53,6 +53,9 @@ def _secret(filename,roots):
 
 def factory_from_env(env,config):
     mode=env.get("GATEWAY_MODE","off").strip().lower()
+    agency_ack=env.get("GATEWAY_AGENCY_ACK","off").strip().lower()
+    if agency_ack not in ("off","on"):
+        raise ValueError("gateway_agency_ack_invalid")
     personality_ack=env.get("GATEWAY_TRUSTED_PERSONALITY_ACK","off").strip().lower()
     if personality_ack not in ("off","on"):
         raise ValueError("gateway_personality_ack_invalid")
@@ -65,6 +68,8 @@ def factory_from_env(env,config):
             or any(not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}",x) for x in native_aliases)):
         raise ValueError("gateway_trusted_native_projects")
     if mode=="off":
+        if agency_ack=="on":
+            raise ValueError("gateway_agency_requires_cwa_gateway")
         if native_ack=="on":
             raise ValueError("gateway_trusted_native_requires_cwa_gateway")
         if personality_ack=="on":
@@ -78,6 +83,9 @@ def factory_from_env(env,config):
             or not config.mission_execution_enabled or not config.mission_cognition_enabled
             or config.action_mode!="execute" or not config.work_ci_verify):
         raise ValueError("gateway_requires_named_github_mission_and_ci")
+    if agency_ack=="on" and not all(getattr(config,k,False) is True for k in
+            ("project_agency_enabled","project_agency_runtime_enabled","project_agency_settlement_enabled")):
+        raise ValueError("gateway_agency_requires_project_runtime_and_settlement")
     ids=_projects(env.get("GATEWAY_PROJECTS",""))
     if not set(ids).issubset(config.action_auto_projects):
         raise ValueError("gateway_project_not_authorized")
@@ -173,7 +181,7 @@ def factory_from_env(env,config):
         remote=RemoteAuthority(host)
         bridge=MissionGateway(host.missions,ledger,local_guard=lambda db,origin,policy,now:
             allowed_in_transaction(db,getattr(host,"project_shared_direction",None),origin,policy,now),
-            remote_guard=remote.refresh)
+            remote_guard=remote.refresh,agency_enabled=agency_ack=="on")
         return GatewayRuntime(bridge,DeveloperLoop(bridge),adapter,proposer,selected,
                               personality=personality,native_workers=native_workers)
     return build

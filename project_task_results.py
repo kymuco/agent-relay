@@ -41,10 +41,27 @@ def accept_completed(db,m,checksum,policy,now):
     require(not paused(db,grant["owner_user_id"],grant["chat_id"],grant["project"],grant["repository"]),
         "task_result_paused")
     record=read_completion(db,mid)
+    remote="gateway_contract" in origin
+    if remote:
+        from project_gateway_scope import live_child
+        c=live_child(db,grant,policy,now)
+        require(c is not None and record is not None,"task_result_remote_authority")
+        basis=record.get("remote_goal_basis") or {}
+        admission=record.get("admission") or {}
+        require(basis==admission.get("identity",{}).get("remote_goal")
+            and basis.get("repository_id")==c["repository_id"]
+            and basis.get("base_sha")==c["base"]["sha"]
+            and basis.get("base_ref")==c["base"]["ref"]
+            and basis.get("base_tree")==c["base_tree"]
+            and admission.get("observed_head")==record["head_sha"]
+            and all(admission.get("checks",{}).get(k)=="pass" for k in
+                ("remote_evidence_identity","formal_finish_authority","remote_head","checkpoint_recheck")),
+            "task_result_remote_evidence")
     require(record is not None and record["completion_sha256"]==checksum
         and record["mission_id"]==mid and record["completed_at"]==now
         and record["previous_status"]=="active"
-        and record["completion_kind"]=="host_admitted_model_assessment"
+        and record["completion_kind"]==("host_admitted_remote_model_assessment" if remote
+                                        else "host_admitted_model_assessment")
         and record["semantic_certification"] is False
         and record["execution_authorized"] is False and record["merge_authorized"] is False
         and record["project"]==grant["project"] and record["repository"]==grant["repository"]
@@ -68,6 +85,10 @@ def accept_completed(db,m,checksum,policy,now):
     provenance=dict(source="host_admitted_mission_completion",mission_id=mid,
         completion_sha256=checksum,evaluation_sha256=e["evaluation_sha256"],
         fingerprint=origin["fingerprint"],semantic_certification=False)
+    if remote:
+        provenance.update(evidence_kind="remote_workflow_status_only",head_sha=record["head_sha"],
+                          branch=record["branch"],base_sha=basis["base_sha"],
+                          scope_descriptor=basis["scope_descriptor"])
     patch=dict(base_revision=rev,ops=[dict(op="accept",key=k,reason="Host admitted bound mission completion")],
         result_admission=provenance)
     return TaskGraph.apply_patch(db,oid,patch,grant["owner_user_id"],grant["chat_id"],grant["message_id"],now)
@@ -104,5 +125,15 @@ def terminal_context(db,oid,p,owner,chat,agent_id):
                 criteria=[dict(criterion_id=x["criterion_id"],status=x["status"],
                     reason=x["reason"][:240]) for x in ev["criteria"][:8]] if ev else [],
                 source="historical_model_assessment",authority="none")
+        if "gateway_contract" in (g.get("agency_origin") or {}):
+            from mission_remote_goal_state import summary
+            remote=summary(db,mid)
+            if remote:
+                result["assessment"]=dict(state=remote["state"],reason=remote["reason"],
+                    contract_sha256=remote["contract_sha256"],evaluation_sha256=remote["evaluation_sha256"],
+                    criteria=remote["criteria"],source="historical_remote_model_assessment",authority="none")
+            if status=="completed" and completion and completion["completion_kind"]=="host_admitted_remote_model_assessment":
+                result["remote_result"]=dict(head_sha=completion["head_sha"],branch=completion["branch"],
+                    evidence_kind="workflow_status_only",integrated_into_base=False)
         items.append(result)
     return dict(total=count,items=items,authority="none")

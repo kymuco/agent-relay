@@ -181,6 +181,41 @@ class GitHubReadAdapter:
             "commit_identity")
         return value["oid"],value["tree"]["oid"]
 
+    def project_root(self,repository,repository_id,base,base_tree,*,permitted):
+        """Read the exact declared root ref and commit, not a grant.
+
+        Reuse the fixed read-only query; no arbitrary ref or mutation.
+        This observes a root at query time, not an atomic remote ref lock.
+        """
+        from capability_gateway import REPOSITORY,integer
+        from collaboration_protocol import valid_base
+        try:
+            require(matches(repository,REPOSITORY) and integer(repository_id,1,2**63-1)
+                and valid_base(base) and matches(base_tree,SHA_RE)
+                and not base["ref"].casefold().startswith("refs/heads/agentrelay/"),"project_root_contract")
+            owner,name=repository.split("/")
+            require(permitted() is True,"authority_changed")
+            data=self._query(SCOPE,dict(owner=owner,name=name,branch=base["ref"],base=base["sha"]))
+            require(permitted() is True,"authority_changed")
+            repo=data.get("repository")
+            require(isinstance(repo,dict) and type(repo.get("databaseId")) is int
+                and repo["databaseId"]==repository_id and isinstance(repo.get("nameWithOwner"),str)
+                and repo["nameWithOwner"].lower()==repository and node_id(repo.get("id")),
+                "repository_identity")
+            _,tree=self._commit(repo.get("base"),base["sha"])
+            require(tree==base_tree,"base_tree_identity")
+            root=repo.get("ref")
+            require(isinstance(root,dict) and node_id(root.get("id"))
+                and root.get("prefix")=="refs/heads/"
+                and root.get("name")==base["ref"][len("refs/heads/"):],"base_ref_identity")
+            _,tree=self._commit(root.get("target"),base["sha"])
+            require(tree==base_tree,"base_ref_tree_identity")
+            return dict(repository=repository,repository_id=repository_id,
+                repository_node_id=repo["id"],ref_node_id=root["id"],base=dict(base),
+                base_tree=tree,root_observed=True,execution_authorized=False)
+        except (ValueError,TypeError,KeyError,AttributeError,RecursionError):
+            return None
+
     def completion_head(self,identity,*,permitted):
         """One read-only query for a Host-derived remote completion identity.
 

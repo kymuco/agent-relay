@@ -94,6 +94,7 @@ class MissionFence:
             p=self.kernel.project(db,o["project_id"],owner,policy,writable=True)
             rev,tasks=self.graph._load(db,oid)
             require(rev==revision and k in tasks,"binding_stale")
+            require("gateway_paths" not in tasks[k],"gateway_task_route_not_admitted")
             fp=fingerprint(db,oid,k)
             require(fp is not None,"binding_not_ready")
             row=db.execute("SELECT grant_body,status FROM missions WHERE mission_id=?",(mid,)).fetchone()

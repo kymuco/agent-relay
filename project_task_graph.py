@@ -32,8 +32,14 @@ def fields(data):
     require(isinstance(deps,list) and len(deps)<=16,"task_dependencies")
     deps=[key(k) for k in deps]
     require(len(set(deps))==len(deps),"task_duplicate_dependency")
-    return dict(title=title,description=description,criteria=criteria,
+    result=dict(title=title,description=description,criteria=criteria,
         priority=priority,depends_on=sorted(deps))
+    if "gateway_paths" in data:
+        from capability_gateway import paths_valid
+        paths=data["gateway_paths"]
+        require(type(paths) is list and paths_valid(tuple(paths)),"task_gateway_paths")
+        result["gateway_paths"]=sorted(paths)
+    return result
 
 
 def normalize(patch):
@@ -50,7 +56,8 @@ def normalize(patch):
         require(k not in seen,"task_duplicate_op")
         seen.add(k)
         if action in ("add","revise"):
-            require(set(op)=={"op","key","title","description","criteria","priority","depends_on"},"task_fields")
+            required={"op","key","title","description","criteria","priority","depends_on"}
+            require(set(op) in (required,required|{"gateway_paths"}),"task_fields")
             result.append(dict(op=action,key=k,**fields(op)))
         elif action in ("accept","cancel"):
             require(set(op)=={"op","key","reason"},"task_fields")
@@ -178,12 +185,18 @@ class TaskGraph:
                 require(k not in tasks,"task_key_used")
                 tasks[k]=dict(key=k,state="open",created_revision=newrev,revision=newrev,
                     reason="",**{f:op[f] for f in ("title","description","criteria","priority","depends_on")})
+                if "gateway_paths" in op:
+                    tasks[k]["gateway_paths"]=op["gateway_paths"]
                 continue
             require(k in tasks and tasks[k]["state"]=="open","task_not_open")
             old=tasks[k]
             if action=="revise":
                 tasks[k]={**old,**{f:op[f] for f in ("title","description","criteria","priority","depends_on")},
                     "revision":newrev}
+                # An omitted scope must not silently route a scoped task
+                # through a legacy worker after an ordinary plan revision.
+                if "gateway_paths" in op:
+                    tasks[k]["gateway_paths"]=op["gateway_paths"]
             else:
                 require(action!="accept" or before[k]=="ready","task_not_ready")
                 tasks[k]={**old,"revision":newrev,"state":"accepted" if action=="accept" else "cancelled",

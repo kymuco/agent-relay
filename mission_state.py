@@ -73,6 +73,9 @@ class MissionPolicy:
     project_agency_enabled: bool = False
     agency_evidence_projects: frozenset[str] = frozenset()
     agency_runtime_enabled: bool = False
+    # PA-01b internal capability projection, deliberately empty on Host
+    # until the complete protected Gateway settlement lane is wired.
+    agency_gateway_projects: frozenset[tuple[str,str,int]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -255,7 +258,12 @@ class MissionStore:
             reason = "project_agency_disabled"
         elif (grant.get("agency_origin") or {}).get("runtime_policy") and not policy.agency_runtime_enabled:
             reason = "agency_runtime_disabled"
-        elif (grant.get("agency_origin") or {}).get("settlement_policy") and grant["project"] not in policy.agency_evidence_projects:
+        elif (grant.get("agency_origin") or {}).get("gateway_contract") is not None and (
+                grant["project"],grant["repository"],
+                grant["agency_origin"]["gateway_contract"].get("repository_id")) not in policy.agency_gateway_projects:
+            reason = "agency_gateway_route_unavailable"
+        elif (grant.get("agency_origin") or {}).get("settlement_policy") and (
+                "gateway_contract" not in grant["agency_origin"] and grant["project"] not in policy.agency_evidence_projects):
             reason = "agency_settlement_disabled"
         elif (project_reason := project_mission_reason(db,grant,now)):
             reason = project_reason
@@ -2260,6 +2268,10 @@ class MissionStore:
             grant = json.loads(row[0])
             if grant.get("base_required") is not True or grant.get("integration_branch") != row[1]:
                 return False
+            gateway=(grant.get("agency_origin") or {}).get("gateway_contract")
+            if gateway is not None and (gateway.get("base")!={"ref":base_ref,"sha":base_sha}
+                    or gateway.get("base_tree")!=base_tree):
+                return False
             shared_base=(grant.get("shared_origin") or {}).get("base")
             if shared_base is not None and shared_base!={"ref":base_ref,"sha":base_sha}:
                 return False
@@ -2727,6 +2739,8 @@ class MissionStore:
                 return db.execute("""UPDATE mission_worker_turns SET state='invocation_started'
                     WHERE mission_id=? AND turn_no=2 AND state='reserved'""",(mission_id,)).rowcount == 1
             grant=json.loads(live[0])
+            if "gateway_contract" in (grant.get("agency_origin") or {}):
+                return False  # protected Gateway must consume this turn, never legacy
             if not permits_worker(grant,1):
                 return False
             if grant.get("base_required") is True and not db.execute(

@@ -83,8 +83,8 @@ class Acquisition:
                 or m.get("goal_evaluation") or m.get("renewal")
                 or m.get("execution_grant") is not True):
             return None
-        origin=m.get("shared_origin")
-        if not isinstance(origin,dict) or not origin.get("dynamic") or encode(origin).decode("utf-8") not in policy.dynamic_origins:
+        from project_gateway_scope import remote_origin_live
+        if not remote_origin_live(db,m,policy,now):
             return None
         cp=read_checkpoint(db,m)
         if cp is None or projects.get(m["project"])!=(m["repository"],cp["repository_id"]):
@@ -118,7 +118,7 @@ class Acquisition:
             if not row or row["state"]!="observed" or row["request"]!=cp:
                 return unavailable
             o=row["observation"]
-            return dict(state="observed",checkpoint_sha256=cp["checkpoint_sha256"],
+            result=dict(state="observed",checkpoint_sha256=cp["checkpoint_sha256"],
                 observation_sha256=row["observation_sha256"],
                 commit_sha=cp["source_request"]["commit_sha"],
                 parent_sha=cp["source_request"]["parent_sha"],
@@ -127,6 +127,9 @@ class Acquisition:
                 source_files=o["source"]["files"],ci=o["ci"],
                 ci_evidence_kind=cp["ci_evidence_kind"],execution_authorized=False,
                 semantic_certification=False)
+            if "base_source" in o:
+                result["base_source"]=o["base_source"]
+            return result
 
     def claim(self,policy,projects):
         with closing(self.store.journal._connect()) as db,db:

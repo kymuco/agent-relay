@@ -112,7 +112,8 @@ class OpportunityDiscovery:
             result["reason"]="human_intent_unresolved"
             return result
         if automatic:
-            if g.get("settlement_policy") is None or g["project"]["alias"] not in policy.agency_evidence_projects:
+            if g.get("settlement_policy") is None or ("gateway_scope_sha256" not in g
+                    and g["project"]["alias"] not in policy.agency_evidence_projects):
                 result["reason"]="continuous_evidence_unavailable"
                 return result
             # A mixed grant cannot proceed from a failed/stale plan or
@@ -134,10 +135,23 @@ class OpportunityDiscovery:
         holds=ctx["steering"]["holds"]
         ordered=sorted(tasks.values(),key=lambda t:(-t["priority"],t["created_revision"],t["key"]))
         ready=0
+        gateway_pending=0
         for t in ordered:
             if readiness(t,tasks,holds)!="ready":
                 continue
             ready+=1
+            gateway=None
+            if "gateway_scope_sha256" in g:
+                from project_gateway_scope import task_contract
+                try:
+                    gateway=task_contract(db,g,t["key"])
+                except ValueError:
+                    gateway_pending+=1
+                    continue
+            elif "gateway_paths" in t:
+                # Never fall back to an unfenced legacy worker.
+                gateway_pending+=1
+                continue
             fp=fingerprint(db,oid,t["key"])
             require(fp is not None,"opportunity_fingerprint")
             op=digest(dict(schema="project.mission.opportunity.v1",objective_id=oid,
@@ -157,8 +171,11 @@ class OpportunityDiscovery:
                 continue
             result.update(reason="ready_task",candidate=dict(kind="mission",opportunity=op,
                 task_key=t["key"],fingerprint=fp,graph_revision=rev,context_sha256=context_sha))
+            if gateway is not None:
+                result["candidate"]["gateway_contract"]=gateway
             return result
-        result["reason"]="ready_tasks_already_attempted" if ready else "no_ready_tasks"
+        result["reason"]=("gateway_task_route_not_admitted" if gateway_pending else
+            "ready_tasks_already_attempted" if ready else "no_ready_tasks")
         return result
 
     def preview(self,gid,*,owner,policy):

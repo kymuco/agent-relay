@@ -20,7 +20,7 @@ def preview(db,m,policy,*,owner,mode,idle,now,projects):
                 or m["status"]!="active" or owner!=m["owner_user_id"]
                 or m.get("completion_policy")!=AUTO_COMPLETION
                 or m.get("goal_evaluation") or m.get("completion")
-                or m.get("agency_origin") or m.get("renewal")
+                or m.get("renewal")
                 or not m["created_at"]<=now<m["expires_at"]):
             return None
         row=read_goal(db,m["mission_id"])

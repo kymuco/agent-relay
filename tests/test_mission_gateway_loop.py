@@ -13,10 +13,14 @@ import test_mission_gateway as fixture
 
 
 class DeveloperLoopTests(TestCase):
+    def make_mission(self):
+        f=fixture.MissionGatewayTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        return f
+
     def setUp(self):
-        self.f=fixture.MissionGatewayTests()
-        self.addCleanup(self.f.doCleanups)
-        self.f.setUp()
+        self.f=self.make_mission()
         self.b=self.f.claim(enabled=True)
         self.loop=DeveloperLoop(self.f.bridge)
         self.adapter=Mock()
