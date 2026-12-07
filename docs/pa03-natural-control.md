@@ -1,0 +1,33 @@
+# PA-03a — Natural owner delegation (draft)
+
+Issue #24. One persistent GPT-6.2 High Personality turn returns a strict typed
+proposal, not an executable command. Host validates the actual Telegram source,
+current standing parent and graph snapshot, then can append one independent
+scoped task or apply the existing pause/resume/revoke fence. No new authority,
+merge, direct worker dispatch, dependency composition, arbitrary graph editing
+or automatic scope expansion. ActivityRuntime performs ordinary bounded admission.
+
+Opt-in: PROJECT_NATURAL_CONTROL_ACK=on with the existing protected Gateway agency
+and GATEWAY_TRUSTED_PERSONALITY_ACK=on. Commands remain available. Fresh addressed
+direct owner text only; ordinary discussion/clarification uses the same persistent
+conversation without task creation when the envelope selects talk/clarify.
+Interpretation is fallible; standing authority is the actual effect boundary, not
+proof of semantic intent. Multiple objectives require exact target disambiguation.
+Catalog limited to eight standing objectives; no silent truncation.
+
+Source receipt before Telegram cursor, exact claim, persisted CWA dispatch ACK,
+atomic typed local effect and decision receipt. Interrupted or ambiguous turns are
+not replayed; queued work lost on restart or queue overflow needs a fresh message.
+No automatic execution of historical backlog. Public effect/status feedback is
+Host-generated, not model claims. Natural pause has model latency and may lose a
+race to a graph update; /stop remains the immediate global emergency control.
+External submissions already sent cannot be undone. A project pause preserves the
+standing parent; revoke withdraws the selected grant. Global /stop changes the
+control generation and has the existing stronger invalidation semantics.
+
+The trusted persistent account may have plugins outside Host enforcement; the
+prompt prohibits tools but does not technically sandbox them. Separate protected
+Developer and Gateway remain mandatory for Host execution. This is a controlled
+draft, not a live result. Natural first-time authority setup, wider project
+discovery, broader directions, task revision/priority and reply-context delegation
+are not yet implemented. LIVE-16 remains pending.

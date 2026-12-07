@@ -30,7 +30,7 @@ class OpportunityDiscovery:
         return db.execute("""SELECT coalesce(max(r.revision),0)
             FROM project_task_revisions r JOIN project_changes c
             ON c.chat=r.chat AND c.message_id=r.message_id AND c.owner=r.owner
-            WHERE r.objective_id=? AND c.kind='task_graph_revised'""",(oid,)).fetchone()[0]
+            WHERE r.objective_id=? AND c.kind IN ('task_graph_revised','natural_task_added')""",(oid,)).fetchone()[0]
 
     @staticmethod
     def _pending_intent(db,pid):

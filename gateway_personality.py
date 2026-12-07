@@ -45,7 +45,7 @@ class TrustedPersonality:
                 and 0 < len(text.strip()) <= MAX_TEXT and len(text) <= MAX_TEXT
                 and not text.lstrip().startswith("/"))
 
-    def reply(self, message, generation):
+    def reply(self, message, generation, *, natural_claim=None, natural_ack=None):
         try:
             require(self.accepts(message), "gateway_personality_input")
             # Only this exact owner's current text is passed, not an automatic
@@ -56,6 +56,14 @@ class TrustedPersonality:
                       "Do not output AgentRelay control markers, bot commands or handoffs. "
                       "The Host does not treat this reply as execution evidence or a task proposal.\n"
                       "Owner message:\n" + message["text"])
+            if natural_claim is not None:
+                from project_natural_control import prompt as natural_prompt
+                require(callable(natural_ack) and natural_claim["source"]["text"]==message["text"]
+                        and natural_claim["source"]["owner"]==message["from"]["id"]
+                        and natural_claim["source"]["chat"]==message["chat"]["id"]
+                        and natural_claim["source"]["message_id"]==message["message_id"]
+                        and natural_claim["source"]["generation"]==generation,"natural_personality_source")
+                prompt=natural_prompt(natural_claim)
 
             edge = None
             def acknowledge(prepared):
@@ -70,6 +78,8 @@ class TrustedPersonality:
                     and len({self.conversation_id, prepared["parent_message_id"],
                              prepared["user_message_id"]}) == 3,
                     "gateway_personality_dispatch")
+                if natural_claim is not None:
+                    require(natural_ack(dict(prepared)) is True,"natural_ack_denied")
                 edge = dict(prepared)
                 return None
 
@@ -94,6 +104,10 @@ class TrustedPersonality:
                         and c.finish_reason == "stop"
                         and self._permitted(generation), "gateway_personality_response")
             text = result.text
+            if natural_claim is not None:
+                # Structured proposal is private to the Host, never posted.
+                require(type(text) is str and 0<len(text.encode("utf-8"))<=24000,"natural_personality_envelope")
+                return text
             require(type(text) is str and bool(text.strip()) and "[[" not in text
                     and "]]" not in text and not re.search(r"(?im)^\s*/[a-z]", text)
                     and len(text.encode("utf-16-le")) // 2 <= 3900,

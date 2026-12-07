@@ -255,6 +255,17 @@ class AgencyStore:
         return self.start(oid,None,int(planning),1,owner=owner,policy=policy,message_id=message_id,
             automatic=True,gateway_scope_sha256=scope_sha,standing=True)
 
+    @staticmethod
+    def apply_revoke(db,gid,now,message_id):
+        """Internal effect; caller must validate owner, scope and transaction."""
+        require(db.in_transaction,"agency_transaction_required")
+        db.execute("""UPDATE project_agency_grants SET revoked_at=?,revoked_message_id=?
+            WHERE id=? AND revoked_at IS NULL""",(now,message_id,gid))
+        from project_mission_fence import invalidate
+        from project_agency_planning import invalidate_plans
+        invalidate(db,now)
+        invalidate_plans(db,now,grant_id=gid)
+
     def revoke(self,gid,*,owner,policy,message_id):
         gid=ident(gid)
         def apply(db,now):
@@ -262,12 +273,7 @@ class AgencyStore:
             require(row is not None and row[2:4]==(owner,policy.chat_id),"agency_not_found")
             # Revocation remains possible after repository reconfiguration.
             self._objective(db,row[1],owner,policy)
-            db.execute("""UPDATE project_agency_grants SET revoked_at=?,revoked_message_id=?
-                WHERE id=? AND revoked_at IS NULL""",(now,message_id,gid))
-            from project_mission_fence import invalidate
-            from project_agency_planning import invalidate_plans
-            invalidate(db,now)
-            invalidate_plans(db,now,grant_id=gid)
+            self.apply_revoke(db,gid,now,message_id)
             return gid
         return self.kernel.change(owner,policy,message_id,"agency_revoked",dict(grant_id=gid),apply)
 

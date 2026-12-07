@@ -258,6 +258,7 @@ class Config:
     project_intent_enabled: bool = False
     project_intent_cognition: bool = False
     project_intent_cognition_ack: bool = False
+    project_natural_control: bool = False
     cwa_decision_mode: str = 'legacy'
     cwa_project_cognition_mode: str = 'legacy'
     cwa_goal_cognition_mode: str = 'legacy'
@@ -479,6 +480,7 @@ class Config:
             project_intent_enabled=os.getenv('PROJECT_INTENT','off').strip().lower()=='on',
             project_intent_cognition=os.getenv('PROJECT_INTENT_COGNITION','off').strip().lower()=='on',
             project_intent_cognition_ack=os.getenv('PROJECT_INTENT_READ_ONLY_ACK','off').strip().lower()=='on',
+            project_natural_control=os.getenv('PROJECT_NATURAL_CONTROL_ACK','off').strip().lower()=='on',
             collaboration_cognition_enabled=os.getenv('COLLABORATION_COGNITION','off').strip().lower()=='on',
             collaboration_cognition_ack=os.getenv('COLLABORATION_READ_ONLY_ACK','off').strip().lower()=='on',
             collaboration_auto_join=os.getenv('COLLABORATION_AUTO_JOIN','off').strip().lower()=='on',
@@ -731,6 +733,15 @@ class AgentRelay:
                     self._gateway_cognition = GatewayCognition(self._gateway_runtime.propose)
                     if self.mission_cognition is not None:
                         self.mission_cognition.stateless = self._gateway_cognition.mission_text
+            self.project_natural_control=None
+            if getattr(config,"project_natural_control",False):
+                from gateway_personality import TrustedPersonality
+                from project_natural_control import NaturalControl
+                if (self._gateway_runtime is None or type(self._gateway_runtime.personality) is not TrustedPersonality
+                        or not self._agency_gateway_projects() or self.project_agency is None
+                        or self.project_task_graph is None):
+                    raise ValueError("Natural project control requires trusted Personality and protected Gateway agency")
+                self.project_natural_control=NaturalControl(self.project_agency,self.project_task_graph)
         except BaseException:
             if self.profile_lease is not None:
                 self.profile_lease.close()
@@ -1496,6 +1507,7 @@ class AgentRelay:
                 return
             if self._consume_project_intent(update):
                 return
+            self._capture_natural_project(update)
             self.cursor.advance(update_id + 1)  # at-most-once CWA admission
         message = update.get('message') or {}
         chat = message.get('chat') or {}
@@ -1590,7 +1602,7 @@ class AgentRelay:
         from gateway_isolation import isolated
         if isolated(self):
             if addressed and not sender_is_bot:
-                self._gateway_main_reply(message,run_generation)
+                self._gateway_main_reply(message,run_generation,update_id=update_id)
             return
         # GIFs can arrive as MP4 documents or Telegram animations. Do not
         # auto-reply or send them to CWA on normal group traffic.
@@ -2011,7 +2023,52 @@ class AgentRelay:
                 self._stop_peer_reply()
             LOG.error('Ответ не завершён · update=%s · %s · без повтора', update_id, type(exc).__name__)
 
-    def _gateway_main_reply(self,message,generation):
+    def _capture_natural_project(self,update):
+        """Record eligible direct owner input before advancing Telegram cursor."""
+        lane=getattr(self,"project_natural_control",None)
+        if lane is None:
+            return False
+        runtime=getattr(self,"_gateway_runtime",None)
+        personality=getattr(runtime,"personality",None)
+        message=update.get("message") or {}
+        if (personality is None or not personality.accepts(message)
+                or not is_addressed(message,self.bot_username,self.bot_id,self.config.peers,
+                    self.config.allowed_user_ids,self.config.peer_bot_ids,self.config.bot_aliases)):
+            return False
+        generation=self.control.generation()
+        policy=self._mission_policy(generation)
+        if message["from"]["id"] not in policy.owners or not self._run_permitted(generation):
+            return False
+        try:
+            self.control.admit(generation,lambda:lane.record(message,int(update["update_id"]),policy))
+        except (ValueError,sqlite3.Error,OSError):
+            self._fence_intent_storage_failure()
+            raise
+        return True
+
+    def _natural_project_reply(self,lane,personality,message,generation,update_id):
+        # No model/network call under ControlState or SQLite lock. Never
+        # reissue an acknowledged or interrupted persistent conversation turn.
+        policy=self._mission_policy(generation)
+        try:
+            claim=self.control.admit(generation,lambda:lane.claim(update_id,message,policy))
+            if claim is None:
+                return None
+            raw=personality.reply(message,generation,natural_claim=claim,
+                natural_ack=lambda edge:self.control.admit(generation,lambda:lane.ack(claim,edge,policy)))
+            current=self._mission_policy(generation)
+            return self.control.admit(generation,lambda:lane.finish(claim,raw,current))
+        except (ValueError,TypeError,KeyError,sqlite3.Error,OSError):
+            try:
+                lane.deny(update_id)
+            except (ValueError,sqlite3.Error,OSError):
+                self._fence_intent_storage_failure()
+                raise
+            LOG.warning("Natural project proposal unavailable or denied; no replay")
+            return ("Не удалось надёжно определить или применить намерение в текущем проекте. "
+                    "Новые действия по этому сообщению не допущены. Уточни проект или поручение.")
+
+    def _gateway_main_reply(self,message,generation,*,update_id=None):
         """Human-only, one public plain-text reply, outside all action parsers."""
         from gateway_cognition import GatewayCognition
         cognition=vars(self).get("_gateway_cognition")
@@ -2020,7 +2077,11 @@ class AgentRelay:
                 or not self._run_permitted(generation)):
             return
         now=time.monotonic()
-        if now-self.last_send_time<self.config.min_interval_seconds:
+        lane=getattr(self,"project_natural_control",None)
+        personality_candidate=getattr(getattr(self,"_gateway_runtime",None),"personality",None)
+        natural=(lane is not None and update_id is not None and personality_candidate is not None
+                 and personality_candidate.accepts(message))
+        if not natural and now-self.last_send_time<self.config.min_interval_seconds:
             return
         self.last_send_time=now
         try:
@@ -2034,7 +2095,14 @@ class AgentRelay:
                         or cognition._transport is not runtime.propose):
                     raise ValueError("gateway_personality_route_denied")
                 if personality.accepts(message):
-                    text=personality.reply(message,generation)
+                    if lane is not None:
+                        if update_id is None:
+                            return
+                        text=self._natural_project_reply(lane,personality,message,generation,update_id)
+                        if text is None:
+                            return
+                    else:
+                        text=personality.reply(message,generation)
                 else:
                     # Ineligible input does not enter the trusted persistent chat.
                     text=cognition.main_text(agent_name=self.agent_name,message=message,
@@ -2148,8 +2216,11 @@ class AgentRelay:
                     continue
                 if self._consume_project_intent(item, acknowledge=False):
                     continue
-                self.cursor.advance(update_id + 1)
                 message = item.get('message') or {}
+                date=message.get("date")
+                if type(date) is int and date>startup_epoch:
+                    self._capture_natural_project(item)
+                self.cursor.advance(update_id + 1)
                 control = self._control_command(message)
                 if control:
                     # Respect human stop/resume written while offline, but
@@ -6733,7 +6804,15 @@ class AgentRelay:
                         continue
                     if self._consume_project_intent(item):
                         continue
+                    natural_captured=self._capture_natural_project(item)
                     self.cursor.advance(update_id + 1)
+                    if natural_captured:
+                        if not self.control.paused:
+                            try:
+                                work_queue.put_nowait((item,self.control.generation()))
+                            except queue.Full:
+                                LOG.warning("Natural owner message recorded but queue full; no replay")
+                        continue
                     if self._handle_progress_callback(item):
                         continue
                     message = item.get('message') or {}
