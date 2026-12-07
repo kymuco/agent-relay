@@ -68,6 +68,8 @@ class TrustedPersonalityTests(TestCase):
         self.assertIn("ordinary conversation",prompt)
         self.assertIn("current-token",prompt)
         self.assertIn("Host activity: running",prompt)
+        self.assertIn("web search, GitHub inspection",prompt)
+        self.assertNotIn("Do not call connectors",prompt)
         self.assertTrue(prompt.endswith(self.message["text"]))
 
     def test_peer_non_owner_forward_reply_and_attachment_never_reach_client(self):

@@ -70,6 +70,25 @@ def result_record(data: Mapping[str, Any], pending: int) -> dict[str, Any]:
     artifacts = bound_artifact_records(data.get('artifacts'), repo, sha, ci, workspace, execution) if verified else []
     if artifacts:
         result['artifacts'] = artifacts
+    # Separate branch observations, never a claim of integration.
+    parallel=data.get("parallel_results")
+    if isinstance(parallel,list):
+        rows=[]
+        for item in parallel[-16:]:
+            if not isinstance(item,dict):
+                continue
+            lane=item.get("lane")
+            if not isinstance(lane,str) or not re.fullmatch(r"developer-0[1-8]",lane):
+                continue
+            child_sha=_text(item.get("commit_sha"),40)
+            observed=item.get("remote_verified") is True and bool(re.fullmatch(r"[0-9a-f]{40}",child_sha))
+            rows.append(dict(lane=lane,task=_text(item.get("task"),500),
+                branch=_text(item.get("branch"),180),base_sha=_text(item.get("base_sha"),40),
+                status=_text(item.get("status"),32),commit_sha=child_sha if observed else "",
+                remote_verified=observed,ci=ci_record(item.get("ci"),child_sha) if observed else None,
+                summary=_text(item.get("summary"),650)))
+        if rows:
+            result["parallel_results"]=rows
     return result
 
 
@@ -119,6 +138,8 @@ def context_prompt(records: list[dict[str, Any]], projects: Mapping[str, str]) -
             result["developer_summary"] = result["developer_summary"][:650]
             result["coordinator_summary"] = result["coordinator_summary"][:280]
             result["local_check"] = result["local_check"][:240]
+            if result.get("parallel_results"):
+                result["parallel_results"]=result["parallel_results"][-4:]
             if result.get("artifacts"):
                 result["artifacts"] = [dict(a, url=artifact_url(a)) for a in result["artifacts"]]
             item["result"] = result

@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from contextlib import closing
 import sqlite3
+from threading import Lock
+from time import time
 
 from action_policy import Source, Decision, explicit_write, request_digest
 from capability_gateway import REPOSITORY, BRANCH
@@ -29,7 +31,8 @@ class NativeWork:
 
 
 class TrustedNativeWorkers:
-    def __init__(self, coordinator, developer, registry, projects, owners, *, factory_enabled=False):
+    def __init__(self, coordinator, developer, registry, projects, owners, *, factory_enabled=False,
+                 parallel_clients=None):
         require(type(coordinator) is BrowserlessHTTPClient
                 and type(developer) is BrowserlessHTTPClient and coordinator is not developer
                 and type(registry) is ChatRegistry, "trusted_native_clients")
@@ -40,10 +43,29 @@ class TrustedNativeWorkers:
         self.coordinator, self.developer, self.registry = coordinator, developer, registry
         self.projects, self.owners = MappingProxyType(dict(projects)), owners
         self.factory_enabled = factory_enabled is True
-        self.ids = MappingProxyType({lane: registry.get(lane) for lane in ("coordinator","developer")})
+        extras=dict(parallel_clients or {})
+        require(all(ChatRegistry.valid_lane(lane) and lane.startswith("developer-")
+                    and type(client) is BrowserlessHTTPClient for lane,client in extras.items()),
+                "trusted_native_parallel_clients")
+        self.clients=MappingProxyType(dict(coordinator=coordinator,developer=developer,**extras))
+        self.parallel_clients=MappingProxyType(extras)
+        require(len({id(c) for c in self.clients.values()})==len(self.clients),
+                "trusted_native_parallel_clients")
+        self.ids = MappingProxyType({lane: registry.get(lane) for lane in self.clients})
         require(all(identity(cid) for cid in self.ids.values())
-                and len({registry.main_id, *self.ids.values()}) == 3,
+                and len({registry.main_id, *self.ids.values()}) == len(self.ids)+1,
                 "trusted_native_existing_chats_required")
+        self._states={}
+        self._state_lock=Lock()
+
+    def chat_states(self, projects):
+        """Bounded Host observations, not private conversation contents."""
+        with self._state_lock:
+            return [dict(lane=lane,role="coordinator" if lane=="coordinator" else "developer",
+                         **(self._states[lane] if lane in self._states
+                            and projects.get(self._states[lane]["project"])==self._states[lane]["repository"]
+                            else {"state":"not_observed"}))
+                    for lane in self.clients]
 
     def allowed(self, host, project, repository):
         return (self.projects.get(project) == repository
@@ -134,9 +156,17 @@ class TrustedNativeWorkers:
 
         require(live(), "trusted_native_stale")
 
+        def state(lane, **fields):
+            with self._state_lock:
+                old=self._states.get(lane,{})
+                if old.get("work_id")!=work_id:
+                    old={}
+                self._states[lane]=dict(old,project=project,repository=repo,work_id=work_id,
+                                        observed_at=int(time()),**fields)
+
         def send(prompt, *, purpose, client, **params):
             lane=purpose.removeprefix(f"work#{work_id}.")
-            expected={"coordinator":self.coordinator,"developer":self.developer}
+            expected=self.clients
             require(lane in expected and purpose==f"work#{work_id}.{lane}"
                     and client is expected[lane]
                     and self.registry.get(lane)==self.ids[lane]
@@ -155,6 +185,7 @@ class TrustedNativeWorkers:
                         "trusted_native_ack")
                 edge=dict(value)
                 return None
+            state(lane,state="generating")
             try:
                 result=client.send(prompt,**params,temporary=False,verify_final_text=True,
                                    on_dispatch_identity=ack)
@@ -170,10 +201,13 @@ class TrustedNativeWorkers:
                         and r.sent_reasoning_effort==r.observed_reasoning_effort=="extended"
                         and r.has_media is False and not r.handoff_recovery_mode
                         and c.finish_reason=="stop" and live(), "trusted_native_response")
+                state(lane,state="response_received")
                 return result
             except Exception:
+                state(lane,state="unknown")
                 raise ValueError("trusted_native_response_unavailable") from None
 
         return BackgroundDeveloper(self.coordinator,self.developer,self.registry,send,
             agent_name=host.agent_name,github_login=host.config.work_github_login,
-            model="gpt-6-2-thinking")
+            model="gpt-6-2-thinking",parallel_clients=self.parallel_clients if self.factory_enabled else {},
+            on_chat_state=state)

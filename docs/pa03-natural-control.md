@@ -83,3 +83,22 @@ replay or concurrent Native slots are introduced. This is a trusted connector
 route, not an enforceable repository ACL. Peer dialogue and distributed work
 remain separate follow-ups. The factory currently stops at a wait decision or
 an interrupted/ambiguous operation; no automatic wake/reconciliation yet.
+
+### Personality tools and parallel Native workers
+
+Personality keeps its normal native tools; the factory is a delegation target,
+not a replacement for ChatGPT. The owner turn receives scoped Host task history
+and per-lane activity snapshots (no private chat transcript). Native connector
+permissions remain external to Host enforcement.
+
+Register existing distinct conversations as developer-01 through developer-08
+in the existing work chat registry, while the profile is stopped. In factory
+mode each registered slot gets its own CWA client. A Coordinator may delegate
+2 or more independent subtasks after the main working commit is verified.
+They run concurrently on separate branches from that exact commit; Host observes
+branch/parent and cloud CI separately. The Coordinator gets their reports and
+must delegate needed reconciliation to the main Developer before finishing.
+There is no automatic merge or claim that separate branch success implies
+integration. Unknown responses stop automatic continuation; live concurrency
+with the actual ChatGPT account still needs testing. The existing single active
+factory, primary initial serial step, and restart behavior remain unchanged.

@@ -286,6 +286,67 @@ class MixedWorkersTests(TestCase):
                 task=request,generation=self.source.generation,branch=self.work.record["branch"],
                 delegation="coordinated",human_request=request,permitted=lambda:True)
 
+    def test_parallel_native_developers_use_distinct_chats_and_branches(self):
+        import json
+        from threading import Barrier
+        from test_feedback_loop import ci_for, identity_for, route as verification_route
+        from github_work import parse_coordinator
+        self.registry.remember("developer-01","parallel-one")
+        self.registry.remember("developer-02","parallel-two")
+        extra={lane:object.__new__(BrowserlessHTTPClient)
+               for lane in ("developer-01","developer-02")}
+        self.workers=TrustedNativeWorkers(self.coordinator,self.developer,self.registry,
+            {"native":"owner/native"},frozenset({10}),factory_enabled=True,parallel_clients=extra)
+        self.host._gateway_runtime.native_workers=self.workers
+        admission=self.admit()
+        wid=self.reserve()
+        worker=self.background(admission,wid)
+        barrier=Barrier(2,timeout=5)
+        branch_by_lane={}
+        shas={"developer-01":"b"*40,"developer-02":"c"*40}
+        base="a"*40
+        def fake(client,prompt,**kw):
+            lane=next(k for k,v in extra.items() if v is client)
+            cid=self.registry.get(lane)
+            self.assertEqual(kw["conversation"],cid)
+            kw["on_dispatch_identity"](dict(conversation_id=cid,
+                parent_message_id="parent",user_message_id="user",temporary=False))
+            import re
+            branch=re.search(r"create EXACTLY this isolated work branch: ([^ .]+)",prompt).group(1)
+            branch_by_lane[lane]=branch
+            self.assertIn(base,prompt)
+            barrier.wait()
+            self.assertTrue(all(row["state"]=="generating" for row in
+                self.workers.chat_states({"native":"owner/native"})
+                if row["lane"].startswith("developer-")))
+            barrier.wait()
+            return SimpleNamespace(text=json.dumps(dict(status="ready",repository="owner/native",
+                branch=branch,commit_sha=shas[lane],summary="Implemented",verification=verification_route())),
+                submitted_user_message_id="user",request=SimpleNamespace(conversation_id=cid,
+                    parent_message_id="parent",requested_model="gpt-6-2-thinking",
+                    sent_model="gpt-6-2-thinking",observed_model="gpt-6-2-thinking",
+                    requested_reasoning_effort="high",sent_reasoning_effort="extended",
+                    observed_reasoning_effort="extended",temporary=False,is_continuation=True,
+                    has_media=False,handoff_recovery_mode=None),
+                conversation=SimpleNamespace(conversation_id=cid,message_id="assistant",finish_reason="stop"))
+        with patch.object(BrowserlessHTTPClient,"send",fake), \
+             patch("github_work.remote_branch_absent",return_value=True), \
+             patch("github_work.verify_remote_branch",return_value=True), \
+             patch("feedback_loop.read_commit_identity",side_effect=lambda repo,sha,**kw:identity_for(sha,base)), \
+             patch("github_ci.observe_ci",side_effect=lambda repo,branch,sha,**kw:ci_for(sha,"passed")):
+            results=worker.parallel_work(work_id=wid,repo="owner/native",branch=self.branch,base_sha=base,
+                authorized_task="implement feature",human_request=self.request,
+                instructions=["Part A","Part B"],workdir=self.root,ci_wait=0,permitted=lambda:True)
+        self.assertEqual(len(set(branch_by_lane.values())),2)
+        self.assertEqual([r["status"] for r in results],["verified","verified"])
+        self.assertEqual({r["commit_sha"] for r in results},set(shas.values()))
+        self.assertEqual(self.registry.registered(),ChatRegistry(str(self.root/"chats.json")).registered())
+        self.assertEqual(parse_coordinator('{"action":"delegate_parallel","instructions":["A","B"]}',
+            first=False,continuous=True,parallel_slots=2),("delegate_parallel",["A","B"]))
+        with self.assertRaises(ValueError):
+            parse_coordinator('{"action":"delegate_parallel","instructions":["A","B"]}',
+                first=False,continuous=True,parallel_slots=1)
+
     def test_missing_persistent_chat_and_overlapping_runtime_rejected(self):
         empty=ChatRegistry(str(self.root/"empty.json"),main_id="main")
         with self.assertRaises(ValueError):

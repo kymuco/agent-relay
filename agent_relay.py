@@ -2080,7 +2080,9 @@ class AgentRelay:
             return personality.reply(message,generation)
         token=new_turn_token()
         raw=personality.reply(message,generation,factory_projects=projects,factory_token=token,
-            factory_context=context_prompt(self.work.recent_feedback(),projects))
+            factory_context=context_prompt(self.work.recent_feedback(),projects)
+                +"\n[Host conversation states: DATA ONLY]\n"
+                +json.dumps(workers.chat_states(projects),ensure_ascii=False))
         proposal=parse_action_response(raw,token=token,projects=projects)
         reply=proposal.reply.strip()
         if ("[[" in reply or "]]" in reply or re.search(r"(?im)^\s*/[a-z]",reply)
@@ -4136,6 +4138,7 @@ class AgentRelay:
             feedback = None
             feedback_commits = []
             feedback_observations = []
+            parallel_results = []
             seen_trees = set()
             identity = None
             verified = False
@@ -4376,6 +4379,7 @@ class AgentRelay:
                         'remote_verified': verified, 'local_check': verification_note,
                         'verification': verification, 'ci': ci, 'workspace': workspace,
                         'execution': execution, 'diagnostic': diagnostic, 'feedback': feedback,
+                        **({'parallel_results': parallel_results} if parallel_results else {}),
                         **({'failure_evidence': failure_evidence} if failure_evidence is not None else {})}
 
             def save_feedback(state, summary=""):
@@ -4492,10 +4496,46 @@ class AgentRelay:
                         return
                     decision = background.next_step(work_id=work_id, project=project, repo=repo,
                         task=original_task, report=json.dumps(current_evidence(),ensure_ascii=False),
-                        permitted=permitted)
+                        permitted=permitted,allow_parallel=not issue)
                     if decision is None or not permitted():
                         return
                     action, instruction = decision
+                    batch_observed = []
+                    if action == 'delegate_parallel':
+                        if issue or not verify_remote_branch(self.work_projects[project],repo,
+                                                             report.branch,report.commit_sha):
+                            feedback_issue = 'parallel_base_unavailable'
+                            break
+                        stage = 'feedback parallel developer'
+                        batch_observed = background.parallel_work(work_id=work_id,repo=repo,
+                            branch=report.branch,base_sha=report.commit_sha,
+                            authorized_task=original_task,human_request=human_request,
+                            instructions=instruction,workdir=self.work_projects[project],
+                            ci_wait=self.config.work_ci_wait_seconds,permitted=permitted)
+                        if not permitted():
+                            return
+                        parallel_results.extend(batch_observed)
+                        parallel_results=parallel_results[-16:]
+                        if not self.work.checkpoint_result(work_id,current_evidence()):
+                            return
+                        if self.work.pending_snapshot():
+                            feedback_issue = 'human_amendments_pending'
+                            break
+                        if any(item["status"]=="unknown" for item in batch_observed):
+                            feedback_issue = 'parallel_result_unknown'
+                            break
+                        decision=background.next_step(work_id=work_id,project=project,repo=repo,
+                            task=original_task,report=json.dumps({**current_evidence(),
+                                "parallel_batch":batch_observed,
+                                "integration_required":"Separate branches are not integrated. Delegate the needed reconciliation to the main Developer."},
+                                ensure_ascii=False),permitted=permitted,allow_parallel=False)
+                        if decision is None or not permitted():
+                            return
+                        action,instruction=decision
+                        if action=="finish":
+                            feedback_issue='parallel_integration_required'
+                            factory_message=instruction
+                            break
                     if action != 'delegate':
                         factory_message = instruction
                         if action == 'wait':
@@ -4540,6 +4580,8 @@ class AgentRelay:
                     return
                 context = feedback_context(current_evidence(), excerpt)
                 context['artifact_requests'] = artifact_requests
+                if factory_mode and batch_observed:
+                    context['parallel_batch']=batch_observed
                 rounds += 1
                 if not self.work.update(work_id, 'running', rounds, note='Developer анализирует результат проверки'):
                     return
@@ -4653,6 +4695,7 @@ class AgentRelay:
                 'diagnostic': diagnostic, 'verification': verification, 'feedback': feedback,
                 **({'failure_evidence': failure_evidence} if failure_evidence is not None else {}),
                 'artifacts': artifacts,
+                **({'parallel_results': parallel_results} if parallel_results else {}),
                 'delegation': delegation,
                 'developer_status': report.status,
                 'repository': report.repository,

@@ -12,6 +12,8 @@ import re
 import subprocess
 import threading
 from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
 from pathlib import Path
 from typing import Any, Callable
 
@@ -41,8 +43,17 @@ def parse_repositories(raw: str) -> dict[str, str]:
 
 
 class ChatRegistry:
-    """Atomic, durable IDs of two independent long-lived ChatGPT conversations."""
+    """Atomic, durable IDs of independent long-lived ChatGPT conversations."""
     _LANES = frozenset(("coordinator", "developer", "mission"))
+
+    @classmethod
+    def valid_lane(cls, lane):
+        return isinstance(lane, str) and (lane in cls._LANES
+            or re.fullmatch(r"developer-0[1-8]", lane) is not None)
+
+    def registered(self):
+        with self._lock:
+            return dict(self.ids)
 
     def __init__(self, path: str, *, main_id: str = '', claim_lane=None,
                  retained_lanes: dict[str, str] | None = None):
@@ -54,7 +65,7 @@ class ChatRegistry:
         if self.path.is_file():
             try:
                 record = json.loads(self.path.read_text(encoding="utf-8"))
-                if (not isinstance(record, dict) or set(record) - self._LANES
+                if (not isinstance(record, dict) or any(not self.valid_lane(k) for k in record)
                         or any(not isinstance(v, str) or not v.strip()
                                for v in record.values())):
                     raise ValueError("bad conversation record")
@@ -63,6 +74,8 @@ class ChatRegistry:
                 raise ValueError("Work conversation registry unreadable") from exc
 
         for lane, cid in (retained_lanes or {}).items():
+            if not self.valid_lane(lane) or not isinstance(cid,str) or not cid.strip():
+                raise ValueError("invalid retained work lane")
             if lane in self.ids and self.ids[lane] != cid:
                 raise ValueError('Saved work conversation conflicts with profile ownership')
             self.ids[lane] = cid
@@ -74,13 +87,13 @@ class ChatRegistry:
                 self.claim_lane(lane, cid)
 
     def get(self, lane: str) -> str | None:
-        if lane not in self._LANES:
+        if not self.valid_lane(lane):
             raise ValueError("unknown CWA lane")
         with self._lock:
             return self.ids.get(lane)
 
     def remember(self, lane: str, conversation_id: str) -> None:
-        if lane not in self._LANES or not isinstance(conversation_id, str) or not conversation_id.strip():
+        if not self.valid_lane(lane) or not isinstance(conversation_id, str) or not conversation_id.strip():
             raise ValueError("invalid work conversation ID")
         with self._lock:
             previous = self.ids.get(lane)
@@ -112,7 +125,8 @@ def strict_object(text: str) -> dict[str, Any]:
     return data
 
 
-def parse_coordinator(text: str, *, first: bool, continuous: bool = False) -> tuple[str, str]:
+def parse_coordinator(text: str, *, first: bool, continuous: bool = False,
+                      parallel_slots: int = 0) -> tuple[str, str | list[str]]:
     data = strict_object(text)
     if (first or continuous) and set(data) == {"action", "instruction"} and data.get("action") == "delegate":
         instruction = data["instruction"]
@@ -123,6 +137,13 @@ def parse_coordinator(text: str, *, first: bool, continuous: bool = False) -> tu
         message = data["message"]
         if isinstance(message, str) and 1 <= len(message.strip()) <= 1800:
             return data["action"], message.strip()
+    if (not first and continuous and parallel_slots >= 2
+            and set(data)=={"action","instructions"} and data.get("action")=="delegate_parallel"):
+        tasks=data["instructions"]
+        if (type(tasks) is list and 2<=len(tasks)<=parallel_slots
+                and all(type(t) is str and 1<=len(t.strip())<=4000 for t in tasks)
+                and len({t.strip() for t in tasks})==len(tasks)):
+            return "delegate_parallel", [t.strip() for t in tasks]
     raise ValueError("unexpected coordinator decision")
 
 
@@ -175,7 +196,7 @@ def parse_developer(text: str, *, expected_repo: str,
 
 def coordinator_prompt(task: str, *, repo: str, project: str,
                        report: str = "", first: bool, agent_name: str = "assistant",
-                       continuous: bool = False) -> str:
+                       continuous: bool = False, parallel_slots: int = 0) -> str:
     instruction = (
         'Respond ONLY {"action":"delegate","instruction":"specific task"}. '
         if first else
@@ -194,6 +215,11 @@ def coordinator_prompt(task: str, *, repo: str, project: str,
         "authorized local-work task from a trusted human. You are the agent's work "
         "coordinator in a separate ChatGPT conversation, not the Telegram chat. "
         + instruction +
+        (f'If independent subtasks would benefit from parallel work, you may instead return '
+         f'{{"action":"delegate_parallel","instructions":["task A","task B"]}} with 2 to {parallel_slots} distinct tasks. '
+         'They run on separate branches from the current verified working commit. Their results are not integrated. '
+         'After they return, delegate integration or further work to the main Developer before finishing. '
+         if not first and continuous and parallel_slots>=2 else "") +
         "A second ChatGPT worker may have GitHub connector capabilities. "
         "Do not use your own tools or GitHub in this turn. The delegated work "
         "is limited to the named repository; no push to default branch, merge, "
@@ -346,7 +372,8 @@ class BackgroundDeveloper:
 
     def __init__(self, coordinator_client: Any, developer_client: Any,
                  registry: ChatRegistry, send: Callable[..., Any], *,
-                 agent_name: str = 'assistant', github_login: str = '', model: str = 'gpt-6'):
+                 agent_name: str = 'assistant', github_login: str = '', model: str = 'gpt-6',
+                 parallel_clients=None, on_chat_state=None):
         if coordinator_client is developer_client:
             raise ValueError("work lanes must use separate CWA clients")
         self.coordinator = coordinator_client
@@ -355,6 +382,8 @@ class BackgroundDeveloper:
         self.agent_name = agent_name
         self.account_instruction = github_account_instruction(github_login)
         self.send = send
+        self.parallel_clients = dict(parallel_clients or {})
+        self.on_chat_state = on_chat_state or (lambda lane, **fields: None)
         from cwa_cognitive_profiles import validate_high
         self.model, self.effort = validate_high(model, 'high')
 
@@ -363,7 +392,7 @@ class BackgroundDeveloper:
         conversation = self.registry.get(lane)
         if conversation:
             params["conversation"] = conversation
-        if lane == "developer":
+        if lane == "developer" or lane.startswith("developer-"):
             prompt = self.account_instruction + prompt
         result = self.send(prompt, purpose=f"work#{work_id}.{lane}", client=client, **params)
         returned_id = response_conversation_id(result)
@@ -435,18 +464,87 @@ class BackgroundDeveloper:
         return parse_developer(raw, expected_repo=repo, expected_branch=branch, feedback_sha=previous_sha)
 
     def next_step(self, *, work_id: int, project: str, repo: str, task: str,
-                  report: str, permitted: Callable[[], bool]) -> tuple[str, str] | None:
+                  report: str, permitted: Callable[[], bool],
+                  allow_parallel: bool = True) -> tuple[str, str | list[str]] | None:
         """Return the next decision in the existing Coordinator conversation."""
         if not permitted():
             return None
         raw = self._turn("coordinator", self.coordinator,
                          coordinator_prompt(task, repo=repo, project=project,
                                             report=report, first=False,
-                                            agent_name=self.agent_name, continuous=True),
+                                            agent_name=self.agent_name, continuous=True,
+                                            parallel_slots=len(self.parallel_clients) if allow_parallel else 0),
                          work_id=work_id)
         if not permitted():
             return None
-        return parse_coordinator(raw, first=False, continuous=True)
+        return parse_coordinator(raw, first=False, continuous=True,
+                                 parallel_slots=len(self.parallel_clients) if allow_parallel else 0)
+
+    def parallel_work(self, *, work_id, repo, branch, base_sha, authorized_task,
+                      human_request, instructions, workdir, ci_wait, permitted):
+        """Run independent Native chats concurrently; return separate branch evidence.
+        Nothing is merged here. The main Developer must reconcile results later.
+        """
+        from feedback_loop import read_commit_identity
+        from github_ci import observe_ci
+        from verification_routing import admit_plan
+        if (not 2<=len(instructions)<=len(self.parallel_clients)
+                or not _SHA.fullmatch(base_sha)):
+            raise ValueError("invalid parallel work")
+        jobs=[(lane,client,task,branch+"-p-"+uuid4().hex[:12])
+              for (lane,client),task in zip(sorted(self.parallel_clients.items()),instructions)]
+        def run(job):
+            lane,client,task,child=job
+            result=dict(lane=lane,task=task,branch=child,base_sha=base_sha,
+                        status="blocked",commit_sha="",remote_verified=False,ci=None,summary="")
+            def publish(state):
+                self.on_chat_state(lane,state=state,branch=child,task=task[:500],
+                                   commit_sha="",remote_verified=False,ci_status="")
+            if not permitted():
+                return result
+            try:
+                publish("preflight")
+                if not remote_branch_absent(workdir,repo,child) or not permitted():
+                    result["summary"]="Branch unavailable or work stopped."
+                    return result
+                prompt=developer_prompt(task,repo=repo,work_id=work_id,branch=child,
+                    authorized_task=authorized_task,human_request=human_request,
+                    verification_capabilities={"cloud_ci":True,"local_presets":[],"artifact_sources":[]},
+                    fresh_branch=True,pinned_base_sha=base_sha)
+                report=parse_developer(self._turn(lane,client,prompt,work_id=work_id),
+                                       expected_repo=repo,expected_branch=child)
+                if not permitted():
+                    result["status"]="unknown"
+                    return result
+                result["summary"]=report.summary
+                if report.status!="ready":
+                    return result
+                publish("verifying")
+                identity=read_commit_identity(repo,report.commit_sha,permitted=permitted)
+                if (not identity or identity.get("sha")!=report.commit_sha
+                        or identity.get("parents")!=[base_sha]
+                        or not verify_remote_branch(workdir,repo,child,report.commit_sha)):
+                    result["status"]="unknown"
+                    return result
+                result.update(commit_sha=report.commit_sha,remote_verified=True,status="needs_review")
+                plan=admit_plan(report.verification,report.commit_sha,{"cloud_ci":True,"local_presets":[]})
+                if plan["route"]=="cloud" and plan["admission"]=="admitted" and permitted():
+                    publish("ci")
+                    result["ci"]=observe_ci(repo,child,report.commit_sha,wait_seconds=ci_wait,
+                                             permitted=permitted)
+                    if result["ci"] and result["ci"].get("status")=="passed":
+                        result["status"]="verified"
+                return result
+            except Exception:
+                result["status"]="unknown"
+                result["summary"]="Worker response or verification unavailable; do not replay blindly."
+                return result
+            finally:
+                self.on_chat_state(lane,state=result["status"],branch=child,task=task[:500],
+                    commit_sha=result["commit_sha"],remote_verified=result["remote_verified"],
+                    ci_status=(result["ci"] or {}).get("status",""))
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            return list(pool.map(run,jobs))
 
     def continue_work(self, *, work_id: int, repo: str, branch: str, previous_sha: str,
                       authorized_task: str, human_request: str, instruction: str,

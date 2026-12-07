@@ -156,7 +156,7 @@ def factory_from_env(env,config):
         def forbidden():
             ids = {config.conversation_id}
             if registry is not None:
-                ids.update(registry.get(lane) for lane in ("coordinator", "developer", "mission"))
+                ids.update(registry.registered().values())
             return {x for x in ids if x}
         proposer=GatewayCwaTransport(BrowserlessHTTPClient(auth_file=str(auth_path)),
             host.events,host.control,forbidden=forbidden,
@@ -175,7 +175,10 @@ def factory_from_env(env,config):
             native_workers=TrustedNativeWorkers(
                 BrowserlessHTTPClient(auth_file=str(auth_path)),
                 BrowserlessHTTPClient(auth_file=str(developer_path)),
-                registry,native_projects,native_owners,factory_enabled=native_ack=="factory")
+                registry,native_projects,native_owners,factory_enabled=native_ack=="factory",
+                parallel_clients={lane:BrowserlessHTTPClient(auth_file=str(developer_path))
+                    for lane in registry.registered() if lane.startswith("developer-")}
+                    if native_ack=="factory" else {})
         adapter=GitHubMutationAdapter(token,opener=build_opener(ProxyHandler({}),NoRedirect()))
         ledger=GatewayLedger(host.events,host.control)
         from project_commitment_execution import allowed_in_transaction
