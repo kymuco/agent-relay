@@ -13,6 +13,7 @@ from project_mission_fence import exists,paused
 from project_intent_cognition import digest
 from project_opportunities import OpportunityDiscovery
 from project_planning import MAX_PENDING
+import project_standing_authority as standing_authority
 
 
 def binding(db,rid):
@@ -43,7 +44,8 @@ def live(db,origin,c,policy,now):
     if runtime!=origin.get("runtime_policy") or runtime not in (None,RUNTIME_POLICY) or (
             runtime is not None and not policy.agency_runtime_enabled):
         return False
-    if (r[1] is not None or not g["created_at"]<=r[6]<=now<g["expires_at"]
+    if (r[1] is not None or not g["created_at"]<=r[6]<=now<standing_authority.deadline(g,r[6],"plan")
+            or (standing_authority.is_standing(g) and not standing_authority.clock_valid(db,now))
             or c["agent_id"]!=g["agent_id"] or c["owner"]!=g["owner"]
             or c["chat"]!=g["chat"] or c["generation"]!=g["generation"]
             or c["message_id"]!=(3<<61)+r[2]

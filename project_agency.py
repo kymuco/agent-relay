@@ -11,6 +11,7 @@ import uuid
 from project_kernel import canonical,ident,require
 from project_mission_fence import paused
 from project_knowledge import number
+import project_standing_authority as standing_authority
 
 HEX64=re.compile(r"[0-9a-f]{64}")
 MAX_MINUTES=1440
@@ -44,6 +45,10 @@ def authority_valid(g):
     """
     if not isinstance(g,dict):
         return False
+    if standing_authority.is_standing(g):
+        return standing_authority.valid(g)
+    if type(g.get("expires_at")) is not int:
+        return False
     limits=g.get("limits")
     if (not isinstance(limits,dict) or set(limits)!=set(KINDS)
             or not all(type(limits[k]) is int and 0<=limits[k]<=maximum
@@ -69,7 +74,9 @@ def authority_valid(g):
 
 
 def permits_kind(g,kind):
-    return kind in KINDS and authority_valid(g) and g["limits"][kind]>0
+    return (kind in KINDS and authority_valid(g) and
+            (standing_authority.permits(g,kind) if standing_authority.is_standing(g)
+             else g["limits"][kind]>0))
 
 
 class AgencyStore:
@@ -110,8 +117,15 @@ class AgencyStore:
             and g["agent_id"]==self.kernel.journal.agent_id,"agency_grant_identity")
         require(authority_valid(g),"agency_authority_contract")
         used=self._used(db,gid)
-        remaining={k:g["limits"][k]-used[k] for k in KINDS}
-        require(all(n>=0 for n in remaining.values()),"agency_budget_corrupt")
+        standing=standing_authority.is_standing(g)
+        if standing:
+            require(raw==canonical(g) and standing_authority.receipt_valid(db,g),
+                    "agency_standing_receipt")
+            require(all(not n or permits_kind(g,k) for k,n in used.items()),"agency_budget_corrupt")
+            remaining=standing_authority.remaining(db,g,now)
+        else:
+            remaining={k:g["limits"][k]-used[k] for k in KINDS}
+            require(all(n>=0 for n in remaining.values()),"agency_budget_corrupt")
         if revoked is not None:
             state="revoked"
         elif g.get("runtime_policy") is not None and (g["runtime_policy"]!=RUNTIME_POLICY or not policy.agency_runtime_enabled):
@@ -120,8 +134,8 @@ class AgencyStore:
             state="generation_changed"
         elif owner not in policy.owners or chat!=policy.chat_id:
             state="scope_changed"
-        elif not g["created_at"]<=now<g["expires_at"]:
-            state="expired" if now>=g["expires_at"] else "clock_invalid"
+        elif not standing_authority.parent_time_live(g,now) or (standing and not standing_authority.clock_valid(db,now)):
+            state="expired" if not standing and now>=g["expires_at"] else "clock_invalid"
         else:
             try:
                 p,o=self._objective(db,oid,owner,policy,writable=True)
@@ -136,18 +150,22 @@ class AgencyStore:
                 if not route_live(db,g,policy):
                     state="gateway_route_unavailable"
             if state=="live":
-                if not any(remaining.values()):
+                if not standing and not any(remaining.values()):
                     state="exhausted"
                 elif paused(db,owner,chat,g["project"]["alias"],g["project"]["repository"]):
                     state="paused"
         eligible={k:state=="live" and permits_kind(g,k) and remaining[k]>0
-            and (k!="mission" or (policy.execution_enabled and g["expires_at"]-now>=60)) for k in KINDS}
+            and (k!="mission" or (policy.execution_enabled and (standing or g["expires_at"]-now>=60))) for k in KINDS}
         from project_commitment_mapping import mapped
         if mapped(db,oid):
             eligible["mission"]=False
-        return dict(grant=g,state=state,used=used,remaining=remaining,eligible=eligible,
+        view=dict(grant=g,state=state,used=used,remaining=remaining,eligible=eligible,
             revoked_at=revoked,revoked_message_id=msg,
             dispatch_implemented=g.get("runtime_policy")==RUNTIME_POLICY and policy.agency_runtime_enabled)
+        if standing:
+            view["remaining_kind"]="profile_rolling_window"
+            view["window_seconds"]=standing_authority.WINDOW_SECONDS
+        return view
 
     @staticmethod
     def _row(db,gid):
@@ -155,12 +173,18 @@ class AgencyStore:
             FROM project_agency_grants WHERE id=?""",(gid,)).fetchone()
 
     def start(self,oid,minutes,plans,missions,*,owner,policy,message_id,automatic=False,
-              gateway_scope_sha256=None):
+              gateway_scope_sha256=None,standing=False):
         oid=ident(oid)
-        require(type(minutes) is int and 1<=minutes<=MAX_MINUTES
-            and type(plans) is int and 0<=plans<=MAX_PLANS
-            and type(missions) is int and 0<=missions<=MAX_MISSIONS
-            and plans+missions>0,"agency_limits")
+        require(type(standing) is bool,"agency_standing_mode")
+        if standing:
+            require(minutes is None and type(plans) is int and plans in (0,1)
+                    and type(missions) is int and missions==1 and automatic is True
+                    and gateway_scope_sha256 is not None,"agency_standing_limits")
+        else:
+            require(type(minutes) is int and 1<=minutes<=MAX_MINUTES
+                and type(plans) is int and 0<=plans<=MAX_PLANS
+                and type(missions) is int and 0<=missions<=MAX_MISSIONS
+                and plans+missions>0,"agency_limits")
         require(type(automatic) is bool,"agency_runtime_mode")
         request=dict(objective_id=oid,minutes=minutes,plans=plans,missions=missions)
         if automatic:
@@ -169,7 +193,11 @@ class AgencyStore:
             require(automatic and missions>0 and isinstance(gateway_scope_sha256,str)
                     and HEX64.fullmatch(gateway_scope_sha256),"agency_gateway_authority")
             request["gateway_scope_sha256"]=gateway_scope_sha256
+        if standing:
+            request=standing_authority.request(oid,bool(plans),gateway_scope_sha256)
         def apply(db,now):
+            if standing:
+                require(standing_authority.clock_valid(db,now),"agency_standing_clock")
             p,o=self._objective(db,oid,owner,policy,writable=True)
             require(not missions or policy.execution_enabled,"agency_execution_disabled")
             from project_commitment_mapping import mapped
@@ -190,6 +218,8 @@ class AgencyStore:
             for row in db.execute("""SELECT id,objective_id,owner,chat,body,revoked_at,revoked_message_id
                 FROM project_agency_grants WHERE revoked_at IS NULL"""):
                 v=self._view(db,row,policy,now)
+                if standing_authority.is_standing(v["grant"]):
+                    require(row[1]!=oid,"agency_already_live")
                 if v["state"] in ("live","paused"):
                     count+=1
                     require(row[1]!=oid,"agency_already_live")
@@ -198,11 +228,12 @@ class AgencyStore:
             g=dict(id=gid,agent_id=self.kernel.journal.agent_id,owner=owner,chat=policy.chat_id,
                 generation=policy.generation,source_message_id=message_id,
                 project={k:p[k] for k in ("id","alias","repository")},
-                objective=o,created_at=now,expires_at=now+minutes*60,
-                limits=dict(plan=plans,mission=missions),
+                objective=o,created_at=now,expires_at=None if standing else now+minutes*60,
+                limits=None if standing else dict(plan=plans,mission=missions),
                 per_mission=dict(MISSION_LIMITS),scope="isolated_branches_only",
                 merge_allowed=False,peer_delegation_allowed=False,auto_renew=False)
-            g["authority_contract"]=authority_contract(g["limits"],gateway_scope_sha256)
+            g["authority_contract"]=(standing_authority.contract(bool(plans),gateway_scope_sha256)
+                if standing else authority_contract(g["limits"],gateway_scope_sha256))
             if automatic:
                 g["runtime_policy"]=RUNTIME_POLICY
             if gateway_scope_sha256 is not None:
@@ -212,10 +243,17 @@ class AgencyStore:
             elif missions and p["alias"] in policy.agency_evidence_projects:
                 from project_agency_settlement import SETTLEMENT_POLICY
                 g["settlement_policy"]=dict(SETTLEMENT_POLICY)
+            require(authority_valid(g),"agency_authority_contract")
             db.execute("""INSERT INTO project_agency_grants(id,objective_id,owner,chat,body)
                 VALUES (?,?,?,?,?)""",(gid,oid,owner,policy.chat_id,canonical(g)))
             return gid
-        return self.kernel.change(owner,policy,message_id,"agency_started",request,apply)
+        return self.kernel.change(owner,policy,message_id,
+            "agency_standing_started" if standing else "agency_started",request,apply)
+
+    def start_standing(self,oid,scope_sha,*,owner,policy,message_id,planning=False):
+        require(type(planning) is bool,"agency_standing_mode")
+        return self.start(oid,None,int(planning),1,owner=owner,policy=policy,message_id=message_id,
+            automatic=True,gateway_scope_sha256=scope_sha,standing=True)
 
     def revoke(self,gid,*,owner,policy,message_id):
         gid=ident(gid)
@@ -257,7 +295,7 @@ class AgencyStore:
         db.execute("""INSERT INTO project_agency_debits(id,grant_id,objective_id,kind,opportunity,created_at)
             VALUES (?,?,?,?,?,?)""",(did,gid,row[1],kind,opportunity,now))
         return dict(id=did,grant_id=gid,objective_id=row[1],kind=kind,opportunity=opportunity,
-            reserved_at=now,deadline=v["grant"]["expires_at"],execution_dispatched=False)
+            reserved_at=now,deadline=standing_authority.deadline(v["grant"],now,kind),execution_dispatched=False)
 
     def status(self,oid,*,owner,policy,before=None):
         self.kernel.scope(owner,policy)
@@ -290,6 +328,10 @@ class AgencyStore:
 def command(agency,verb,arg,*,owner,policy,message_id):
     args=dict(owner=owner,policy=policy)
     words=arg.split()
+    if verb=="agency-gateway-stand":
+        require(len(words) in (2,3) and (len(words)==2 or words[2]=="plan"),"agency_syntax")
+        gid=agency.start_standing(words[0],words[1],message_id=message_id,planning=len(words)==3,**args)
+        return "Standing Gateway authority recorded · "+gid+" · until revoked; bounded child operations; no execution observed"
     if verb=="agency-gateway-run":
         require(len(words)==5,"agency_syntax")
         gid=agency.start(words[0],*(number(w) for w in words[1:4]),message_id=message_id,
@@ -313,7 +355,7 @@ def command(agency,verb,arg,*,owner,policy,message_id):
     require(verb=="agency","agency_syntax")
     v=agency.status(words[0],before=before,**args)
     lines=["Project activity allowances · continuous or manual admission"]
-    lines.extend(f'{r["grant"]["id"]} · {r["state"]} · '+("continuous" if r["grant"].get("runtime_policy")==RUNTIME_POLICY else "manual")+f' · plans {r["remaining"]["plan"]} · missions {r["remaining"]["mission"]}'
+    lines.extend(f'{r["grant"]["id"]} · {r["state"]} · '+("standing (rolling window)" if standing_authority.is_standing(r["grant"]) else "continuous" if r["grant"].get("runtime_policy")==RUNTIME_POLICY else "manual")+f' · plans {r["remaining"]["plan"]} · missions {r["remaining"]["mission"]}'
         for r in v["items"])
     if v["next_before"] is not None:
         lines.append("Next before: "+str(v["next_before"]))

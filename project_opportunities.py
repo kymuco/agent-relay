@@ -8,7 +8,8 @@ from project_kernel import ident,require
 from project_intent_cognition import digest
 from project_mission_fence import fingerprint
 from project_task_graph import readiness,validate_graph
-from project_agency import MAX_LIVE,RUNTIME_POLICY
+from project_agency import MAX_LIVE,RUNTIME_POLICY,permits_kind
+import project_standing_authority as standing_authority
 
 ACTIONABLE=("requirement","direction","prohibition","preference","assignment","unclear")
 
@@ -85,7 +86,7 @@ class OpportunityDiscovery:
             return result
         if not any(v["eligible"].values()):
             if v["state"]=="live":
-                result["reason"]="no_eligible_budget"
+                result["reason"]="rolling_capacity_unavailable" if standing_authority.is_standing(g) else "no_eligible_budget"
             return result
         result["pending_intents"]=self._pending_intent(db,g["project"]["id"])
         if db.execute("""SELECT 1 FROM project_planning_requests WHERE objective_id=?
@@ -118,7 +119,7 @@ class OpportunityDiscovery:
                 return result
             # A mixed grant cannot proceed from a failed/stale plan or
             # bypass an unreviewed new signal by exhausting its plan budget.
-            if g["limits"]["plan"] and not db.execute("""SELECT 1 FROM project_agency_debits d
+            if permits_kind(g,"plan") and not db.execute("""SELECT 1 FROM project_agency_debits d
                 JOIN project_agency_plan_bindings b ON b.debit_id=d.id
                 JOIN project_planning_requests p ON p.id=b.request_id
                 WHERE d.objective_id=? AND d.kind='plan' AND d.opportunity=?
@@ -194,10 +195,12 @@ class OpportunityDiscovery:
                 WHERE g.revoked_at IS NULL AND g.chat=?
                 AND json_extract(g.body,'$.generation')=?
                 AND json_extract(g.body,'$.created_at')<=?
-                AND json_extract(g.body,'$.expires_at')>?
+                AND (json_extract(g.body,'$.expires_at')>? OR
+                     (json_type(g.body,'$.expires_at')='null' AND
+                      json_extract(g.body,'$.authority_contract.schema')=?))
                 AND (?=0 OR json_extract(g.body,'$.runtime_policy')=?)
                 ORDER BY coalesce((SELECT max(d.seq) FROM project_agency_debits d
-                    WHERE d.grant_id=g.id),0),g.seq""",(policy.chat_id,policy.generation,now,now,int(automatic),RUNTIME_POLICY)).fetchall()
+                    WHERE d.grant_id=g.id),0),g.seq""",(policy.chat_id,policy.generation,now,now,standing_authority.SCHEMA,int(automatic),RUNTIME_POLICY)).fetchall()
             result=[]
             for gid,owner in rows:
                 v=self.evaluate(db,gid,policy,now=now,automatic=automatic)
