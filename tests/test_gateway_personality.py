@@ -58,6 +58,18 @@ class TrustedPersonalityTests(TestCase):
         self.assertNotIn("media",self.calls[0][2])
         self.permitted.assert_called_with(4)
 
+    def test_factory_personality_plain_text_and_optional_trailer(self):
+        text="Я передам поручение."
+        with self.send(text=text):
+            result=self.lane.reply(self.message,4,factory_projects={"demo":"owner/demo"},
+                factory_token="current-token",factory_context="Host activity: running")
+        self.assertEqual(result,text)
+        prompt=self.calls[-1][1]
+        self.assertIn("ordinary conversation",prompt)
+        self.assertIn("current-token",prompt)
+        self.assertIn("Host activity: running",prompt)
+        self.assertTrue(prompt.endswith(self.message["text"]))
+
     def test_peer_non_owner_forward_reply_and_attachment_never_reach_client(self):
         bad=[{**self.message,"from":dict(id=10,is_bot=True)},
              {**self.message,"from":dict(id=11,is_bot=False)},

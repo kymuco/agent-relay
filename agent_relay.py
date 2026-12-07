@@ -2071,6 +2071,48 @@ class AgentRelay:
             return ("Не удалось надёжно определить или применить намерение в текущем проекте. "
                     "Новые действия по этому сообщению не допущены. Уточни проект или поручение.")
 
+    def _factory_personality_reply(self,personality,workers,message,generation,update_id):
+        # One natural model turn; reuse existing action parser, policy and
+        # durable one-shot claim. No synthetic /execute message or task plan.
+        projects={alias:repo for alias,repo in workers.projects.items()
+                  if workers.allowed(self,alias,repo)}
+        if not projects or message["from"]["id"] not in workers.owners:
+            return personality.reply(message,generation)
+        token=new_turn_token()
+        raw=personality.reply(message,generation,factory_projects=projects,factory_token=token,
+            factory_context=context_prompt(self.work.recent_feedback(),projects))
+        proposal=parse_action_response(raw,token=token,projects=projects)
+        reply=proposal.reply.strip()
+        if ("[[" in reply or "]]" in reply or re.search(r"(?im)^\s*/[a-z]",reply)
+                or len(reply.encode("utf-16-le"))//2>3500):
+            raise ValueError("factory_public_reply")
+        reply=reply.replace("@","＠")
+        if proposal.status=="no_action":
+            return reply or None
+        if (proposal.status!="proposed" or proposal.action!="start_work"
+                or proposal.arguments.get("delegation")!="coordinated"
+                or proposal.arguments.get("task")!="submit"):
+            return (reply+"\n\n" if reply else "")+"Host: поручение не передано."
+        if type(update_id) is not int or not self._run_permitted(generation):
+            return None
+        # Preserve the owner's exact intention, rather than a generated task
+        # description or a fabricated command. Existing policy validates size.
+        proposal=replace(proposal,arguments=dict(project=proposal.arguments["project"],
+                    task=message["text"],delegation="coordinated"))
+        source=Source(self.bot_id,self.config.chat_id,update_id,message["message_id"],
+                      message["from"]["id"],generation,request_digest(message["text"]))
+        decision=self._evaluate_native(proposal,source=source,authorized=True,
+            generation_current=self._run_permitted(generation),projects=projects,
+            auto_projects=self.config.action_auto_projects,executor=self.config.work_executor,
+            bound_card=None)
+        if not self.action_journal.record(bot_id=self.bot_id,chat_id=self.config.chat_id,
+                update_id=update_id,message_id=source.message_id,user_id=source.user_id,
+                observation=proposal,admission=decision.to_record(),generation=generation,
+                request_sha256=source.request_sha256):
+            return None
+        outcome=self._dispatch_native_action(proposal,decision,source,message,projects,native_factory=True)
+        return (reply+"\n\n" if reply else "")+outcome
+
     def _gateway_main_reply(self,message,generation,*,update_id=None):
         """Human-only, one public plain-text reply, outside all action parsers."""
         from gateway_cognition import GatewayCognition
@@ -2082,8 +2124,10 @@ class AgentRelay:
         now=time.monotonic()
         lane=getattr(self,"project_natural_control",None)
         personality_candidate=getattr(getattr(self,"_gateway_runtime",None),"personality",None)
-        natural=(lane is not None and update_id is not None and personality_candidate is not None
-                 and personality_candidate.accepts(message))
+        factory_workers=getattr(getattr(self,"_gateway_runtime",None),"native_workers",None)
+        factory_mode=getattr(factory_workers,"factory_enabled",False) is True
+        natural=((lane is not None or factory_mode) and update_id is not None
+                 and personality_candidate is not None and personality_candidate.accepts(message))
         if not natural and now-self.last_send_time<self.config.min_interval_seconds:
             return
         self.last_send_time=now
@@ -2098,7 +2142,11 @@ class AgentRelay:
                         or cognition._transport is not runtime.propose):
                     raise ValueError("gateway_personality_route_denied")
                 if personality.accepts(message):
-                    if lane is not None:
+                    if factory_mode:
+                        text=self._factory_personality_reply(personality,factory_workers,message,generation,update_id)
+                        if text is None:
+                            return
+                    elif lane is not None:
                         if update_id is None:
                             return
                         text=self._natural_project_reply(lane,personality,message,generation,update_id)
@@ -3836,7 +3884,7 @@ class AgentRelay:
                         auto_projects=auto_projects, executor=executor, work=work,
                         bound_card=bound_card)
 
-    def _dispatch_native_action(self, observation, decision, source, message, projects) -> str:
+    def _dispatch_native_action(self, observation, decision, source, message, projects, *, native_factory=False) -> str:
         """Live in-memory proposal only; reserve under the stop-generation lock."""
         if decision is None or decision.decision != 'allow':
             reason = decision.reason if decision is not None else 'invalid_proposal'
@@ -3883,7 +3931,7 @@ class AgentRelay:
         # A model proposal is not execution intent. Check the actual current
         # human command, independently of the proposal token.
         explicit = explicit_write(message['text'], self.bot_username)
-        if (explicit is None or explicit.action != observation.action
+        if not native_factory and (explicit is None or explicit.action != observation.action
                 or explicit.arguments != observation.arguments):
             return ('Host: действие не запущено (explicit_write_required). '
                     'Используй /execute@' + self.bot_username +
@@ -3892,6 +3940,8 @@ class AgentRelay:
         starting = observation.action == 'start_work'
         from gateway_isolation import isolated
         native_admission = None
+        if native_factory and (not isolated(self) or not starting):
+            return 'Host: фабрика недоступна.'
         if isolated(self):
             from gateway_runtime import GatewayRuntime
             from gateway_trusted_workers import TrustedNativeWorkers
@@ -3899,7 +3949,8 @@ class AgentRelay:
             workers = runtime.native_workers if type(runtime) is GatewayRuntime else None
             if not starting or type(workers) is not TrustedNativeWorkers:
                 return 'Host: в защищённом профиле ручное Native-исполнение недоступно для этого действия.'
-            native_admission = workers.authorize(self, observation, decision, source, message)
+            native_admission = (workers.authorize(self, observation, decision, source, message,factory=True)
+                                if native_factory else workers.authorize(self, observation, decision, source, message))
             if native_admission is None:
                 return 'Host: ручная Native-задача не допущена; защищённые проекты используют Gateway.'
         task = observation.arguments['task']

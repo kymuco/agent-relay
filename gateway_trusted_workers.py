@@ -25,10 +25,11 @@ class NativeWork:
     source: Source
     decision: Decision
     request: str
+    factory: bool = False
 
 
 class TrustedNativeWorkers:
-    def __init__(self, coordinator, developer, registry, projects, owners):
+    def __init__(self, coordinator, developer, registry, projects, owners, *, factory_enabled=False):
         require(type(coordinator) is BrowserlessHTTPClient
                 and type(developer) is BrowserlessHTTPClient and coordinator is not developer
                 and type(registry) is ChatRegistry, "trusted_native_clients")
@@ -38,6 +39,7 @@ class TrustedNativeWorkers:
                 for k,v in projects.items()), "trusted_native_projects")
         self.coordinator, self.developer, self.registry = coordinator, developer, registry
         self.projects, self.owners = MappingProxyType(dict(projects)), owners
+        self.factory_enabled = factory_enabled is True
         self.ids = MappingProxyType({lane: registry.get(lane) for lane in ("coordinator","developer")})
         require(all(identity(cid) for cid in self.ids.values())
                 and len({registry.main_id, *self.ids.values()}) == 3,
@@ -50,8 +52,8 @@ class TrustedNativeWorkers:
                 and project in host.config.action_auto_projects
                 and not route_required(host, project, repository))
 
-    def authorize(self, host, observation, decision, source, message):
-        """Only exact, current, direct /execute start from a configured owner."""
+    def authorize(self, host, observation, decision, source, message, *, factory=False):
+        """Admit a current direct owner request; natural factory is explicit opt-in."""
         if (type(source) is not Source or type(decision) is not Decision
                 or type(message) is not dict or BLOCKED_FIELDS.intersection(message)
                 or decision.decision != "allow" or not matches(decision.proposal_id, DIGEST_RE)
@@ -71,14 +73,24 @@ class TrustedNativeWorkers:
                 or type(request) is not str or request_digest(request) != source.request_sha256
                 or not host._run_permitted(source.generation)):
             return None
-        explicit = explicit_write(request,host.bot_username)
-        if (explicit is None or explicit.action != "start_work"
-                or explicit.arguments != observation.arguments
-                or explicit.arguments["project"] != decision.project
-                or explicit.arguments["delegation"] != decision.delegation
-                or not self.allowed(host,decision.project,decision.repository)):
+        if not self.allowed(host,decision.project,decision.repository):
             return None
-        return NativeWork(source,decision,request)
+        if factory:
+            from capability_registry import BY_ACTION
+            if (not self.factory_enabled or request.lstrip().startswith("/")
+                    or decision.delegation!="coordinated"
+                    or observation.arguments != dict(project=decision.project,
+                        delegation="coordinated",task=request)
+                    or not BY_ACTION["start_work"].valid_arguments(observation.arguments)):
+                return None
+        else:
+            explicit = explicit_write(request,host.bot_username)
+            if (explicit is None or explicit.action != "start_work"
+                    or explicit.arguments != observation.arguments
+                    or explicit.arguments["project"] != decision.project
+                    or explicit.arguments["delegation"] != decision.delegation):
+                return None
+        return NativeWork(source,decision,request,factory=factory)
 
     def background(self, host, admission, *, work_id, project, repo, task,
                    generation, branch, delegation, human_request, permitted):
@@ -87,11 +99,15 @@ class TrustedNativeWorkers:
                 "trusted_native_binding")
         src, decision = admission.source, admission.decision
         command = explicit_write(human_request,host.bot_username)
+        scope_ok = (self.factory_enabled and delegation=="coordinated"
+                    and task==human_request and not human_request.lstrip().startswith("/")
+                    if admission.factory else
+                    command is not None and command.action=="start_work"
+                    and command.arguments==dict(project=project,delegation=delegation,task=task))
         require(human_request == admission.request and request_digest(human_request) == src.request_sha256
                 and generation == src.generation and project == decision.project
                 and repo == decision.repository and delegation == decision.delegation
-                and command is not None and command.action == "start_work"
-                and command.arguments == dict(project=project,delegation=delegation,task=task)
+                and scope_ok
                 and matches(branch, BRANCH) and branch.startswith("agentrelay/bot-"+str(host.bot_id)+"/"),
                 "trusted_native_binding")
         # Verify the existing one-shot dispatch record, without creating another grant.

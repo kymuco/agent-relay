@@ -66,3 +66,20 @@ remain those of its configured account, not the prompt. The current single
 worker slot and interruption-on-restart behavior remain; parallelism, project
 continuity across restarts and natural Personality submission are not yet part
 of this change.
+
+### Native factory Personality interface
+
+The existing trusted Native opt-in accepts a new explicit value
+`GATEWAY_TRUSTED_NATIVE_ACK=factory`. Keep the exact Native project allowlist
+and separate persistent Coordinator/Developer conversations, and enable trusted
+Personality. Disable `PROJECT_NATURAL_CONTROL_ACK` for this Personality mode;
+protected projects retain their Gateway routes and cannot be silently moved to
+Native. Existing `on` remains explicit /execute only. Ordinary dialogue is
+plain prose; the existing optional action trailer submits the exact current
+owner message to the coordinated factory, not a model-authored task plan.
+Host validates the source, scope and existing one-shot dispatch claim. Recent
+scoped work snapshots provide read-only context to Personality. No automatic
+replay or concurrent Native slots are introduced. This is a trusted connector
+route, not an enforceable repository ACL. Peer dialogue and distributed work
+remain separate follow-ups. The factory currently stops at a wait decision or
+an interrupted/ambiguous operation; no automatic wake/reconciliation yet.

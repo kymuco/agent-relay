@@ -237,6 +237,55 @@ class MixedWorkersTests(TestCase):
             self.message,h.work_repos)
         self.assertEqual(h._run_github_work.call_count,1)
 
+    def test_factory_natural_submission_preserves_owner_intention_and_deduplicates(self):
+        from action_bridge import Observation, ObservationJournal
+        h=self.host
+        self.workers.factory_enabled=True
+        h._background=Mock()
+        h._native_worker_lock=Lock()
+        h._shutdown=Event()
+        h.control=self.control
+        h.progress=None
+        h.action_journal=ObservationJournal(str(self.root/"observations.json"))
+        h._start_managed_thread=lambda thread:thread.run()
+        h._run_github_work=Mock()
+        h._evaluate_native=lambda *args,**kw:AgentRelay._evaluate_native(h,*args,**kw)
+        h._dispatch_native_action=lambda *args,**kw:AgentRelay._dispatch_native_action(h,*args,**kw)
+        request="@ragna продолжи разработку native по roadmap"
+        msg={**self.message,"text":request}
+        raw="Хорошо, передам фабрике.\n[[agentrelay_action]]\n"+__import__("json").dumps(
+            dict(version=1,turn="token",action="start_work",
+                arguments=dict(project="native",task="submit",delegation="coordinated"))
+            )+"\n[[/agentrelay_action]]"
+        personality=Mock()
+        personality.reply.return_value=raw
+        with patch("agent_relay.new_turn_token",return_value="token"):
+            reply=AgentRelay._factory_personality_reply(h,personality,self.workers,msg,
+                self.source.generation,1)
+            self.assertIn("Хорошо, передам фабрике.",reply)
+            self.assertIn("принята",reply)
+            self.assertNotIn("agentrelay_action",reply)
+            self.assertIsNone(AgentRelay._factory_personality_reply(h,personality,self.workers,msg,
+                self.source.generation,1))
+            personality.reply.return_value="Работа продолжается."
+            self.assertEqual(AgentRelay._factory_personality_reply(h,personality,self.workers,
+                {**msg,"text":"@ragna как дела?","message_id":7},self.source.generation,2),
+                "Работа продолжается.")
+        h._run_github_work.assert_called_once()
+        self.assertEqual(h._run_github_work.call_args.args[0][2],request)
+        admitted=h._run_github_work.call_args.kwargs["native_admission"]
+        self.assertTrue(admitted.factory)
+        self.assertEqual(admitted.request,request)
+        worker=self.workers.background(h,admitted,work_id=1,project="native",repo="owner/native",
+            task=request,generation=self.source.generation,branch=self.work.record["branch"],
+            delegation="coordinated",human_request=request,permitted=lambda:True)
+        self.assertIsNotNone(worker)
+        self.workers.factory_enabled=False
+        with self.assertRaises(ValueError):
+            self.workers.background(h,admitted,work_id=1,project="native",repo="owner/native",
+                task=request,generation=self.source.generation,branch=self.work.record["branch"],
+                delegation="coordinated",human_request=request,permitted=lambda:True)
+
     def test_missing_persistent_chat_and_overlapping_runtime_rejected(self):
         empty=ChatRegistry(str(self.root/"empty.json"),main_id="main")
         with self.assertRaises(ValueError):
@@ -263,6 +312,11 @@ class MixedWorkersTests(TestCase):
             GATEWAY_MODEL_PROVIDER="cwa",GATEWAY_GITHUB_TOKEN_FILE="token",
             GATEWAY_TRUSTED_NATIVE_ACK="on",GATEWAY_TRUSTED_NATIVE_PROJECTS="native")
         self.assertTrue(callable(factory_from_env(env,cfg)))
+        with self.assertRaises(ValueError):
+            factory_from_env({**env,"GATEWAY_TRUSTED_NATIVE_ACK":"factory"},cfg)
+        cfg.conversation_id="main"
+        self.assertTrue(callable(factory_from_env({**env,"GATEWAY_TRUSTED_NATIVE_ACK":"factory",
+            "GATEWAY_TRUSTED_PERSONALITY_ACK":"on"},cfg)))
         for key,value in (("GATEWAY_TRUSTED_NATIVE_ACK","off"),
             ("GATEWAY_TRUSTED_NATIVE_PROJECTS","protected"),("GATEWAY_TRUSTED_NATIVE_PROJECTS","other"),
             ("GATEWAY_MODEL_PROVIDER","groq"),("GATEWAY_MODE","off")):
