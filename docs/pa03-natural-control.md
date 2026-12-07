@@ -102,3 +102,21 @@ There is no automatic merge or claim that separate branch success implies
 integration. Unknown responses stop automatic continuation; live concurrency
 with the actual ChatGPT account still needs testing. The existing single active
 factory, primary initial serial step, and restart behavior remain unchanged.
+
+### Direct factory-to-factory coordination
+
+Factory mode reuses the configured CollaborationStore and HTTP mailbox or
+GitHub discussion transport. The existing message envelope has a separate
+`factory.message` type to keep these notes out of legacy dialogue cognition.
+Both profiles (and the HTTP mailbox server if used) need the updated code.
+On each existing Coordinator turn, include the configured same-repository
+peer mailbox and allow optional `peer_messages` alongside its normal decision.
+No additional model role or invocation. Notes use existing durable outbox,
+authentication, repository/thread scope and deduplication. GitHub delivery may
+make notes public; only send work information appropriate to the configured
+channel. Personality receives recent scoped peer notes and local chat state.
+Peer claims are not independent Host evidence or authority. Both factories
+must already have owner-authorized work in the same repository; a note does
+not launch an idle peer, grant connector privileges, or wake a stopped task.
+Waiting/restart recovery, continuous shared task claiming and integration of
+independently produced branches still require live validation and further work.

@@ -155,6 +155,20 @@ class TrustedNativeWorkers:
                         (project,repo,branch,delegation,task[:500]))
 
         require(live(), "trusted_native_stale")
+        store=getattr(host,"collaboration",None)
+
+        def peer_context():
+            return store.factory_context(repo) if self.factory_enabled and store is not None and live() else {}
+
+        def peer_send(peer,text,thread):
+            # Keep the original authorization; the peer decides whether its own
+            # active goal permits the suggestion. This does not start peer work.
+            if store is None or not live():
+                return None
+            def enqueue():
+                if live():
+                    return store.say(peer,repo,text,thread=thread,factory=True)
+            return host.control.admit(generation,enqueue)
 
         def state(lane, **fields):
             with self._state_lock:
@@ -210,4 +224,5 @@ class TrustedNativeWorkers:
         return BackgroundDeveloper(self.coordinator,self.developer,self.registry,send,
             agent_name=host.agent_name,github_login=host.config.work_github_login,
             model="gpt-6-2-thinking",parallel_clients=self.parallel_clients if self.factory_enabled else {},
-            on_chat_state=state)
+            on_chat_state=state,peer_context=peer_context if self.factory_enabled else None,
+            peer_send=peer_send if self.factory_enabled else None)

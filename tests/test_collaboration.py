@@ -47,6 +47,20 @@ class CollaborationTests(TestCase):
         self.sync(self.a)
         self.sync(self.b)
 
+    def test_factory_notes_round_trip_without_starting_commitment(self):
+        sent=self.a.say("yuki",self.repo,"I will implement A; can you handle B?",factory=True)
+        self.exchange()
+        self.assertEqual(self.b.factory_context(self.repo)["messages"][0]["event_id"],sent["event_id"])
+        self.b.say("ragna",self.repo,"My own active goal permits B.",factory=True)
+        self.sync(self.b)
+        self.sync(self.a)
+        self.assertEqual([m["delivery"] for m in self.a.factory_context(self.repo)["messages"]],
+                         ["sent","received"])
+        self.assertEqual(self.a.recent(),[])
+        self.assertEqual(self.b.recent(),[])
+        self.assertEqual(self.a.factory_context("other/repo"),{})
+        self.assertEqual(self.a.factory_context(self.repo)["peers"],["yuki"])
+
     def test_full_commitment_round_trip(self):
         e=self.create()
         cid=e["commitment_id"]

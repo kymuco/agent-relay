@@ -347,6 +347,36 @@ class MixedWorkersTests(TestCase):
             parse_coordinator('{"action":"delegate_parallel","instructions":["A","B"]}',
                 first=False,continuous=True,parallel_slots=1)
 
+    def test_coordinator_can_send_and_receive_factory_notes_in_normal_turn(self):
+        import json
+        from collaboration_state import CollaborationStore
+        from collaboration_protocol import message
+        self.workers.factory_enabled=True
+        self.host.control=self.control
+        self.host.collaboration=CollaborationStore(self.root/"peer.sqlite3","ragna",
+            ["wolf"],["owner/native"])
+        store=self.host.collaboration
+        store.receive(message("wolf","ragna","owner/native","I am implementing B.",factory=True))
+        admission=self.admit()
+        wid=self.reserve()
+        worker=self.background(admission,wid)
+        with self.fake_send():
+            send=BrowserlessHTTPClient.send
+            def fake(client,prompt,**kw):
+                result=send(client,prompt,**kw)
+                self.assertIn("I am implementing B.",prompt)
+                result.text=json.dumps(dict(action="delegate",instruction="Implement A",
+                    peer_messages=[dict(peer="wolf",text="I will implement A.",thread=None)]))
+                return result
+            with patch.object(BrowserlessHTTPClient,"send",fake):
+                result=worker.next_step(work_id=wid,project="native",repo="owner/native",
+                    task="implement feature",report="verified",permitted=lambda:True)
+        self.assertEqual(result,("delegate","Implement A"))
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(store.pending()[0]["payload"]["text"],"I will implement A.")
+        self.assertEqual(store.pending()[0]["type"],"factory.message")
+        self.assertEqual(store.recent(),[])
+
     def test_missing_persistent_chat_and_overlapping_runtime_rejected(self):
         empty=ChatRegistry(str(self.root/"empty.json"),main_id="main")
         with self.assertRaises(ValueError):

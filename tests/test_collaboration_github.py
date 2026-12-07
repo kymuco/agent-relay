@@ -42,6 +42,16 @@ class GitHubTransportTests(unittest.TestCase):
         return {"id":sum(map(len,self.rows.values()))+1,"body":render(e),
                 "user":{"id":self.accounts[e["sender"]] if author is None else author}}
 
+    def test_factory_notes_use_existing_thread_and_verified_sender(self):
+        e=self.a.say("yuki",self.repo,"Work on B if within your goal.",thread=self.t,factory=True)
+        sync_github(self.a,self.ca)
+        self.assertEqual(sync_github(self.b,self.cb),[e])
+        self.assertEqual(self.b.messages(self.t),[])
+        self.assertEqual(self.b.factory_context(self.repo)["messages"][0]["thread"],self.t)
+        self.assertEqual(self.b.factory_context(self.repo)["messages"][0]["sender"],"ragna")
+        self.assertEqual(self.b.recent(),[])
+        self.assertEqual(sync_github(self.b,self.cb),[])
+
     def test_conversation_and_thread_bound_commitment(self):
         command(self.a,"say",f"yuki {self.t} | Привет")
         sync_github(self.a,self.ca)
