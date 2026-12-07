@@ -9,6 +9,7 @@ from project_kernel import ident,require
 from project_agency import HEX64,MISSION_LIMITS,RUNTIME_POLICY,permits_kind
 from project_mission_fence import fingerprint,exists
 from project_intent_cognition import digest
+import project_standing_authority as standing_authority
 
 
 def _parent(db,origin,kind='mission'):
@@ -26,13 +27,18 @@ def _parent(db,origin,kind='mission'):
             or row[3]!=kind or row[4]!=origin.get("opportunity")
             or row[5]!=g["objective"]["id"] or row[5]!=origin.get("objective_id")
             or row[7:]!=(row[5],g["owner"],g["chat"])
-            or not g["created_at"]<=row[6]<g["expires_at"]):
+            or not standing_authority.parent_time_live(g,row[6])):
         return None
     # An exhausted parent may still authorize its already-debited children,
     # but no child can rely on a ledger that exceeds the original ceiling.
     for debit_kind,count in db.execute("""SELECT kind,count(*) FROM project_agency_debits
             WHERE grant_id=? GROUP BY kind""",(g["id"],)):
-        if not permits_kind(g,debit_kind) or count>g["limits"][debit_kind]:
+        if not permits_kind(g,debit_kind) or (not standing_authority.is_standing(g) and count>g["limits"][debit_kind]):
+            return None
+    if standing_authority.is_standing(g):
+        from project_kernel import canonical
+        if (row[0]!=canonical(g) or not standing_authority.receipt_valid(db,g)
+                or not standing_authority.debit_valid(db,row[2],kind,row[6])):
             return None
     return g,row
 
@@ -48,12 +54,13 @@ def parent_reason(db,grant,now=None):
     now=int(time.time()) if now is None else now
     if r[1] is not None:
         return "agency_parent_revoked"
-    if not g["created_at"]<=now<g["expires_at"]:
+    if not standing_authority.parent_time_live(g,now) or (standing_authority.is_standing(g)
+            and (now<r[6] or not standing_authority.clock_valid(db,now))):
         return "agency_parent_deadline"
     if (grant["agent_id"]!=g["agent_id"] or grant["owner_user_id"]!=g["owner"]
             or grant["chat_id"]!=g["chat"] or grant["generation"]!=g["generation"]
             or grant["project"]!=g["project"]["alias"] or grant["repository"]!=g["project"]["repository"]
-            or grant["expires_at"]>g["expires_at"] or grant["created_at"]<r[6]
+            or grant["expires_at"]>standing_authority.deadline(g,r[6],"mission") or grant["created_at"]<r[6]
             or grant["message_id"]!=(3<<61)+r[2]
             or grant["max_tasks"]!=1 or grant["max_worker_turns"]!=1 or grant["max_decisions"]!=12
             or grant["expires_at"]-grant["created_at"]>30*60
@@ -109,8 +116,9 @@ def validate_creation(db,origin,request,owner,policy,now,agent_id,*,auto_complet
         and auto_completion is (mode is not None) and auto_evidence is (mode is not None)
         and (mode is None or (route_live(db,g,policy) if remote else
             request.project in policy.agency_evidence_projects)),"agency_settlement_authority")
-    require(r[1] is None and g["created_at"]<=r[6]<=now<g["expires_at"]
-        and now+request.minutes*60<=g["expires_at"] and request.minutes<=MISSION_LIMITS["max_minutes"]
+    require(r[1] is None and g["created_at"]<=r[6]<=now and standing_authority.parent_time_live(g,now)
+        and (not standing_authority.is_standing(g) or standing_authority.clock_valid(db,now))
+        and now+request.minutes*60<=standing_authority.deadline(g,r[6],"mission") and request.minutes<=MISSION_LIMITS["max_minutes"]
         and g["owner"]==owner and g["chat"]==policy.chat_id and g["generation"]==policy.generation
         and g["agent_id"]==agent_id and request.project==g["project"]["alias"]
         and policy.projects.get(request.project)==g["project"]["repository"],"agency_parent_scope")
@@ -174,7 +182,7 @@ class AgencyAdmission:
             if auto:
                 origin["settlement_policy"]=g["settlement_policy"]
             # Leave a one-second guard for the next clock read in create.
-            minutes=min(MISSION_LIMITS["max_minutes"],(g["expires_at"]-now-1)//60)
+            minutes=min(MISSION_LIMITS["max_minutes"],(debit["deadline"]-now-1)//60)
             require(minutes>=1,"agency_deadline_too_close")
             request=MissionRequest(g["project"]["alias"],minutes,12,1,1,t["description"],tuple(t["criteria"]))
             m=self.missions.create(request,owner_user_id=owner,message_id=None,policy=policy,

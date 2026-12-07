@@ -2351,7 +2351,7 @@ class AgentRelay:
                             return "Project Opportunities отключён."
                         from project_opportunities import command as opportunity_command
                         return opportunity_command(discovery,arg,owner=owner,policy=policy)
-                    if verb in ("agency-start","agency-run","agency-gateway-run","agency-revoke","agency","agency-show"):
+                    if verb in ("agency-start","agency-run","agency-gateway-run","agency-gateway-stand","agency-revoke","agency","agency-show"):
                         agency=getattr(self,"project_agency",None)
                         if agency is None:
                             return "Project Agency отключён."
@@ -2413,7 +2413,7 @@ class AgentRelay:
                     if verb=="help" and getattr(self,"project_gateway_scope",None) is not None:
                         reply+="\ngateway-scope PROJECT_ID | JSON (metadata only)\ngateway-scope-show PROJECT_ID"
                         if policy.agency_gateway_projects:
-                            reply+="\nagency-gateway-run OBJECTIVE_ID MINUTES PLANS MISSIONS SCOPE_SHA256"
+                            reply+="\nagency-gateway-run OBJECTIVE_ID MINUTES PLANS MISSIONS SCOPE_SHA256\nagency-gateway-stand OBJECTIVE_ID SCOPE_SHA256 [plan]"
                     if verb=="help" and getattr(self,"project_shared_direction",None) is not None:
                         reply+="\ndirection-prepare PROJECT_ID | JSON\ndirection-revise PROJECT_ID | JSON\ndirection-show PROJECT_ID\ndirection-vote PROJECT_ID\ndirection-publish PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-propose PROJECT_ID MANIFEST_SHA256 MINUTES\ndirection-proposals PROJECT_ID\ndirection-proposal PROJECT_ID EVENT_ID [criteria]\ndirection-adopt PROJECT_ID EVENT_ID MANIFEST_SHA256 MINUTES\ndirection-negotiate PROJECT_ID MINUTES COUNT | boundaries\ndirection-negotiate-stop GRANT_ID\ndirection-negotiation PROJECT_ID\ndirection-negotiate-counter PROJECT_ID MINUTES COUNT | boundaries\ndirection-conflict PROJECT_ID\ndirection-resolve PROJECT_ID LOCAL_SHA PEER_EVENT_ID PEER_SHA MINUTES\ndirection-map PROJECT_ID DIRECTION_SHA DYNAMIC_OBJECTIVE_ID DYNAMIC_SHA COMMITMENT_ID ACCEPT_EVENT_ID\ndirection-mappings PROJECT_ID\ndirection-mapping OBJECTIVE_ID\ndirection-execute OBJECTIVE_ID ACCEPT_EVENT_ID\ndirection-execution OBJECTIVE_ID\ndirection-activity PROJECT_ID DIRECTION_SHA DYNAMIC_OBJECTIVE_ID DYNAMIC_SHA MINUTES COUNT\ndirection-activity-stop GRANT_ID\ndirection-activity-show DYNAMIC_OBJECTIVE_ID"
                     return reply
