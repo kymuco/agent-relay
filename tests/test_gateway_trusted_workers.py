@@ -115,6 +115,70 @@ class MixedWorkersTests(TestCase):
         self.assertEqual([c[2]["conversation"] for c in self.calls],["old-controller","old-developer"])
         self.assertFalse(self.claims.claim(self.source,self.decision.proposal_id))
 
+    def test_continuous_coordinator_reuses_native_chats_and_verified_branch(self):
+        import json
+        from test_feedback_loop import ci_for, identity_for, route as verification_route
+        h=self.host
+        admission=self.admit()
+        wid=self.reserve()
+        h._background=Mock()
+        h.control=self.control
+        h.progress=None
+        h.api=Mock()
+        h.feedback_projects=frozenset()
+        h.artifact_projects=frozenset()
+        h.diagnostic_projects=frozenset()
+        h.local_tests={}
+        h.workspace_root=None
+        h.config.work_max_rounds=1
+        h.config.work_ci_verify=True
+        h.config.work_ci_wait_seconds=0
+        h._verification_capabilities=lambda project: {"cloud_ci":True,"local_presets":[]}
+        h._gateway_runtime.projects={"protected":("owner/protected",55)}
+        shas=["a"*40,"b"*40,"c"*40]
+        coordinator=[
+            dict(action="delegate",instruction="Implement the first part"),
+            dict(action="delegate",instruction="Fix the failed check"),
+            dict(action="delegate",instruction="Implement the remaining part"),
+            dict(action="finish",message="Objective achieved; checks passed."),
+        ]
+        developer=[dict(status="ready",repository="owner/native",branch=self.branch,
+            commit_sha=sha,summary="Work "+str(i),verification=verification_route())
+            for i,sha in enumerate(shas)]
+        original_fake=self.fake_send
+        # Retain the fixture's exact native dispatch ACK/response identity checks.
+        with original_fake():
+            send=BrowserlessHTTPClient.send
+            def fake(client,prompt,**kw):
+                result=send(client,prompt,**kw)
+                result.text=json.dumps((coordinator if client is self.coordinator else developer).pop(0))
+                return result
+            with patch.object(BrowserlessHTTPClient,"send",fake), \
+                 patch("agent_relay.verify_remote_branch",return_value=True), \
+                 patch("agent_relay.read_commit_identity",side_effect=[
+                     identity_for(sha,shas[i-1] if i else None) for i,sha in enumerate(shas)]), \
+                 patch("agent_relay.observe_ci",side_effect=[
+                     ci_for(shas[0],"failed"),ci_for(shas[1],"passed"),ci_for(shas[2],"passed")]) as ci:
+                AgentRelay._run_github_work(h,(wid,"native","implement feature"),
+                    self.source.generation,branch=self.branch,human_request=self.request,
+                    delegation="coordinated",native_admission=admission)
+        self.assertEqual(coordinator,[])
+        self.assertEqual(developer,[])
+        self.assertEqual(ci.call_count,3)
+        self.assertEqual([c[2]["conversation"] for c in self.calls],
+                         ["old-controller","old-developer"]*3+["old-controller"])
+        for i,call in enumerate([c for c in self.calls if c[0] is self.developer][1:]):
+            self.assertIn(shas[i],call[1])
+            self.assertIn(self.branch,call[1])
+            self.assertIn("implement feature",call[1])
+        snap=self.work.feedback_snapshot(wid)
+        self.assertEqual(snap["status"],"completed")
+        self.assertEqual(snap["stage"],3)
+        self.assertEqual(snap["result"]["commit_sha"],shas[-1])
+        self.assertEqual(snap["result"]["feedback"]["status"],"coordinator_finished")
+        self.assertEqual(snap["result"]["feedback"]["commits"],shas)
+        self.assertEqual(snap["result"]["coordinator_summary"],"Objective achieved; checks passed.")
+
     def test_owner_peer_forward_protected_alias_and_wrong_task_denied(self):
         for changes in ({"from":{"id":11,"is_bot":False}},
                         {"from":{"id":10,"is_bot":True}},{"forward_origin":{}},

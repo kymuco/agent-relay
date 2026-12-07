@@ -4046,6 +4046,8 @@ class AgentRelay:
         gateway_result = None
         stage = 'delegation'
         feedback_attempts = 0
+        factory_mode = native_admission is not None and delegation == 'coordinated'
+        factory_message = ''
         try:
             if delegation not in ('direct', 'coordinated'):
                 raise ValueError('Unknown delegation route')
@@ -4412,7 +4414,7 @@ class AgentRelay:
                              work_id, diagnostic['status'], diagnostic['reason'] or '-')
                     if not self.work.checkpoint_result(work_id, current_evidence()):
                         return
-                if not feedback_enabled or not verified or report.status != 'ready':
+                if not (feedback_enabled or factory_mode) or not verified or report.status != 'ready':
                     break
                 if not feedback_commits or feedback_commits[-1] != report.commit_sha:
                     feedback_commits.append(report.commit_sha)
@@ -4421,11 +4423,11 @@ class AgentRelay:
                     'sha': report.commit_sha, 'route': verification['route'] if verification else '',
                     'ci': ci['status'] if ci else '', 'local': execution['status'] if execution else '',
                     'diagnostic': diagnostic['status'] if diagnostic else '', 'issue': issue})
-                if not issue:
+                if not issue and not factory_mode:
                     if not save_feedback('resolved' if feedback_attempts else 'not_needed'):
                         return
                     break
-                if not repairable(verification, ci, execution):
+                if issue and not repairable(verification, ci, execution):
                     if not save_feedback('nonrepairable'):
                         return
                     break
@@ -4433,6 +4435,28 @@ class AgentRelay:
                     if not save_feedback('human_amendments_pending'):
                         return
                     break
+                if factory_mode:
+                    stage = 'feedback coordinator'
+                    if not save_feedback('evaluating'):
+                        return
+                    decision = background.next_step(work_id=work_id, project=project, repo=repo,
+                        task=original_task, report=json.dumps(current_evidence(),ensure_ascii=False),
+                        permitted=permitted)
+                    if decision is None or not permitted():
+                        return
+                    action, instruction = decision
+                    if action != 'delegate':
+                        factory_message = instruction
+                        if action == 'wait':
+                            feedback_issue = 'coordinator_wait'
+                        if not save_feedback('coordinator_wait' if action == 'wait' else
+                                             'coordinator_finished', instruction):
+                            return
+                        break
+                    if self.work.pending_snapshot():
+                        if not save_feedback('human_amendments_pending'):
+                            return
+                        break
                 # Before a new model write, verify the exact branch still points
                 # to the prior SHA and pin its source tree. API failure is a stop,
                 # not a reason to download/execute the repository.
@@ -4476,11 +4500,18 @@ class AgentRelay:
                 scope = original_task
                 if authorized_amendments:
                     scope += '\nHuman-authorized amendments: ' + json.dumps(authorized_amendments, ensure_ascii=False)
-                candidate = background.repair(
-                    work_id=work_id, repo=repo, branch=report.branch,
-                    previous_sha=report.commit_sha, authorized_task=scope,
-                    human_request=human_request or original_task, feedback=context,
-                    verification_capabilities=self._verification_capabilities(project), permitted=permitted)
+                if factory_mode:
+                    candidate = background.continue_work(
+                        work_id=work_id, repo=repo, branch=report.branch,
+                        previous_sha=report.commit_sha, authorized_task=scope,
+                        human_request=human_request or original_task, instruction=instruction,
+                        observed=context, verification_capabilities=caps, permitted=permitted)
+                else:
+                    candidate = background.repair(
+                        work_id=work_id, repo=repo, branch=report.branch,
+                        previous_sha=report.commit_sha, authorized_task=scope,
+                        human_request=human_request or original_task, feedback=context,
+                        verification_capabilities=self._verification_capabilities(project), permitted=permitted)
                 if candidate is None or not permitted():
                     return
                 if candidate.status == 'blocked':
@@ -4531,7 +4562,10 @@ class AgentRelay:
                 failure_evidence = None
                 local_outputs.clear()
                 failure_output.clear()
-                if not preserves_checks(old_plan, verification):
+                if not (preserves_checks(old_plan, verification) or
+                        (factory_mode and old_plan.get('route') in ('none', 'unspecified')
+                         and old_plan.get('admission') != 'denied'
+                         and verification.get('admission') == 'admitted')):
                     feedback_issue = 'verification_weakened'
                     if not save_feedback(feedback_issue):
                         return
@@ -4578,7 +4612,11 @@ class AgentRelay:
                 'local_check': verification_note,
                 'pending_amendments': len(self.work.pending_snapshot()),
             }, ensure_ascii=False)
-            if delegation == 'coordinated':
+            if factory_mode:
+                # The same Coordinator has already decided after each observed
+                # result. A blocked/uncertain worker must not trigger a blind replay.
+                message = factory_message
+            elif delegation == 'coordinated':
                 stage = 'coordinator work review'
                 if not self.work.update(work_id, 'running', rounds, note='Coordinator проверяет отчёт'):
                     return
@@ -4615,6 +4653,9 @@ class AgentRelay:
             if feedback_issue:
                 target_status = 'needs_review'
                 title = 'Коммит подтверждён ранее; Feedback Loop: ' + feedback_issue
+            if factory_mode and target_status == 'completed' and not factory_message:
+                target_status = 'needs_review'
+                title = 'Coordinator не подтвердил достижение цели; ' + (feedback or {}).get('status', 'blocked')
             if verified and any(a['required'] and a['status'] != 'available' for a in artifacts):
                 target_status = 'needs_review'
                 title = 'Коммит подтверждён; обязательные артефакты недоступны'
@@ -4677,12 +4718,12 @@ class AgentRelay:
                     LOG.warning('Post-commit failure observation unavailable (%s)',type(checkpoint_exc).__name__)
             # A failed/ambiguous feedback turn never erases prior verified evidence.
             terminal = 'needs_review' if stage.startswith('feedback') or feedback_attempts else 'failed'
-            if feedback_attempts:
+            if feedback_attempts or (factory_mode and stage.startswith('feedback')):
                 try:
                     save_feedback('ambiguous', 'Сбой этапа; автоматический повтор запрещён')
                 except Exception:
                     LOG.warning('Feedback checkpoint unavailable')
-            self.work.update(work_id, terminal, rounds if feedback_attempts else 0,
+            self.work.update(work_id, terminal, rounds if feedback_attempts or factory_mode else 0,
                              note='Ошибка этапа: ' + stage[:100])
             status_edited = (
                 self.progress.update(work_id, terminal,

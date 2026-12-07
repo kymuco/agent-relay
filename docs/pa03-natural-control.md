@@ -52,3 +52,17 @@ This consumes the existing decision slot, does not add authority and is atomic
 with child admission. All Developer, dispatch, CI and settlement checks remain.
 Other missions retain the existing planner. Measure actual latency on a later
 comparable live run; this change alone does not shorten post-CI review.
+
+## Native continuous factory (separate from protected Gateway missions)
+
+The existing explicitly admitted trusted Native coordinated route now keeps its
+Coordinator and Developer conversations alive across verified work results.
+Coordinator may delegate another concrete task within the original human goal,
+finish or report a blocker. Subsequent Developer turns use the same branch and
+exact observed parent. Existing feedback checkpoints, CI and no-progress checks
+are reused; no new planner, assessor, database or configuration switch. Direct
+Native and Gateway mission routes are unchanged. A connector's actual privileges
+remain those of its configured account, not the prompt. The current single
+worker slot and interruption-on-restart behavior remain; parallelism, project
+continuity across restarts and natural Personality submission are not yet part
+of this change.
