@@ -120,3 +120,19 @@ must already have owner-authorized work in the same repository; a note does
 not launch an idle peer, grant connector privileges, or wake a stopped task.
 Waiting/restart recovery, continuous shared task claiming and integration of
 independently produced branches still require live validation and further work.
+
+### Waiting for a peer without losing the active work
+
+After a verified worker result, a Native Coordinator with configured peer
+mailbox can choose `wait_peer` (ordinary `wait` remains a terminal blocker).
+The current work slot stays active; its verified evidence and wait reason are
+checkpointed and visible to Personality. The existing work thread checks the
+local durable mailbox once a second. No model is called while waiting. A new
+applied incoming factory note in the same repository advances the incoming
+sequence cursor and resumes the exact Coordinator conversation, including if
+the note arrived during the decision turn. Old, duplicate, outgoing, and
+other-repository notes do not wake it. Stop/generation invalidation ends the
+wait; a pending human clarification takes the existing needs-review path.
+This is in-process continuation, not restart recovery or a grant to an idle
+peer. The first Coordinator turn still starts with delegation, and a waiting
+factory retains the existing single work slot. No new service or DB is needed.

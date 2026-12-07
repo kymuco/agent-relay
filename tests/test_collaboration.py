@@ -60,6 +60,11 @@ class CollaborationTests(TestCase):
         self.assertEqual(self.b.recent(),[])
         self.assertEqual(self.a.factory_context("other/repo"),{})
         self.assertEqual(self.a.factory_context(self.repo)["peers"],["yuki"])
+        cursor=self.a.factory_context(self.repo)["received_cursor"]
+        self.assertGreater(cursor,0)
+        self.a.say("yuki",self.repo,"New outbound note",factory=True)
+        self.assertEqual(self.a.factory_context(self.repo)["received_cursor"],cursor)
+        self.assertEqual(self.a.factory_context(self.repo)["messages"][-1]["delivery"],"queued")
 
     def test_full_commitment_round_trip(self):
         e=self.create()

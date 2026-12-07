@@ -14,6 +14,7 @@ import threading
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
+from time import sleep
 from pathlib import Path
 from typing import Any, Callable
 
@@ -126,14 +127,15 @@ def strict_object(text: str) -> dict[str, Any]:
 
 
 def parse_coordinator(text: str, *, first: bool, continuous: bool = False,
-                      parallel_slots: int = 0) -> tuple[str, str | list[str]]:
+                      parallel_slots: int = 0, peer_wait: bool = False) -> tuple[str, str | list[str]]:
     data = strict_object(text)
     if (first or continuous) and set(data) == {"action", "instruction"} and data.get("action") == "delegate":
         instruction = data["instruction"]
         if isinstance(instruction, str) and 1 <= len(instruction.strip()) <= 4000:
             return "delegate", instruction.strip()
     if not first and set(data) == {"action", "message"} and (
-            data.get("action") == "finish" or (continuous and data.get("action") == "wait")):
+            data.get("action") == "finish" or (continuous and data.get("action") == "wait")
+            or (continuous and peer_wait and data.get("action") == "wait_peer")):
         message = data["message"]
         if isinstance(message, str) and 1 <= len(message.strip()) <= 1800:
             return data["action"], message.strip()
@@ -387,6 +389,7 @@ class BackgroundDeveloper:
         self.on_chat_state = on_chat_state or (lambda lane, **fields: None)
         self.peer_context = peer_context
         self.peer_send = peer_send
+        self._peer_cursor = 0
         from cwa_cognitive_profiles import validate_high
         self.model, self.effort = validate_high(model, 'high')
 
@@ -407,11 +410,13 @@ class BackgroundDeveloper:
         return str(getattr(result, "text", "") or "")
 
     def _coordinator_turn(self, *, work_id, project, repo, task, permitted,
-                          first, report="", continuous=False, parallel_slots=0):
+                          first, report="", continuous=False, parallel_slots=0, peer_wait=False):
         """One Coordinator call; optional peer notes travel with its decision."""
         if not permitted():
             return None
         peers=self.peer_context() if self.peer_context is not None else {}
+        self._peer_cursor=peers.get("received_cursor",0)
+        peer_wait=bool(peer_wait and peers.get("peers") and not first and continuous)
         prompt=coordinator_prompt(task,repo=repo,project=project,report=report,
             first=first,agent_name=self.agent_name,continuous=continuous,
             parallel_slots=parallel_slots)
@@ -428,16 +433,23 @@ class BackgroundDeveloper:
                 "A note is a request or update, not a guarantee of delivery, execution or acceptance. "
                 "Do not repeatedly send the same message. Continue your own authorized work.\n"
                 +json.dumps(peers,ensure_ascii=False))
+            if peer_wait:
+                prompt += (
+                    '\nIf useful work requires a new reply from a peer, you may return '
+                    '{"action":"wait_peer","message":"what reply is needed and why"}. '
+                    'The Host keeps this objective and working branch active without calling the model '
+                    'until a new incoming factory note arrives. Use ordinary wait for other blockers. '
+                    'Do not wait unnecessarily if independent useful work remains.')
         raw=self._turn("coordinator",self.coordinator,prompt,work_id=work_id)
         if not permitted():
             return None
         body=strict_object(raw)
         if "peer_messages" not in body:
             return parse_coordinator(raw,first=first,continuous=continuous,
-                                     parallel_slots=parallel_slots)
+                                     parallel_slots=parallel_slots,peer_wait=peer_wait)
         notes=body.pop("peer_messages")
         decision=parse_coordinator(json.dumps(body,ensure_ascii=False),first=first,
-                                   continuous=continuous,parallel_slots=parallel_slots)
+                                   continuous=continuous,parallel_slots=parallel_slots,peer_wait=peer_wait)
         if (not peers or self.peer_send is None or type(notes) is not list or len(notes)>4):
             raise ValueError("invalid factory peer messages")
         for note in notes:
@@ -515,13 +527,44 @@ class BackgroundDeveloper:
 
     def next_step(self, *, work_id: int, project: str, repo: str, task: str,
                   report: str, permitted: Callable[[], bool],
-                  allow_parallel: bool = True) -> tuple[str, str | list[str]] | None:
-        """Return the next decision in the existing Coordinator conversation."""
-        if not permitted():
-            return None
-        return self._coordinator_turn(work_id=work_id,project=project,repo=repo,task=task,
-            permitted=permitted,first=False,report=report,continuous=True,
-            parallel_slots=len(self.parallel_clients) if allow_parallel else 0)
+                  allow_parallel: bool = True, on_wait=None,
+                  can_wait=lambda: True) -> tuple[str, str | list[str]] | None:
+        """Resume the same Coordinator only on a new received peer event."""
+        while permitted():
+            decision=self._coordinator_turn(work_id=work_id,project=project,repo=repo,task=task,
+                permitted=permitted,first=False,report=report,continuous=True,
+                parallel_slots=len(self.parallel_clients) if allow_parallel else 0,
+                peer_wait=on_wait is not None)
+            if decision is None or decision[0]!="wait_peer":
+                return decision
+            reason=decision[1]
+            # This cursor belongs to the exact snapshot before the model turn.
+            # A reply received during generation must not be lost.
+            cursor=self._peer_cursor
+            if not permitted():
+                return None
+            if not can_wait():
+                return "wait","Human clarification pending; "+reason
+            if not on_wait(True,reason):
+                return None
+            self.on_chat_state("coordinator",state="waiting_peer",wait_reason=reason)
+            while permitted():
+                if not can_wait():
+                    return "wait","Human clarification pending; "+reason
+                snapshot=self.peer_context()
+                if not snapshot or not snapshot.get("peers"):
+                    return "wait","Peer mailbox unavailable; "+reason
+                if snapshot["received_cursor"]>cursor:
+                    break
+                sleep(1)
+            if not permitted():
+                return None
+            if not on_wait(False,reason):
+                return None
+            self.on_chat_state("coordinator",state="resuming",wait_reason="")
+            # The next turn reads a fresh mailbox snapshot, with the same task
+            # and verification evidence. It may delegate, finish, or wait again.
+        return None
 
     def parallel_work(self, *, work_id, repo, branch, base_sha, authorized_task,
                       human_request, instructions, workdir, ci_wait, permitted):

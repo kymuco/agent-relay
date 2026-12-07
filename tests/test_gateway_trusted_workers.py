@@ -377,6 +377,97 @@ class MixedWorkersTests(TestCase):
         self.assertEqual(store.pending()[0]["type"],"factory.message")
         self.assertEqual(store.recent(),[])
 
+    def test_wait_peer_only_resumes_for_new_incoming_same_repository_note(self):
+        import json
+        from collaboration_state import CollaborationStore
+        from collaboration_protocol import message
+        self.workers.factory_enabled=True
+        self.host.control=self.control
+        self.host.collaboration=CollaborationStore(self.root/"wait.sqlite3","ragna",
+            ["wolf"],["owner/native","owner/other"])
+        store=self.host.collaboration
+        old=message("wolf","ragna","owner/native","Old note",factory=True)
+        store.receive(old)
+        worker=self.background(self.admit(),self.reserve())
+        waiting=Mock(return_value=True)
+        replies=[dict(action="wait_peer",message="Waiting for B"),
+                 dict(action="delegate",instruction="Integrate B")]
+        def poll(seconds):
+            self.assertEqual(len(self.calls),1)
+            self.assertEqual(self.workers.chat_states({"native":"owner/native"})[0]["state"],"waiting_peer")
+            if pause.call_count==1:
+                store.receive(old)  # duplicate
+                store.say("wolf","owner/native","Outgoing note",factory=True)
+                store.receive(message("wolf","ragna","owner/other","Wrong repo",factory=True))
+            else:
+                store.receive(message("wolf","ragna","owner/native","B ready at verified branch",factory=True))
+        with self.fake_send():
+            send=BrowserlessHTTPClient.send
+            def fake(client,prompt,**kw):
+                result=send(client,prompt,**kw)
+                if len(self.calls)==2:
+                    self.assertIn("B ready at verified branch",prompt)
+                result.text=json.dumps(replies.pop(0))
+                return result
+            with patch.object(BrowserlessHTTPClient,"send",fake), \
+                 patch("github_work.sleep",side_effect=poll) as pause:
+                decision=worker.next_step(work_id=1,project="native",repo="owner/native",
+                    task="implement feature",report="verified base",permitted=lambda:True,on_wait=waiting)
+        self.assertEqual(decision,("delegate","Integrate B"))
+        self.assertEqual(pause.call_count,2)
+        self.assertEqual([c[2]["conversation"] for c in self.calls],["old-controller"]*2)
+        self.assertEqual([c.args for c in waiting.call_args_list],[(True,"Waiting for B"),(False,"Waiting for B")])
+        self.assertTrue(self.work.active(1))
+
+    def test_wait_peer_stops_without_another_model_turn(self):
+        from collaboration_state import CollaborationStore
+        self.workers.factory_enabled=True
+        self.host.control=self.control
+        self.host.collaboration=CollaborationStore(self.root/"stop-wait.sqlite3","ragna",
+            ["wolf"],["owner/native"])
+        worker=self.background(self.admit(),self.reserve())
+        with self.fake_send():
+            send=BrowserlessHTTPClient.send
+            def fake(client,prompt,**kw):
+                result=send(client,prompt,**kw)
+                result.text='{"action":"wait_peer","message":"Waiting for peer"}'
+                return result
+            with patch.object(BrowserlessHTTPClient,"send",fake), \
+                 patch("github_work.sleep",side_effect=lambda _:self.control.stop()) as pause:
+                decision=worker.next_step(work_id=1,project="native",repo="owner/native",
+                    task="implement feature",report="verified",permitted=lambda:self.control.permits(self.source.generation),
+                    on_wait=lambda *args:True)
+        self.assertIsNone(decision)
+        self.assertEqual(pause.call_count,1)
+        self.assertEqual(len(self.calls),1)
+
+    def test_wait_peer_reply_arriving_during_coordinator_turn_is_not_lost(self):
+        from collaboration_state import CollaborationStore
+        from collaboration_protocol import message
+        self.workers.factory_enabled=True
+        self.host.control=self.control
+        self.host.collaboration=CollaborationStore(self.root/"race-wait.sqlite3","ragna",
+            ["wolf"],["owner/native"])
+        store=self.host.collaboration
+        worker=self.background(self.admit(),self.reserve())
+        with self.fake_send():
+            send=BrowserlessHTTPClient.send
+            def fake(client,prompt,**kw):
+                result=send(client,prompt,**kw)
+                if len(self.calls)==1:
+                    store.receive(message("wolf","ragna","owner/native","Already answered",factory=True))
+                    result.text='{"action":"wait_peer","message":"Waiting for peer"}'
+                else:
+                    self.assertIn("Already answered",prompt)
+                    result.text='{"action":"finish","message":"Goal achieved"}'
+                return result
+            with patch.object(BrowserlessHTTPClient,"send",fake),patch("github_work.sleep") as pause:
+                decision=worker.next_step(work_id=1,project="native",repo="owner/native",
+                    task="implement feature",report="verified",permitted=lambda:True,on_wait=lambda *args:True)
+        pause.assert_not_called()
+        self.assertEqual(decision,("finish","Goal achieved"))
+        self.assertEqual(len(self.calls),2)
+
     def test_missing_persistent_chat_and_overlapping_runtime_rejected(self):
         empty=ChatRegistry(str(self.root/"empty.json"),main_id="main")
         with self.assertRaises(ValueError):

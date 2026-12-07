@@ -203,7 +203,7 @@ class TrustedNativeWorkers:
                         "trusted_native_ack")
                 edge=dict(value)
                 return None
-            state(lane,state="generating")
+            state(lane,state="generating",wait_reason="")
             try:
                 result=client.send(prompt,**params,temporary=False,verify_final_text=True,
                                    on_dispatch_identity=ack)

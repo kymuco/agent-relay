@@ -4401,6 +4401,14 @@ class AgentRelay:
                          work_id, state, feedback_attempts)
                 return self.work.checkpoint_result(work_id, current_evidence())
 
+            def factory_wait(waiting, reason):
+                if not permitted():
+                    return False
+                note=('Coordinator ждёт сообщения коллеги: '+reason if waiting else
+                      'Coordinator получил новое сообщение коллеги')
+                return (save_feedback('coordinator_wait' if waiting else 'evaluating',reason if waiting else '')
+                        and self.work.update(work_id,'running',rounds,note=note[:350]))
+
             while True:
                 if not permitted():
                     return
@@ -4506,7 +4514,8 @@ class AgentRelay:
                         return
                     decision = background.next_step(work_id=work_id, project=project, repo=repo,
                         task=original_task, report=json.dumps(current_evidence(),ensure_ascii=False),
-                        permitted=permitted,allow_parallel=not issue)
+                        permitted=permitted,allow_parallel=not issue,on_wait=factory_wait,
+                        can_wait=lambda:not self.work.pending_snapshot())
                     if decision is None or not permitted():
                         return
                     action, instruction = decision
@@ -4538,7 +4547,8 @@ class AgentRelay:
                             task=original_task,report=json.dumps({**current_evidence(),
                                 "parallel_batch":batch_observed,
                                 "integration_required":"Separate branches are not integrated. Delegate the needed reconciliation to the main Developer."},
-                                ensure_ascii=False),permitted=permitted,allow_parallel=False)
+                                ensure_ascii=False),permitted=permitted,allow_parallel=False,
+                            on_wait=factory_wait,can_wait=lambda:not self.work.pending_snapshot())
                         if decision is None or not permitted():
                             return
                         action,instruction=decision

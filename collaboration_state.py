@@ -132,14 +132,15 @@ class CollaborationStore:
         if self.threads and not routes:
             return {}
         with closing(self.connect()) as db:
-            rows=db.execute("""SELECT e.body,e.sent,r.thread
+            rows=db.execute("""SELECT e.body,e.sent,r.thread,
+                    max(CASE WHEN e.direction='in' THEN e.seq ELSE 0 END) OVER ()
                 FROM events e LEFT JOIN event_routes r ON r.event_id=e.event_id
                 WHERE e.outcome='applied' AND json_valid(CAST(e.body AS TEXT))
                   AND json_extract(CAST(e.body AS TEXT),'$.type')='factory.message'
                   AND json_extract(CAST(e.body AS TEXT),'$.payload.repository')=?
                 ORDER BY e.seq DESC LIMIT 20""",(repository,)).fetchall()
         messages=[]
-        for raw,sent,thread in reversed(rows):
+        for raw,sent,thread,_ in reversed(rows):
             e=decode(raw)
             other=e["recipient"] if e["sender"]==self.agent else e["sender"]
             if other not in self.peers or (self.threads and thread not in routes):
@@ -148,7 +149,8 @@ class CollaborationStore:
                 recipient=e["recipient"],text=e["payload"]["text"],thread=thread,
                 delivery=("received" if e["recipient"]==self.agent else "sent" if sent else "queued")))
         return dict(agent=self.agent,repository=repository,peers=sorted(self.peers),
-                    threads=routes,messages=messages)
+                    threads=routes,messages=messages,
+                    received_cursor=rows[0][3] if rows else 0)
 
     def transition(self,cid,kind,payload=None):
         with closing(self.connect()) as db,db:
