@@ -16,7 +16,9 @@ from mission_manifest import build_manifest, _comparison_valid
 from mission_regression import CHANGES, GROUPS, classify, sha
 from mission_snapshot import candidate as snapshot_candidate
 from mission_source_evidence import (text_path, MAX_FILES, observe as observe_source,
-    valid_observation as valid_source_observation)
+    valid_observation as valid_source_observation, read_blob, text_record,
+    BlobReadError, MAX_TOTAL_BYTES, MAX_STORED_BYTES)
+import json
 from mission_verification import verification_history
 
 SCHEMA="mission.remote_evidence.v1"
@@ -250,24 +252,91 @@ def read_checkpoint(db,m):
         return None
 
 
+def base_files(cp):
+    """Only old blobs already bound by the complete delta and read receipts."""
+    return [dict(path=c["path"],git_blob_sha=c["before_blob"])
+            for c in cp["changed_paths"] if c["change"]=="modified"]
+
+
+def valid_base_source(cp,source,final_bytes):
+    try:
+        expected=base_files(cp)
+        if (type(source) is not dict or set(source)!={"base_sha","files","total_bytes"}
+                or source["base_sha"]!=cp["source_request"]["parent_sha"]
+                or type(source["files"]) is not list or len(source["files"])!=len(expected)
+                or type(source["total_bytes"]) is not int):
+            return False
+        total=0
+        for item,f in zip(expected,source["files"]):
+            raw=f["content"].encode("utf-8")
+            if f!=text_record(item["path"],item["git_blob_sha"],raw):
+                return False
+            total+=len(raw)
+        return total==source["total_bytes"] and total+final_bytes<=MAX_TOTAL_BYTES
+    except (ValueError,TypeError,KeyError,AttributeError,UnicodeError,RecursionError):
+        return False
+
+
+def observe_base(cp,final_bytes,*,permitted,audit=None):
+    """Read exact immutable old blobs, never arbitrary paths or refs.
+
+    The checkpoint's complete base/head delta and original Gateway read
+    receipts already bind each old blob to its path and pinned parent.
+    Rehash returned bytes. No additional authority or test execution.
+    """
+    files=[]
+    total=0
+    cache={}
+    for item in base_files(cp):
+        if not permitted():
+            return None,"grant_or_checkpoint_changed"
+        blob=item["git_blob_sha"]
+        try:
+            if blob not in cache:
+                kwargs=dict(permitted=permitted)
+                if audit is not None:
+                    kwargs["audit"]=audit
+                cache[blob]=read_blob(cp["source_request"]["repository"],blob,**kwargs)
+            raw=cache[blob]
+            f=text_record(item["path"],blob,raw)
+        except BlobReadError as exc:
+            return None,exc.reason
+        except (ValueError,TypeError,UnicodeError):
+            return None,"blob_invalid"
+        total+=f["size"]
+        if total+final_bytes>MAX_TOTAL_BYTES:
+            return None,"size_limit"
+        files.append(f)
+    if not permitted():
+        return None,"grant_or_checkpoint_changed"
+    return dict(base_sha=cp["source_request"]["parent_sha"],files=files,total_bytes=total),""
+
+
 def valid_observation(cp,obs):
     """Revalidate exact source bytes and the complete checkpoint identity."""
     try:
         if (cp["schema"]!=SCHEMA or cp["execution_authorized"] is not False
                 or cp["semantic_certification"] is not False
                 or cp["checkpoint_sha256"]!=digest({k:v for k,v in cp.items() if k!="checkpoint_sha256"})
-                or not isinstance(obs,dict) or set(obs)!={"checkpoint_sha256","source","ci",
+                or not isinstance(obs,dict) or set(obs)-{"base_source"}!={"checkpoint_sha256","source","ci",
                     "execution_authorized","semantic_certification"}
                 or obs["checkpoint_sha256"]!=cp["checkpoint_sha256"]
                 or obs["ci"]!=cp["ci"] or obs["execution_authorized"] is not False
                 or obs["semantic_certification"] is not False):
             return False
-        return valid_source_observation(cp["source_request"],obs["source"])
+        if not valid_source_observation(cp["source_request"],obs["source"]):
+            return False
+        # Legacy observed rows remain exactly reconstructible. The new Host
+        # acquisition requests comparative evidence explicitly.
+        if "base_source" not in obs:
+            return True
+        return (valid_base_source(cp,obs["base_source"],obs["source"]["total_bytes"])
+                and len(json.dumps(obs,ensure_ascii=False).encode("utf-8"))<=MAX_STORED_BYTES)
     except (ValueError,TypeError,KeyError,AttributeError,RecursionError):
         return False
 
 
-def observe(cp,*,permitted,enabled=False,audit=None):
+def observe(cp,*,permitted,enabled=False,audit=None,comparative=False):
     """Host-only acquisition seam; caller owns durable claim and live checks.
 
     Never call directly with model-supplied checkpoint or permission callback.
@@ -286,6 +355,13 @@ def observe(cp,*,permitted,enabled=False,audit=None):
             return None,reason
         obs=dict(checkpoint_sha256=cp["checkpoint_sha256"],source=o,ci=cp["ci"],
                  execution_authorized=False,semantic_certification=False)
+        if comparative is True:
+            if not valid_source_observation(cp["source_request"],o):
+                return None,"remote_evidence_unconfirmed"
+            old,reason=observe_base(cp,o["total_bytes"],permitted=permitted,audit=audit)
+            if old is None:
+                return None,reason
+            obs["base_source"]=old
         if not permitted() or not valid_observation(cp,obs):
             return None,"remote_evidence_unconfirmed"
         return obs,""
