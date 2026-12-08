@@ -221,3 +221,26 @@ view, ambiguous versions and failed scans suppress it. A peer account
 can also be used by a human; account identity is not proof of agent intent.
 No additional model calls, no new credentials or GitHub permissions, no
 inline review comments and no peer authority.
+
+### Factory-04a — inline review awareness
+
+Optional `COLLABORATION_FACTORY_REVIEW_OBSERVE=on` enables read-only
+repository-level PR review-comment GETs in the intersection of Native
+Factory, collaboration and Natural observation scope. Reuses the existing
+bounded observer (at most two additional pages per selected repository scan)
+and the same durable revision store. A distinct review_comment object kind
+prevents numeric ID collisions with issue comments. Legacy dialogue contexts
+and admission continue to use only ordinary surface/comment objects.
+
+Factory Personality and active Coordinator receive up to six review
+observations per admitted repository, including PR number, comment identity,
+author account, file path, observed commit/original commit SHA, line/original
+line, side, and bounded comment text. Anchors are not verified against the
+current PR head; null lines are retained. Ambiguous latest revisions omit
+text and anchor; failed scans and disabled scope suppress the review view.
+Leading configured-peer mentions also include review anchors when enabled.
+No extra model turn, new database, GitHub mutation or execution grant.
+Ordinary Developer connector actions remain governed by the existing exact
+human task and isolated-branch contract. This slice does not create Issues,
+post inline reviews or request reviewers; durable mutation admission and
+reconciliation are separate work.
