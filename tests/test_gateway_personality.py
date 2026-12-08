@@ -90,6 +90,31 @@ class TrustedPersonalityTests(TestCase):
             self.assertIsNone(self.lane.attend(event,4,claim=claim,idle=lambda:False))
         self.assertEqual(len(self.calls),1)
 
+    def test_host_idle_attention_skips_active_work_and_never_dispatches_factory(self):
+        event=dict(kind="direct_text_mention",authority="none",dispatch_allowed=False,
+                   repository="owner/demo",text_excerpt="@kymuco review")
+        workers=SimpleNamespace(factory_enabled=True,projects={"demo":"owner/demo"},
+                                allowed=Mock(return_value=True))
+        work=SimpleNamespace(ACTIVE={"running"},admission_snapshot=Mock(return_value={"status":"running"}))
+        store=SimpleNamespace(repositories=("owner/demo",),
+            pending_idle_attention=Mock(return_value=[event]),
+            claim_idle_attention=Mock(return_value=True),settle_idle_attention=Mock())
+        host=SimpleNamespace(config=SimpleNamespace(factory_idle_attention=True),work=work,
+            _gateway_runtime=SimpleNamespace(native_workers=workers,personality=self.lane),
+            natural_collaboration=store,_run_permitted=self.permitted,
+            control=SimpleNamespace(admit=lambda generation,fn:fn()),api=Mock(),
+            _dispatch_native_action=Mock())
+        with self.send(text="Consider the review privately."):
+            AgentRelay._factory_idle_attention_once(host,4)
+            store.pending_idle_attention.assert_not_called()
+            work.admission_snapshot.return_value={"status":"completed"}
+            AgentRelay._factory_idle_attention_once(host,4)
+        self.assertEqual(len(self.calls),1)
+        store.claim_idle_attention.assert_called_once()
+        store.settle_idle_attention.assert_called_once_with(event,returned=True)
+        host.api.call.assert_not_called()
+        host._dispatch_native_action.assert_not_called()
+
     def test_peer_non_owner_forward_reply_and_attachment_never_reach_client(self):
         bad=[{**self.message,"from":dict(id=10,is_bot=True)},
              {**self.message,"from":dict(id=11,is_bot=False)},
