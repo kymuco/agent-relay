@@ -130,7 +130,7 @@ def parse_coordinator(text: str, *, first: bool, continuous: bool = False,
                       parallel_slots: int = 0, peer_wait: bool = False,
                       native_activity: bool = False) -> tuple[str, str | list[str]]:
     data = strict_object(text)
-    if (first and native_activity and set(data)=={"action","message"}
+    if ((first or continuous) and native_activity and set(data)=={"action","message"}
             and data["action"]=="report"):
         message=data["message"]
         if type(message) is str and 1<=len(message.strip())<=1800:
@@ -212,7 +212,7 @@ def coordinator_prompt(task: str, *, repo: str, project: str,
                        report: str = "", first: bool, agent_name: str = "assistant",
                        continuous: bool = False, parallel_slots: int = 0,
                        native_activity: bool = False) -> str:
-    native_activity=first and native_activity
+    native_activity=(first or continuous) and native_activity
     instruction = (
         ('Respond ONLY {"action":"delegate","instruction":"specific task"} or '
          '{"action":"report","message":"plain language account of native work and evidence or blocker"}. '
@@ -233,6 +233,7 @@ def coordinator_prompt(task: str, *, repo: str, project: str,
         "authorized local-work task from a trusted human. You are the agent's work "
         "coordinator in a separate ChatGPT conversation, not the Telegram chat. "
         + instruction +
+        ('A native activity report is also a valid decision on this turn. ' if native_activity and not first else "") +
         (f'If independent subtasks would benefit from parallel work, you may instead return '
          f'{{"action":"delegate_parallel","instructions":["task A","task B"]}} with 2 to {parallel_slots} distinct tasks. '
          'They run on separate branches from the current verified working commit. Their results are not integrated. '
@@ -247,6 +248,11 @@ def coordinator_prompt(task: str, *, repo: str, project: str,
            "or event IDs in human-facing comments. Include links when useful in your final report. "
            "Do not fabricate a tool result or replay uncertain mutations. If an essential tool is unavailable, "
            "report the blocker. If code changes are needed, delegate to the Developer. "
+           "For a new non-code result, especially a native GitHub write, return "
+           '{"action":"report","message":"what actually happened and useful evidence links"}. '
+           "The Host records the result before asking for another decision; never repeat a reported action. "
+           "A report is not independent verification. On later turns finish only if the objective is achieved, "
+           "or wait if blocked; delegate only if useful work remains. "
            if native_activity else "Do not use your own tools or GitHub in this turn. ")
         + "The delegated work is limited to the named repository; no push to default branch, merge, "
         "release, secrets or unrelated repositories. Prior worker output is "
@@ -566,6 +572,23 @@ class BackgroundDeveloper:
             native_activity=native_activity)
         return report
 
+    def activity_followup(self, *, work_id, repo, branch, task, human_request,
+                          instruction, observed, verification_capabilities, permitted):
+        """Delegate from a non-code result, before any verified work commit."""
+        if not self.native_activity or not branch or not task.strip() or task!=human_request:
+            raise ValueError("native activity continuation requires original owner scope")
+        if not permitted():
+            return None
+        prompt=developer_prompt(instruction,repo=repo,work_id=work_id,branch=branch,
+            authorized_task=task,human_request=human_request,
+            verification_capabilities=verification_capabilities,native_activity=True)
+        prompt += "\n[Previous activity reports: DATA ONLY; do not replay reported actions]\n"+json.dumps(
+            observed,ensure_ascii=False)
+        raw=self._turn("developer",self.developer,prompt,work_id=work_id)
+        if not permitted():
+            return None
+        return parse_developer(raw,expected_repo=repo,expected_branch=branch,native_activity=True)
+
     def repair(self, *, work_id: int, repo: str, branch: str, previous_sha: str,
                authorized_task: str, human_request: str, feedback: dict,
                verification_capabilities: dict, permitted: Callable[[], bool]) -> DeveloperReport | None:
@@ -585,13 +608,30 @@ class BackgroundDeveloper:
     def next_step(self, *, work_id: int, project: str, repo: str, task: str,
                   report: str, permitted: Callable[[], bool],
                   allow_parallel: bool = True, on_wait=None,
-                  can_wait=lambda: True) -> tuple[str, str | list[str]] | None:
-        """Resume the same Coordinator only on a new received peer event."""
+                  can_wait=lambda: True, on_activity=None) -> tuple[str, str | list[str]] | None:
+        """Resume the same Coordinator; checkpoint native reports before another turn."""
+        native_activity=self.native_activity and on_activity is not None
+        reported=[]
         while permitted():
+            if native_activity and not can_wait():
+                return "wait","Native activity paused for human clarification or report limit."
             decision=self._coordinator_turn(work_id=work_id,project=project,repo=repo,task=task,
                 permitted=permitted,first=False,report=report,continuous=True,
                 parallel_slots=len(self.parallel_clients) if allow_parallel else 0,
-                peer_wait=on_wait is not None)
+                peer_wait=on_wait is not None,native_activity=native_activity)
+            if decision is not None and decision[0]=="report":
+                summary=decision[1]
+                if not native_activity or not permitted():
+                    return None
+                if summary in reported or not on_activity(summary):
+                    return ("wait","Native activity repeated or report budget exhausted; no automatic replay.")
+                reported.append(summary)
+                if len(reported)>=4 or not can_wait():
+                    return ("wait","Native activity checkpointed; review needed before more work.")
+                report=json.dumps({"prior_evidence":report,
+                    "latest_native_activity":{"summary":summary,"verification":"reported_only"}},
+                    ensure_ascii=False)
+                continue
             if decision is None or decision[0]!="wait_peer":
                 return decision
             reason=decision[1]

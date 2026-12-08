@@ -265,3 +265,21 @@ claim. Existing code verification, protected Gateway, parallel work and
 continuation contracts are unchanged. Native connector permissions remain
 outside Host enforcement; prompts are scope instructions, not an ACL.
 No duplicated GitHub write API, new credentials, or automatic peer wake.
+
+### Factory-04c — Native activity lifecycle
+
+Reuses `FACTORY_NATIVE_CHAT_ACTIVITY_ACK=on` and the existing Native Factory
+admission. A reported non-code result is checkpointed before the same
+Coordinator chooses finish, wait, further native activity or delegation.
+Before a verified work commit, delegated follow-up can return another
+activity report or a normal code report (same reserved branch and original
+human task). After successful code verification, the Coordinator may use
+its native tools again; new non-code reports are stored separately from
+commit/CI evidence, and the exact branch head is checked after the turn.
+Parallel integration and repair of failed checks retain the code-only
+contract. Reports are bounded (four consecutive Coordinator reports, eight
+distinct activity summaries per work); repeated or exhausted reports stop
+without blind replay. No additional automatic wake or restart resume.
+All native reports remain reported_only, including when mixed with verified
+code. Mixed results need review until independent effect verification
+exists. Existing connector permission boundary remains unchanged.

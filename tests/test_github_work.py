@@ -311,7 +311,7 @@ class NativeChatActivityTests(unittest.TestCase):
             parse_coordinator('{"action":"report","message":"reviewed"}',first=True)
         with self.assertRaises(ValueError):
             parse_coordinator('{"action":"report","message":"reviewed"}',first=False,
-                              continuous=True,native_activity=True)
+                              continuous=False,native_activity=True)
         with tempfile.TemporaryDirectory() as folder:
             worker,coord,dev=self.worker(folder,['{"action":"report","message":"done"}'],login="")
             with self.assertRaises(ValueError):
@@ -335,6 +335,76 @@ class NativeChatActivityTests(unittest.TestCase):
         self.assertFalse(record["remote_verified"])
         self.assertEqual(record["developer_status"],"activity")
         self.assertEqual(record["developer_summary"],"Reviewed PR #3")
+
+
+
+    def test_followup_native_reports_checkpoint_before_next_decision(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,['{"action":"report","message":"Issue created."}'])
+            coord.send.side_effect=[
+                response('{"action":"report","message":"Issue created."}',"coord-activity"),
+                response('{"action":"delegate","instruction":"Implement the fix"}',"coord-activity")]
+            recorded=[]
+            result=worker.next_step(work_id=1,project="demo",repo="owner/demo",task="Fix bug",
+                report="Prior review",permitted=lambda:True,allow_parallel=False,
+                on_activity=lambda summary:recorded.append(summary) or True)
+            self.assertEqual(result,("delegate","Implement the fix"))
+            self.assertEqual(recorded,["Issue created."])
+            self.assertIn("Use your own available native chat tools",coord.send.call_args.args[0])
+            self.assertIn("Issue created.",coord.send.call_args.args[0])
+            self.assertIn("reported_only",coord.send.call_args.args[0])
+            dev.send.assert_not_called()
+
+    def test_followup_native_reports_stop_on_repeat_and_bound(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,['{"action":"report","message":"same"}'])
+            reports=[]
+            decision=worker.next_step(work_id=1,project="demo",repo="owner/demo",task="Review",
+                report="",permitted=lambda:True,on_activity=lambda s:reports.append(s) or True)
+            self.assertEqual(decision[0],"wait")
+            self.assertEqual(reports,["same"])
+            self.assertEqual(coord.send.call_count,2)
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,['{"action":"report","message":"unused"}'])
+            coord.send.side_effect=[response(json.dumps({"action":"report","message":str(i)}),
+                                            "coord-activity") for i in range(4)]
+            reports=[]
+            decision=worker.next_step(work_id=1,project="demo",repo="owner/demo",task="Review",
+                report="",permitted=lambda:True,on_activity=lambda s:reports.append(s) or True)
+            self.assertEqual(decision[0],"wait")
+            self.assertEqual(reports,["0","1","2","3"])
+
+    def test_followup_native_activity_then_code_preserves_scope(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,[
+                '{"action":"report","message":"Review done"}',
+                json.dumps(dict(status="ready",repository="owner/demo",branch="agentrelay/work-1",
+                                commit_sha="a"*40,summary="Implemented"))])
+            report=worker.activity_followup(work_id=1,repo="owner/demo",branch="agentrelay/work-1",
+                task="Review and fix",human_request="Review and fix",instruction="Implement fix",
+                observed={"summary":"Review done"},verification_capabilities={},permitted=lambda:True)
+            self.assertEqual(report.commit_sha,"a"*40)
+            self.assertIn("Review done",dev.send.call_args.args[0])
+            self.assertIn("Review and fix",dev.send.call_args.args[0])
+            coord.send.assert_not_called()
+            with self.assertRaises(ValueError):
+                worker.activity_followup(work_id=1,repo="owner/demo",branch="agentrelay/work-1",
+                    task="Expanded scope",human_request="Review and fix",instruction="Implement fix",
+                    observed={},verification_capabilities={},permitted=lambda:True)
+            self.assertEqual(dev.send.call_count,1)
+
+    def test_native_activity_reports_persist_but_never_upgrade_evidence(self):
+        from work_feedback import result_record
+        data=dict(developer_status="ready",repository="owner/demo",branch="agentrelay/work-1",
+                  commit_sha="a"*40,remote_verified=True,
+                  native_activity_reports=[dict(summary="Issue created",verification="verified"),
+                                           dict(summary="Issue created"),dict(summary="Review posted")])
+        record=result_record(data,0)
+        self.assertTrue(record["remote_verified"])
+        self.assertEqual(record["native_activity_reports"],[
+            dict(summary="Issue created",verification="reported_only"),
+            dict(summary="Review posted",verification="reported_only")])
+        self.assertEqual(result_record(record,0),record)
 
 
 if __name__ == "__main__":

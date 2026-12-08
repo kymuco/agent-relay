@@ -4239,6 +4239,21 @@ class AgentRelay:
             feedback_commits = []
             feedback_observations = []
             parallel_results = []
+            native_activity_reports = []
+            native_lifecycle = bool(factory_mode and getattr(native_admission,"factory",False)
+                and getattr(background,"native_activity",False) is True
+                and human_request==original_task and human_request.strip())
+            def record_activity(summary,evidence):
+                if not permitted():
+                    return False
+                if (not native_lifecycle or type(summary) is not str or not summary.strip()
+                        or len(native_activity_reports)>=8 or any(
+                            item["summary"]==summary.strip() for item in native_activity_reports)):
+                    return False
+                native_activity_reports.append({"summary":summary.strip()[:2300],
+                                               "verification":"reported_only"})
+                return self.work.checkpoint_result(work_id,{**evidence(),
+                    "native_activity_reports":native_activity_reports})
             seen_trees = set()
             identity = None
             verified = False
@@ -4355,14 +4370,47 @@ class AgentRelay:
                     return
                 verified = False  # Never carry verification across a new report.
                 verification = None
-                if report.status == 'activity':
-                    if (not factory_mode or not getattr(background,"native_activity",False)
-                            or not getattr(native_admission,"factory",False)
-                            or previous_sha or report.branch or report.commit_sha):
+                while report.status == 'activity':
+                    if (not native_lifecycle or previous_sha or report.branch or report.commit_sha):
                         raise ValueError("Native activity result outside admitted non-code route")
                     factory_message=report.summary
                     verification_note=('Native chat activity reported; no independent verification '
                                        'of external effects or goal completion.')
+                    def activity_evidence():
+                        return dict(delegation=delegation,developer_status="activity",
+                            repository=repo,branch="",commit_sha="",remote_verified=False,
+                            developer_summary=report.summary,local_check=verification_note,
+                            native_activity_reports=native_activity_reports)
+                    if not record_activity(report.summary,activity_evidence):
+                        break
+                    if not permitted() or self.work.pending_snapshot():
+                        break
+                    stage='feedback native activity'
+                    decision=background.next_step(work_id=work_id,project=project,repo=repo,
+                        task=original_task,report=json.dumps(activity_evidence(),ensure_ascii=False),
+                        permitted=permitted,allow_parallel=False,
+                        can_wait=lambda:not self.work.pending_snapshot() and len(native_activity_reports)<8,
+                        on_activity=lambda summary:record_activity(summary,activity_evidence))
+                    if decision is None or not permitted():
+                        return
+                    action,instruction=decision
+                    if action!="delegate":
+                        factory_message=instruction
+                        break
+                    if self.work.pending_snapshot() or len(native_activity_reports)>=8:
+                        factory_message="Native activity reports retained; additional work requires review."
+                        break
+                    stage='feedback native activity developer'
+                    candidate=background.activity_followup(work_id=work_id,repo=repo,branch=branch,
+                        task=original_task,human_request=human_request,instruction=instruction,
+                        observed=activity_evidence(),verification_capabilities=caps,permitted=permitted)
+                    if candidate is None or not permitted():
+                        return
+                    report=candidate
+                    rounds+=1
+                    if not self.work.update(work_id,"running",rounds,note="Native Factory продолжает работу"):
+                        return
+                if report.status == 'activity':
                     break
                 if report.status != 'ready':
                     verification_note = ('Worker was blocked; new changes were not '
@@ -4450,7 +4498,8 @@ class AgentRelay:
                         'developer_status': report.status, 'repository': report.repository,
                         'branch': report.branch, 'commit_sha': report.commit_sha,
                         'developer_summary': report.summary, 'remote_verified': True,
-                        'local_check': verification_note, 'verification': verification}):
+                        'local_check': verification_note, 'verification': verification,
+                        **({'native_activity_reports': native_activity_reports} if native_activity_reports else {})}):
                     return
                 # Capture explicit human amendments only AFTER one worker step.
                 # The final permitted round leaves late changes pending, and
@@ -4478,7 +4527,8 @@ class AgentRelay:
                         'developer_status': report.status, 'repository': report.repository,
                         'branch': report.branch, 'commit_sha': report.commit_sha,
                         'developer_summary': report.summary, 'remote_verified': False,
-                        'local_check': verification_note}):
+                        'local_check': verification_note,
+                        **({'native_activity_reports': native_activity_reports} if native_activity_reports else {})}):
                     return
             feedback_issue = ""
             def current_evidence():
@@ -4489,6 +4539,7 @@ class AgentRelay:
                         'verification': verification, 'ci': ci, 'workspace': workspace,
                         'execution': execution, 'diagnostic': diagnostic, 'feedback': feedback,
                         **({'parallel_results': parallel_results} if parallel_results else {}),
+                        **({'native_activity_reports': native_activity_reports} if native_activity_reports else {}),
                         **({'failure_evidence': failure_evidence} if failure_evidence is not None else {})}
 
             def save_feedback(state, summary=""):
@@ -4614,7 +4665,10 @@ class AgentRelay:
                     decision = background.next_step(work_id=work_id, project=project, repo=repo,
                         task=original_task, report=json.dumps(current_evidence(),ensure_ascii=False),
                         permitted=permitted,allow_parallel=not issue,on_wait=factory_wait,
-                        can_wait=lambda:not self.work.pending_snapshot())
+                        can_wait=lambda:not self.work.pending_snapshot() and (
+                            not native_lifecycle or len(native_activity_reports)<8),
+                        **({"on_activity":lambda summary:record_activity(summary,current_evidence)}
+                           if native_lifecycle and not issue else {}))
                     if decision is None or not permitted():
                         return
                     action, instruction = decision
@@ -4655,6 +4709,10 @@ class AgentRelay:
                             feedback_issue='parallel_integration_required'
                             factory_message=instruction
                             break
+                    if native_lifecycle and not issue and not verify_remote_branch(
+                            self.work_projects[project],repo,report.branch,report.commit_sha):
+                        feedback_issue='remote_changed_after_native_turn'
+                        break
                     if action != 'delegate':
                         factory_message = instruction
                         if action == 'wait':
@@ -4799,7 +4857,7 @@ class AgentRelay:
                     artifact_requests, repo, report.commit_sha,
                     enabled=project in self.artifact_projects,
                     verified_final=not (feedback_issue or review_reason(verification, ci, execution)
-                                        or self.work.pending_snapshot()), permitted=permitted,
+                                        or self.work.pending_snapshot() or native_activity_reports), permitted=permitted,
                     branch=report.branch, ci=ci if verification and verification['admission'] == 'admitted'
                     and verification['route'] in ('cloud', 'hybrid') else None,
                     workspace=workspace, execution=execution, local_outputs=local_outputs,
@@ -4815,6 +4873,7 @@ class AgentRelay:
                 **({'failure_evidence': failure_evidence} if failure_evidence is not None else {}),
                 'artifacts': artifacts,
                 **({'parallel_results': parallel_results} if parallel_results else {}),
+                **({'native_activity_reports': native_activity_reports} if native_activity_reports else {}),
                 'delegation': delegation,
                 'developer_status': report.status,
                 'repository': report.repository,
@@ -4869,6 +4928,9 @@ class AgentRelay:
             if feedback_issue:
                 target_status = 'needs_review'
                 title = 'Коммит подтверждён ранее; Feedback Loop: ' + feedback_issue
+            if native_activity_reports and target_status == 'completed':
+                target_status='needs_review'
+                title='Коммит подтверждён; результаты нативной деятельности сообщены агентом'
             if factory_mode and target_status == 'completed' and not factory_message:
                 target_status = 'needs_review'
                 title = 'Coordinator не подтвердил достижение цели; ' + (feedback or {}).get('status', 'blocked')

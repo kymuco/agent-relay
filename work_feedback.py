@@ -70,6 +70,18 @@ def result_record(data: Mapping[str, Any], pending: int) -> dict[str, Any]:
     artifacts = bound_artifact_records(data.get('artifacts'), repo, sha, ci, workspace, execution) if verified else []
     if artifacts:
         result['artifacts'] = artifacts
+    # Native chat reports are statements, never verified effects.
+    activities=data.get("native_activity_reports")
+    if isinstance(activities,list):
+        reports=[]
+        for item in activities[:8]:
+            if not isinstance(item,dict):
+                continue
+            summary=_text(item.get("summary"),2300)
+            if summary and all(row["summary"]!=summary for row in reports):
+                reports.append(dict(summary=summary,verification="reported_only"))
+        if reports:
+            result["native_activity_reports"]=reports
     # Separate branch observations, never a claim of integration.
     parallel=data.get("parallel_results")
     if isinstance(parallel,list):
