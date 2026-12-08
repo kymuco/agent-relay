@@ -4239,6 +4239,7 @@ class AgentRelay:
             feedback_commits = []
             feedback_observations = []
             parallel_results = []
+            initial_parallel_base = ''
             native_activity_reports = []
             native_lifecycle = bool(factory_mode and getattr(native_admission,"factory",False)
                 and getattr(background,"native_activity",False) is True
@@ -4323,6 +4324,48 @@ class AgentRelay:
                         raise ValueError('Mission base could not be durably pinned')
                     pinned_base_sha = base_sha
                     LOG.info('NA-07.6.2 · base pinned %s @ %s',base_ref,base_sha)
+            def start_initial_parallel(instructions):
+                nonlocal initial_parallel_base,stage
+                from github_work import DeveloperReport
+                blocked=lambda reason: DeveloperReport("blocked",repo,"","",reason)
+                if (not native_lifecycle or not branch or initial_parallel_base or previous_sha
+                        or mission_id is not None or use_gateway):
+                    raise ValueError("initial parallel route denied")
+                if not permitted():
+                    return None
+                if self.work.pending_snapshot():
+                    return blocked("Human amendments pending before parallel dispatch.")
+                stage="feedback initial parallel base"
+                if not remote_branch_absent(self.work_projects[project],repo,branch):
+                    return blocked("Reserved integration branch already exists.")
+                _,base=remote_default_base(self.work_projects[project],repo)
+                root=read_commit_identity(repo,base,permitted=permitted)
+                if not permitted():
+                    return None
+                if not root or root.get("sha")!=base or self.work.pending_snapshot():
+                    return blocked("Initial repository base unavailable or human amendments pending.")
+                initial_parallel_base=base
+                stage="feedback initial parallel developer"
+                batch=background.parallel_work(work_id=work_id,repo=repo,branch=branch,
+                    base_sha=base,authorized_task=original_task,human_request=human_request,
+                    instructions=instructions,workdir=self.work_projects[project],
+                    ci_wait=self.config.work_ci_wait_seconds,permitted=permitted)
+                if not permitted():
+                    return None
+                parallel_results.extend(batch)
+                if not self.work.checkpoint_result(work_id,dict(
+                        delegation=delegation,developer_status="blocked",repository=repo,
+                        branch="",commit_sha="",remote_verified=False,
+                        developer_summary="Initial parallel branches are not integrated.",
+                        parallel_results=parallel_results,native_activity_reports=native_activity_reports)):
+                    return None
+                stage="feedback initial parallel integration"
+                return background.integrate_initial_parallel(work_id=work_id,project=project,repo=repo,
+                    branch=branch,base_sha=base,task=original_task,human_request=human_request,
+                    batch=batch,verification_capabilities=caps,permitted=permitted,
+                    can_continue=lambda:not self.work.pending_snapshot() and remote_branch_absent(
+                        self.work_projects[project],repo,branch))
+
             for round_no in range(1, max_rounds + 1):
                 if not permitted():
                     return
@@ -4361,6 +4404,8 @@ class AgentRelay:
                         **({'fresh_branch': True} if fresh_branch else {}),
                         **({'pinned_base_sha': pinned_base_sha} if pinned_base_sha else {}),
                         **({'continuation_base': continuation_base} if continuation_base else {}),
+                        **({'initial_parallel':start_initial_parallel} if native_lifecycle
+                           and round_no==1 and not previous_sha else {}),
                         on_phase=(lambda phase: self.progress.update(work_id, phase))
                                  if self.progress is not None else None)
                 if mission_id is not None and report is not None:
@@ -4390,12 +4435,18 @@ class AgentRelay:
                     decision=background.next_step(work_id=work_id,project=project,repo=repo,
                         task=original_task,report=json.dumps({**activity_evidence(),
                             "native_activity_reports":native_activity_reports[-8:]},ensure_ascii=False),
-                        permitted=permitted,allow_parallel=False,
+                        permitted=permitted,allow_parallel=not initial_parallel_base,
                         can_wait=lambda:not self.work.pending_snapshot(),
                         on_activity=lambda summary:record_activity(summary,activity_evidence))
                     if decision is None or not permitted():
                         return
                     action,instruction=decision
+                    if action=="delegate_parallel":
+                        candidate=start_initial_parallel(instruction)
+                        if candidate is None or not permitted():
+                            return
+                        report=candidate
+                        break
                     if action!="delegate":
                         factory_message=instruction
                         break
@@ -4426,6 +4477,15 @@ class AgentRelay:
                     self.work_projects[project], repo, report.branch, report.commit_sha)
                 if not verified:
                     raise ValueError('GitHub branch SHA does not match the worker claim')
+                if initial_parallel_base and not previous_sha:
+                    stage="feedback initial parallel lineage"
+                    integrated=read_commit_identity(repo,report.commit_sha,permitted=permitted)
+                    if not permitted():
+                        return
+                    if (not integrated or integrated.get("sha")!=report.commit_sha
+                            or integrated.get("parents")!=[initial_parallel_base]
+                            or not verify_remote_branch(self.work_projects[project],repo,report.branch,report.commit_sha)):
+                        raise ValueError("Initial parallel integration lineage mismatch")
                 expected_parent = continuation_base or pinned_base_sha
                 if expected_parent:
                     stage = 'mission commit lineage'
@@ -4502,6 +4562,7 @@ class AgentRelay:
                         'branch': report.branch, 'commit_sha': report.commit_sha,
                         'developer_summary': report.summary, 'remote_verified': True,
                         'local_check': verification_note, 'verification': verification,
+                        **({'parallel_results': parallel_results} if parallel_results else {}),
                         **({'native_activity_reports': native_activity_reports} if native_activity_reports else {})}):
                     return
                 # Capture explicit human amendments only AFTER one worker step.
@@ -4531,6 +4592,7 @@ class AgentRelay:
                         'branch': report.branch, 'commit_sha': report.commit_sha,
                         'developer_summary': report.summary, 'remote_verified': False,
                         'local_check': verification_note,
+                        **({'parallel_results': parallel_results} if parallel_results else {}),
                         **({'native_activity_reports': native_activity_reports} if native_activity_reports else {})}):
                     return
             feedback_issue = ""
@@ -4913,6 +4975,9 @@ class AgentRelay:
             if report.status == 'activity':
                 target_status='needs_review'
                 title='Нативная деятельность: отчёт агента, без независимой проверки результата'
+            if initial_parallel_base and (not verified or report.status!='ready'):
+                target_status='needs_review'
+                title='Параллельные результаты сохранены; интеграция не подтверждена'
             if (target_status == 'failed' and use_gateway and gateway_result is not None
                     and gateway_result.reason is not None):
                 title = 'Gateway: ' + gateway_result.reason
