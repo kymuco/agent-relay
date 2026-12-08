@@ -474,5 +474,86 @@ class NativeChatActivityTests(unittest.TestCase):
             dev.send.assert_not_called()
 
 
+
+    def test_parallel_scheduler_validates_free_lanes_and_active_tasks(self):
+        from github_work import parse_parallel_schedule
+        free=["developer-01","developer-03"]
+        active=["Active task"]
+        good={"action":"assign","assignments":[{"lane":"developer-03","instruction":"New task"}]}
+        self.assertEqual(parse_parallel_schedule(json.dumps(good),free,active),
+                         ("assign",[("developer-03","New task")]))
+        for bad in [
+            {"action":"finish","message":"Done"},
+            {"action":"assign","assignments":[{"lane":"developer-02","instruction":"New task"}]},
+            {"action":"assign","assignments":[{"lane":"developer-01","instruction":"Active task"}]},
+            {"action":"assign","assignments":[{"lane":"developer-01","instruction":"A"},
+                                              {"lane":"developer-01","instruction":"B"}]}]:
+            with self.assertRaises(ValueError):
+                parse_parallel_schedule(json.dumps(bad),free,active)
+        self.assertEqual(parse_parallel_schedule('{"action":"drain"}',free,active),("drain",[]))
+
+    def test_streaming_parallel_reuses_free_lane_before_other_finishes(self):
+        import re
+        from threading import Event
+        from test_feedback_loop import ci_for, identity_for, route as verification_route
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,['{"action":"drain"}'])
+            a,b=Mock(),Mock()
+            worker.parallel_clients={"developer-01":a,"developer-02":b}
+            release=Event()
+            b_started=Event()
+            completed=[]
+            base="a"*40
+            def child(prompt,cid,sha):
+                branch=re.search(r"create EXACTLY this isolated work branch: ([^ .]+)",prompt).group(1)
+                return response(json.dumps(dict(status="ready",repository="owner/demo",branch=branch,
+                    commit_sha=sha,summary="Implemented",verification=verification_route())),cid)
+            def first_lane(prompt,**kw):
+                if a.send.call_count==1:
+                    self.assertTrue(b_started.wait(5))
+                    return child(prompt,"lane-a","b"*40)
+                self.assertFalse(release.is_set())
+                release.set()
+                return child(prompt,"lane-a","d"*40)
+            def second_lane(prompt,**kw):
+                b_started.set()
+                self.assertTrue(release.wait(5))
+                return child(prompt,"lane-b","c"*40)
+            a.send.side_effect=first_lane
+            b.send.side_effect=second_lane
+            def schedule(prompt,**kw):
+                if coord.send.call_count==1:
+                    self.assertEqual(len(completed),1)
+                    self.assertEqual(completed[0]["lane"],"developer-01")
+                    self.assertIn("developer-02",prompt)
+                    return response('{"action":"assign","assignments":[{"lane":"developer-01","instruction":"Independent followup"}]}',"coord-activity")
+                return response('{"action":"drain"}',"coord-activity")
+            coord.send.side_effect=schedule
+            with patch("github_work.remote_branch_absent",return_value=True), \
+                 patch("github_work.verify_remote_branch",return_value=True), \
+                 patch("feedback_loop.read_commit_identity",side_effect=lambda repo,sha,**kw:identity_for(sha,base)), \
+                 patch("github_ci.observe_ci",side_effect=lambda repo,branch,sha,**kw:ci_for(sha,"passed")):
+                results=worker.parallel_work(work_id=1,project="demo",repo="owner/demo",
+                    branch="agentrelay/work-1",base_sha=base,authorized_task="Implement feature",
+                    human_request="Implement feature",instructions=["A","B"],workdir=Path(folder),
+                    ci_wait=0,permitted=lambda:True,on_result=lambda row:completed.append(row) or True)
+            self.assertEqual(len(results),3)
+            self.assertEqual(len(completed),3)
+            self.assertEqual({r["commit_sha"] for r in results},{"b"*40,"c"*40,"d"*40})
+            self.assertEqual(a.send.call_count,2)
+            self.assertEqual(b.send.call_count,1)
+            self.assertEqual(a.send.call_args.kwargs["conversation"],"lane-a")
+            self.assertEqual(len({r["branch"] for r in results}),3)
+            self.assertTrue(all(r["status"]=="verified" for r in results))
+            dev.send.assert_not_called()
+
+    def test_parallel_history_does_not_drop_older_children(self):
+        from work_feedback import result_record
+        rows=[dict(lane="developer-01",branch=f"branch-{i}",status="blocked") for i in range(20)]
+        record=result_record({"parallel_results":rows},0)
+        self.assertEqual(len(record["parallel_results"]),20)
+        self.assertEqual(record["parallel_results"][0]["branch"],"branch-0")
+
+
 if __name__ == "__main__":
     unittest.main()
