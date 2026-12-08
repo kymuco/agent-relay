@@ -321,7 +321,7 @@ class NaturalStore:
                     context_limited=len(rows)>limit,history_complete=False,
                     authority="none",publication_allowed=False)
 
-    def factory_mentions(self,repo,*,limit=4):
+    def factory_mentions(self,repo,*,limit=4,attention_now=None):
         """Latest direct textual address observations, not GitHub notifications.
 
         Reuse durable natural identities/revisions. No event dispatch or work
@@ -332,22 +332,27 @@ class NaturalStore:
         repo=self.allowed(repo)
         require(type(limit) is int and 1<=limit<=8,"natural_mention_limit")
         login=self.mention_login
+        empty=None if attention_now is not None else []
         if not matches(login,LOGIN_RE):
-            return []
+            return empty
         peer_ids={v:k for k,v in self.accounts.items() if k!=self.agent}
         if not peer_ids:
-            return []
+            return empty
         with closing(self.connect()) as db:
             db.execute("BEGIN")
-            scan=db.execute("SELECT status,detail FROM natural_scans WHERE repo=?",(repo,)).fetchone()
+            scan=db.execute("SELECT status,detail,last_success FROM natural_scans WHERE repo=?",(repo,)).fetchone()
             identity_row=db.execute("SELECT remote_id FROM natural_repos WHERE repo=?",(repo,)).fetchone()
             if (not scan or scan[0] not in ("partial","observed_window")
                     or not scan[1] or decode(scan[1]).get("mention_login")!=login
                     or not identity_row):
-                return []
+                return empty
+            if attention_now is not None and (type(attention_now) is not int
+                    or type(scan[2]) is not int or not 0<=attention_now-scan[2]<=900):
+                return None
+            cursor=db.execute("SELECT coalesce(max(rowid),0) FROM natural_revisions WHERE repo=?",(repo,)).fetchone()[0]
             placeholders=",".join("?" for _ in peer_ids)
             rows=db.execute("""SELECT o.kind,o.remote_id,o.number,o.surface_kind,o.author_id,
-                    r.updated_at,count(*),min(r.revision),min(r.body)
+                    r.updated_at,count(*),min(r.revision),min(r.body),max(r.rowid)
                 FROM natural_objects o JOIN natural_revisions r
                 ON r.repo=o.repo AND r.kind=o.kind AND r.remote_id=o.remote_id
                 WHERE o.repo=? AND o.author_id IN ("""+placeholders+""")
@@ -359,9 +364,14 @@ class NaturalStore:
                 (repo,*peer_ids,repo in self.review_repositories and decode(scan[1]).get("review_observed",False))).fetchall()
         pattern=re.compile(r"^ {0,3}@"+re.escape(login)+r"(?=$|[ \t\r\n:,.!?])",re.IGNORECASE)
         results=[]
-        for kind,rid,number,skind,aid,updated,count,revision,raw in rows:
+        for kind,rid,number,skind,aid,updated,count,revision,raw,seq in rows:
             if count!=1:
                 continue
+            if attention_now is not None:
+                updated_seconds=int(datetime.strptime(updated,"%Y-%m-%dT%H:%M:%SZ")
+                                    .replace(tzinfo=timezone.utc).timestamp())
+                if not 0<=attention_now-updated_seconds<=900:
+                    continue
             row=decode(raw)
             body=row.get("text")
             if row.get("body_state")!="natural" or not isinstance(body,str) or not pattern.match(body):
@@ -371,12 +381,17 @@ class NaturalStore:
                 sender=peer_ids[aid],sender_account_id=aid,recipient=self.agent,
                 revision_sha256=revision,updated_at=updated,text_excerpt=body[:512],
                 kind="direct_text_mention",authority="none",dispatch_allowed=False))
+            if attention_now is not None:
+                results[-1]["observation_seq"]=seq
             if kind=="review_comment":
                 results[-1].update(path=row["path"],commit_sha=row["commit_sha"],
                     original_commit_sha=row["original_commit_sha"],line=row["line"],
                     original_line=row["original_line"],side=row["side"])
             if len(results)==limit:
                 break
+        if attention_now is not None:
+            return dict(repository=repo,repository_id=identity_row[0],cursor=cursor,
+                        mentions=results,authority="none",dispatch_allowed=False)
         return results
 
     def factory_reviews(self,repo,*,limit=6):
@@ -526,6 +541,19 @@ def factory_awareness(host,repository,*,include_mentions=True):
         # An optional observation failure cannot block existing factory work.
         return dict(repository=repository,scan_status="unavailable",surfaces=[],
                     history_complete=False,authority="none",publication_allowed=False)
+
+
+def factory_attention(host,repository,*,now=None):
+    """One read-only, transactionally aligned attention snapshot for an active goal."""
+    from time import time
+    store=getattr(host,"natural_collaboration",None)
+    if store is None or repository.casefold() not in store.repositories:
+        return None
+    try:
+        return store.factory_mentions(repository,limit=8,
+            attention_now=int(time()) if now is None else now)
+    except (OSError,sqlite3.Error,ProtocolError,ValueError):
+        return None
 
 
 def factory_route_candidates(host, *, now=None):

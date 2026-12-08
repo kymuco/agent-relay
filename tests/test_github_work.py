@@ -555,5 +555,28 @@ class NativeChatActivityTests(unittest.TestCase):
         self.assertEqual(record["parallel_results"][0]["branch"],"branch-0")
 
 
+
+    def test_wait_peer_wakes_on_new_native_mention_during_turn(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,['{"action":"wait_peer","message":"Waiting for review"}'])
+            old=dict(repository="owner/demo",repository_id=1,cursor=4,mentions=[])
+            new=dict(repository="owner/demo",repository_id=1,cursor=5,mentions=[
+                dict(observation_seq=5,authority="none",dispatch_allowed=False,text_excerpt="@kymuco Review ready")])
+            worker.attention_context=Mock(side_effect=[old,new,new])
+            coord.send.side_effect=[response('{"action":"wait_peer","message":"Waiting for review"}',"coord-activity"),
+                                    response('{"action":"finish","message":"Review read"}',"coord-activity")]
+            waiting=Mock(return_value=True)
+            with patch("github_work.sleep") as sleep:
+                result=worker.next_step(work_id=1,project="demo",repo="owner/demo",task="Review",
+                    report="original goal",permitted=lambda:True,on_wait=waiting,
+                    on_activity=lambda summary:True)
+            self.assertEqual(result,("finish","Review read"))
+            self.assertEqual([c.args for c in waiting.call_args_list],
+                             [(True,"Waiting for review"),(False,"Waiting for review")])
+            self.assertIn("@kymuco Review ready",coord.send.call_args.args[0])
+            sleep.assert_not_called()
+            dev.send.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
