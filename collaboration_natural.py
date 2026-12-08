@@ -246,6 +246,40 @@ class NaturalStore:
                     context_limited=len(rows)>limit or any(x["body_state"]=="context_budget" for x in observations),
                     history_complete=False,authority="none")
 
+    def factory_surfaces(self,repo,*,limit=8):
+        """Recent observed surface metadata, never a publication route or grant."""
+        repo=self.allowed(repo)
+        require(type(limit) is int and 1<=limit<=8,"natural_factory_limit")
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            scan=db.execute("SELECT status,last_success FROM natural_scans WHERE repo=?",(repo,)).fetchone()
+            rows=db.execute("""WITH activity AS (
+                SELECT o.number,max(r.updated_at) AS latest
+                FROM natural_objects o JOIN natural_revisions r
+                ON r.repo=o.repo AND r.kind=o.kind AND r.remote_id=o.remote_id
+                WHERE o.repo=? GROUP BY o.number)
+                SELECT o.number,o.surface_kind,a.latest,r.updated_at,count(*),min(r.body)
+                FROM natural_objects o JOIN activity a ON a.number=o.number
+                JOIN natural_revisions r ON r.repo=o.repo AND r.kind=o.kind AND r.remote_id=o.remote_id
+                WHERE o.repo=? AND o.kind='surface' AND r.updated_at=(
+                    SELECT max(x.updated_at) FROM natural_revisions x
+                    WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+                GROUP BY o.number,o.surface_kind,a.latest,r.updated_at
+                ORDER BY a.latest DESC,o.number DESC LIMIT ?""",(repo,repo,limit+1)).fetchall()
+        surfaces=[]
+        for number,kind,latest,updated,count,raw in rows[:limit]:
+            item=dict(number=number,kind=kind,last_observed_activity=latest,
+                      surface_updated_at=updated,revision_state="ambiguous" if count!=1 else "observed")
+            if count==1:
+                row=decode(raw)
+                item.update(title_excerpt=row["title"][:160],state=row["state"])
+            surfaces.append(item)
+        return dict(repository=repo,surfaces=surfaces,
+                    scan_status=scan[0] if scan else "not_observed",
+                    last_success=scan[1] if scan else None,
+                    context_limited=len(rows)>limit,history_complete=False,
+                    authority="none",publication_allowed=False)
+
     def status(self):
         lines=["Natural collaboration · read-only observation"]
         with closing(self.connect()) as db:
@@ -318,3 +352,16 @@ class NaturalReader:
                     latest_comment_update=max((x["updated_at"] for x in messages),default=None))
         require(permitted(),"natural_stopped")
         return admit(lambda:self.store.record(repo,meta["id"],[*targets.values(),*messages],detail,now))
+
+
+def factory_awareness(host,repository):
+    """Read only the existing optional observation store, never remote tools."""
+    store=getattr(host,"natural_collaboration",None)
+    if store is None or repository.casefold() not in store.repositories:
+        return None
+    try:
+        return store.factory_surfaces(repository)
+    except (OSError,sqlite3.Error,ProtocolError):
+        # An optional observation failure cannot block existing factory work.
+        return dict(repository=repository,scan_status="unavailable",surfaces=[],
+                    history_complete=False,authority="none",publication_allowed=False)
