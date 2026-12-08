@@ -253,6 +253,7 @@ class NaturalStore:
         with closing(self.connect()) as db:
             db.execute("BEGIN")
             scan=db.execute("SELECT status,last_success FROM natural_scans WHERE repo=?",(repo,)).fetchone()
+            identity_row=db.execute("SELECT remote_id FROM natural_repos WHERE repo=?",(repo,)).fetchone()
             rows=db.execute("""WITH activity AS (
                 SELECT o.number,max(r.updated_at) AS latest
                 FROM natural_objects o JOIN natural_revisions r
@@ -272,9 +273,11 @@ class NaturalStore:
                       surface_updated_at=updated,revision_state="ambiguous" if count!=1 else "observed")
             if count==1:
                 row=decode(raw)
-                item.update(title_excerpt=row["title"][:160],state=row["state"])
+                item.update(title_excerpt=row["title"][:160],state=row["state"],
+                            surface_id=row["remote_id"])
             surfaces.append(item)
         return dict(repository=repo,surfaces=surfaces,
+                    repository_id=identity_row[0] if identity_row else None,
                     scan_status=scan[0] if scan else "not_observed",
                     last_success=scan[1] if scan else None,
                     context_limited=len(rows)>limit,history_complete=False,
@@ -365,3 +368,33 @@ def factory_awareness(host,repository):
         # An optional observation failure cannot block existing factory work.
         return dict(repository=repository,scan_status="unavailable",surfaces=[],
                     history_complete=False,authority="none",publication_allowed=False)
+
+
+def factory_route_candidates(host, *, now=None):
+    """Bounded, recent, open observed routes in explicitly admitted Native scope.
+
+    IDs are observations, not remote verification. Delivery checks them again.
+    """
+    from time import time
+    now=int(time()) if now is None else now
+    workers=getattr(getattr(host,"_gateway_runtime",None),"native_workers",None)
+    if workers is None or not workers.factory_enabled:
+        return {}
+    candidates=[]
+    for project,repo in workers.projects.items():
+        if not workers.allowed(host,project,repo):
+            continue
+        view=factory_awareness(host,repo)
+        if (not view or view.get("scan_status") not in ("partial","observed_window")
+                or not positive(view.get("repository_id"))
+                or type(view.get("last_success")) is not int
+                or not 0<=now-view["last_success"]<=900):
+            continue
+        for item in view["surfaces"]:
+            if (item.get("state")!="open" or item.get("revision_state")!="observed"
+                    or not positive(item.get("surface_id")) or not 1<=item["number"]<=9999999999):
+                continue
+            route=f'{repo}#{item["number"]}'
+            candidates.append((item["last_observed_activity"],route,
+                               (view["repository_id"],item["surface_id"])))
+    return {route:binding for _,route,binding in sorted(candidates,reverse=True)[:4]}
