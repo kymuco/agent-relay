@@ -257,4 +257,6 @@ class TrustedNativeWorkers:
             agent_name=host.agent_name,github_login=host.config.work_github_login,
             model="gpt-6-2-thinking",parallel_clients=self.parallel_clients if self.factory_enabled else {},
             on_chat_state=state,peer_context=peer_context if self.factory_enabled else None,
-            peer_send=peer_send if self.factory_enabled else None)
+            peer_send=peer_send if self.factory_enabled else None,
+            native_activity=bool(admission.factory and self.factory_enabled
+                and getattr(host.config,"factory_native_chat_activity",False)))

@@ -244,3 +244,24 @@ Ordinary Developer connector actions remain governed by the existing exact
 human task and isolated-branch contract. This slice does not create Issues,
 post inline reviews or request reviewers; durable mutation admission and
 reconciliation are separate work.
+
+### Factory-04b — Native chat activity (first-turn slice)
+
+Optional `FACTORY_NATIVE_CHAT_ACTIVITY_ACK=on` enables only the explicitly
+admitted natural Native Factory route with a configured connector login.
+On the first turn of a new objective (no existing commit/continuation),
+Coordinator may use its own available native chat tools within the original
+owner task, or delegate. It must not change source/refs itself. For work
+that needs no source change, Coordinator may report ordinary-language
+results directly; delegated Developer may return a non-code activity report.
+The internal response envelopes are not GitHub conversation requirements.
+Peer-facing language should be natural, with links or SHAs when useful.
+
+Host records the reported result in existing WorkState and finalizes it as
+needs_review, not completed/remote_verified. No invented commit, CI or
+independent action receipt. This initial slice does not resume mixed
+code/non-code work after a verified commit, or verify an Issue/PR/review
+claim. Existing code verification, protected Gateway, parallel work and
+continuation contracts are unchanged. Native connector permissions remain
+outside Host enforcement; prompts are scope instructions, not an ACL.
+No duplicated GitHub write API, new credentials, or automatic peer wake.

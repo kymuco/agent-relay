@@ -225,6 +225,7 @@ class Config:
     collaboration_natural_repositories: tuple[str,...] = ()
     collaboration_factory_contextual: bool = False
     collaboration_factory_review_observe: bool = False
+    factory_native_chat_activity: bool = False
     collaboration_natural_dialogue: bool = False
     collaboration_project_initiative: bool = False
     collaboration_dynamic_negotiation: bool = False
@@ -274,6 +275,9 @@ class Config:
         if os.getenv('AGENTRELAY_ENV_FILE') and not env_file.is_file():
             raise ValueError('Selected AGENTRELAY_ENV_FILE does not exist')
         load_dotenv(env_file)
+        native_activity=os.getenv('FACTORY_NATIVE_CHAT_ACTIVITY_ACK','off').strip().lower()
+        if native_activity not in ('on','off'):
+            raise ValueError('FACTORY_NATIVE_CHAT_ACTIVITY_ACK must be on or off')
         factory_review=os.getenv('COLLABORATION_FACTORY_REVIEW_OBSERVE','off').strip().lower()
         if factory_review not in ('on','off'):
             raise ValueError('COLLABORATION_FACTORY_REVIEW_OBSERVE must be on or off')
@@ -465,6 +469,7 @@ class Config:
             collaboration_natural_repositories=tuple(x.strip() for x in os.getenv('COLLABORATION_NATURAL_REPOSITORIES','').split(',') if x.strip()),
             collaboration_factory_contextual=factory_contextual=='on',
             collaboration_factory_review_observe=factory_review=='on',
+            factory_native_chat_activity=native_activity=='on',
             collaboration_natural_dialogue=os.getenv('COLLABORATION_NATURAL_DIALOGUE','off').strip().lower()=='on',
             collaboration_project_initiative=os.getenv('COLLABORATION_PROJECT_INITIATIVE','off').strip().lower()=='on',
             collaboration_dynamic_negotiation=os.getenv('COLLABORATION_DYNAMIC_NEGOTIATION','off').strip().lower()=='on',
@@ -765,6 +770,11 @@ class AgentRelay:
                 client.factory_logins=logins
                 client.factory_mention_repositories=repos
                 self.natural_collaboration.mention_login=logins[config.collaboration_id]
+            if getattr(config,"factory_native_chat_activity",False):
+                workers=getattr(self._gateway_runtime,"native_workers",None)
+                if (workers is None or not workers.factory_enabled or not config.work_github_login
+                        or not any(workers.allowed(self,alias,repo) for alias,repo in workers.projects.items())):
+                    raise ValueError("Native chat activity requires admitted Factory scope and explicit GitHub login")
             if getattr(config,"collaboration_factory_review_observe",False):
                 workers=getattr(self._gateway_runtime,"native_workers",None)
                 if (workers is None or not workers.factory_enabled or self.collaboration is None
@@ -4345,6 +4355,15 @@ class AgentRelay:
                     return
                 verified = False  # Never carry verification across a new report.
                 verification = None
+                if report.status == 'activity':
+                    if (not factory_mode or not getattr(background,"native_activity",False)
+                            or not getattr(native_admission,"factory",False)
+                            or previous_sha or report.branch or report.commit_sha):
+                        raise ValueError("Native activity result outside admitted non-code route")
+                    factory_message=report.summary
+                    verification_note=('Native chat activity reported; no independent verification '
+                                       'of external effects or goal completion.')
+                    break
                 if report.status != 'ready':
                     verification_note = ('Worker was blocked; new changes were not '
                                          'independently verified.')
@@ -4828,6 +4847,9 @@ class AgentRelay:
             title = ('Проверен коммит ' + report.commit_sha[:12] +
                      ' в ' + report.repository + ' · ' + report.branch
                      if target_status == 'completed' else 'Исполнитель не подтвердил новые изменения')
+            if report.status == 'activity':
+                target_status='needs_review'
+                title='Нативная деятельность: отчёт агента, без независимой проверки результата'
             if (target_status == 'failed' and use_gateway and gateway_result is not None
                     and gateway_result.reason is not None):
                 title = 'Gateway: ' + gateway_result.reason
@@ -4878,6 +4900,7 @@ class AgentRelay:
             if not card_updated:
                 # One short fallback when no status card is available.
                 status_name = ('Новые уточнения не применены' if pending_count else
+                               'Нативная деятельность (отчёт агента)' if report.status=='activity' else
                                'Коммит подтверждён' if verified else
                                'Работа не завершена')
                 self.api.call('sendMessage', {
