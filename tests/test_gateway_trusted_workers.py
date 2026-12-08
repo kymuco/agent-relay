@@ -100,6 +100,94 @@ class MixedWorkersTests(TestCase):
                     message_id="assistant",finish_reason="stop"))
         return patch.object(BrowserlessHTTPClient,"send",fake)
 
+    def idle_fixture(self):
+        self.workers.factory_enabled=True
+        self.config.factory_idle_attention=True
+        self.config.factory_native_chat_activity=True
+        self.config.work_github_login="kymuco"
+        self.host.control=self.control
+        self.host.natural_collaboration=SimpleNamespace(
+            repositories=("owner/native",),mention_login="kymuco",agent="ragna",
+            accounts={"ragna":1,"silverwolf":2})
+        event=dict(repository="owner/native",repository_id=99,kind="direct_text_mention",
+            object_kind="comment",remote_id=10,number=3,recipient="ragna",sender="silverwolf",
+            sender_account_id=2,authority="none",dispatch_allowed=False,text_excerpt="@kymuco review")
+        return event
+
+    def test_idle_attention_uses_coordinator_only_and_keeps_personality_free(self):
+        event=self.idle_fixture()
+        claim=Mock(return_value=True)
+        personality=Mock()
+        self.host._gateway_runtime.personality=personality
+        with self.fake_send():
+            result=self.workers.attend(self.host,event,0,project="native",repo="owner/native",
+                claim=claim,idle=lambda:True)
+        self.assertTrue(result)
+        self.assertEqual(len(self.calls),1)
+        self.assertIs(self.calls[0][0],self.coordinator)
+        self.assertEqual(self.calls[0][2]["conversation"],"old-controller")
+        self.assertIn("private reflection only",self.calls[0][1])
+        self.assertNotIn("Owner message:",self.calls[0][1])
+        claim.assert_called_once()
+        personality.reply.assert_not_called()
+        personality.attend.assert_not_called()
+        self.assertEqual(self.workers.chat_states({"native":"owner/native"})[0]["state"],
+                         "idle_attention_returned")
+        self.assertIsNone(self.workers.chat_states({"native":"owner/native"})[0]["work_id"])
+
+    def test_idle_native_response_opt_in_is_scoped_and_does_not_grant_work(self):
+        event=self.idle_fixture()
+        self.config.factory_idle_native_response=True
+        with self.fake_send():
+            self.workers.attend(self.host,event,0,project="native",repo="owner/native",
+                claim=lambda:True,idle=lambda:True)
+        prompt=self.calls[0][1]
+        self.assertIn("authenticated login is kymuco",prompt)
+        self.assertIn("leave one ordinary reply/comment",prompt)
+        self.assertIn("exact observed issue or pull request",prompt)
+        self.assertIn("Do not start work",prompt)
+        self.assertIn("Do not publish on another thread",prompt)
+
+    def test_idle_attention_rejects_busy_lane_stale_generation_and_wrong_repository(self):
+        event=self.idle_fixture()
+        claim=Mock(return_value=True)
+        with patch.object(BrowserlessHTTPClient,"send") as send:
+            with self.workers._chat_locks["coordinator"]:
+                self.assertIsNone(self.workers.attend(self.host,event,0,project="native",
+                    repo="owner/native",claim=claim,idle=lambda:True))
+            self.assertIsNone(self.workers.attend(self.host,event,0,project="protected",
+                repo="owner/protected",claim=claim,idle=lambda:True))
+            self.assertIsNone(self.workers.attend(self.host,event,0,project="native",
+                repo="owner/native",claim=claim,idle=lambda:False))
+            self.control.stop()
+            self.assertIsNone(self.workers.attend(self.host,event,0,project="native",
+                repo="owner/native",claim=claim,idle=lambda:True))
+            send.assert_not_called()
+        claim.assert_not_called()
+
+    def test_host_idle_attention_never_calls_personality_or_dispatches_work(self):
+        event=self.idle_fixture()
+        store=self.host.natural_collaboration
+        store.pending_idle_attention=Mock(return_value=[event])
+        store.claim_idle_attention=Mock(return_value=True)
+        store.settle_idle_attention=Mock()
+        self.host.api=Mock()
+        self.host._dispatch_native_action=Mock()
+        self.host._gateway_runtime.personality=Mock()
+        with self.fake_send():
+            AgentRelay._factory_idle_attention_once(self.host,0)
+        self.assertEqual(len(self.calls),1)
+        self.assertIs(self.calls[0][0],self.coordinator)
+        store.claim_idle_attention.assert_called_once()
+        store.settle_idle_attention.assert_called_once_with(event,returned=True)
+        self.host.api.call.assert_not_called()
+        self.host._dispatch_native_action.assert_not_called()
+        self.host._gateway_runtime.personality.attend.assert_not_called()
+        self.reserve()
+        store.pending_idle_attention.reset_mock()
+        AgentRelay._factory_idle_attention_once(self.host,0)
+        store.pending_idle_attention.assert_not_called()
+
     def test_existing_chats_only_after_exact_durable_claim_and_work(self):
         admission=self.admit()
         self.assertIsNotNone(admission)

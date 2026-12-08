@@ -227,6 +227,7 @@ class Config:
     collaboration_factory_review_observe: bool = False
     factory_native_chat_activity: bool = False
     factory_idle_attention: bool = False
+    factory_idle_native_response: bool = False
     collaboration_natural_dialogue: bool = False
     collaboration_project_initiative: bool = False
     collaboration_dynamic_negotiation: bool = False
@@ -276,9 +277,14 @@ class Config:
         if os.getenv('AGENTRELAY_ENV_FILE') and not env_file.is_file():
             raise ValueError('Selected AGENTRELAY_ENV_FILE does not exist')
         load_dotenv(env_file)
+        idle_response=os.getenv('FACTORY_IDLE_NATIVE_RESPONSE_ACK','off').strip().lower()
+        if idle_response not in ('on','off'):
+            raise ValueError('FACTORY_IDLE_NATIVE_RESPONSE_ACK must be on or off')
         idle_attention=os.getenv('FACTORY_IDLE_ATTENTION_ACK','off').strip().lower()
         if idle_attention not in ('on','off'):
             raise ValueError('FACTORY_IDLE_ATTENTION_ACK must be on or off')
+        if idle_response=='on' and idle_attention!='on':
+            raise ValueError('Idle native response requires idle attention')
         native_activity=os.getenv('FACTORY_NATIVE_CHAT_ACTIVITY_ACK','off').strip().lower()
         if native_activity not in ('on','off'):
             raise ValueError('FACTORY_NATIVE_CHAT_ACTIVITY_ACK must be on or off')
@@ -475,6 +481,7 @@ class Config:
             collaboration_factory_review_observe=factory_review=='on',
             factory_native_chat_activity=native_activity=='on',
             factory_idle_attention=idle_attention=='on',
+            factory_idle_native_response=idle_response=='on',
             collaboration_natural_dialogue=os.getenv('COLLABORATION_NATURAL_DIALOGUE','off').strip().lower()=='on',
             collaboration_project_initiative=os.getenv('COLLABORATION_PROJECT_INITIATIVE','off').strip().lower()=='on',
             collaboration_dynamic_negotiation=os.getenv('COLLABORATION_DYNAMIC_NEGOTIATION','off').strip().lower()=='on',
@@ -780,18 +787,20 @@ class AgentRelay:
                 if (workers is None or not workers.factory_enabled or not config.work_github_login
                         or not any(workers.allowed(self,alias,repo) for alias,repo in workers.projects.items())):
                     raise ValueError("Native chat activity requires admitted Factory scope and explicit GitHub login")
+            if getattr(config,"factory_idle_native_response",False) and not getattr(config,"factory_idle_attention",False):
+                raise ValueError("Idle native response requires idle attention")
             if getattr(config,"factory_idle_attention",False):
-                from gateway_personality import TrustedPersonality
+                from gateway_trusted_workers import TrustedNativeWorkers
                 workers=getattr(self._gateway_runtime,"native_workers",None)
-                if (not config.factory_native_chat_activity or workers is None or not workers.factory_enabled
-                        or type(getattr(self._gateway_runtime,"personality",None)) is not TrustedPersonality
+                if (not config.factory_native_chat_activity or type(workers) is not TrustedNativeWorkers
+                        or not workers.factory_enabled
                         or self.natural_collaboration is None
                         or not self.natural_collaboration.mention_login
                         or self.natural_collaboration.mention_login.casefold()!=config.work_github_login.casefold()
                         or not any(workers.allowed(self,alias,repo)
                             and repo.casefold() in self.natural_collaboration.repositories
                             for alias,repo in workers.projects.items())):
-                    raise ValueError("Idle attention requires explicit Native Factory, Personality and verified mention scope")
+                    raise ValueError("Idle attention requires explicit Native Factory, Coordinator and verified mention scope")
             if getattr(config,"collaboration_factory_review_observe",False):
                 workers=getattr(self._gateway_runtime,"native_workers",None)
                 if (workers is None or not workers.factory_enabled or self.collaboration is None
@@ -3011,10 +3020,9 @@ class AgentRelay:
             return
         runtime=getattr(self,"_gateway_runtime",None)
         workers=getattr(runtime,"native_workers",None)
-        personality=getattr(runtime,"personality",None)
         store=getattr(self,"natural_collaboration",None)
-        from gateway_personality import TrustedPersonality
-        if (workers is None or not workers.factory_enabled or type(personality) is not TrustedPersonality
+        from gateway_trusted_workers import TrustedNativeWorkers
+        if (type(workers) is not TrustedNativeWorkers or not workers.factory_enabled
                 or store is None or self.work is None):
             return
         def idle():
@@ -3042,9 +3050,10 @@ class AgentRelay:
                             idle() and store.claim_idle_attention(event,now=int(time.time()))) is True
                         return claimed
                     try:
-                        # Same persistent Personality lock and identity checks as
-                        # owner turns, but no owner-message or action parser.
-                        result=personality.attend(event,generation,claim=claim,idle=permitted)
+                        # Reuse the Coordinator lock and identity checks only.
+                        # The owner's Personality remains independently available.
+                        result=workers.attend(self,event,generation,project=alias,repo=repo,
+                            claim=claim,idle=permitted)
                         returned=result is not None
                     finally:
                         if claimed:
