@@ -165,7 +165,15 @@ class TrustedNativeWorkers:
         store=getattr(host,"collaboration",None)
 
         def peer_context():
-            return store.factory_context(repo) if self.factory_enabled and store is not None and live() else {}
+            if not self.factory_enabled or store is None or not live():
+                return {}
+            snapshot=store.factory_context(repo)
+            if snapshot:
+                from collaboration_natural import factory_awareness
+                awareness=factory_awareness(host,repo)
+                if awareness is not None:
+                    snapshot["observed_surfaces"]=awareness
+            return snapshot
 
         def peer_send(peer,text,thread):
             # Keep the original authorization; the peer decides whether its own
