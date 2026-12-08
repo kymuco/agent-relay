@@ -4447,11 +4447,18 @@ class AgentRelay:
                     if not permitted() or self.work.pending_snapshot():
                         break
                     stage='feedback native activity'
+                    def activity_wait(waiting,reason):
+                        if not permitted():
+                            return False
+                        note=("Coordinator ожидает коллегу: "+reason if waiting else
+                              "Coordinator получил новое событие")
+                        return (self.work.checkpoint_result(work_id,activity_evidence())
+                                and self.work.update(work_id,"running",rounds,note=note[:350]))
                     decision=background.next_step(work_id=work_id,project=project,repo=repo,
                         task=original_task,report=json.dumps({**activity_evidence(),
                             "native_activity_reports":native_activity_reports[-8:]},ensure_ascii=False),
                         permitted=permitted,allow_parallel=not initial_parallel_base,
-                        can_wait=lambda:not self.work.pending_snapshot(),
+                        on_wait=activity_wait,can_wait=lambda:not self.work.pending_snapshot(),
                         on_activity=lambda summary:record_activity(summary,activity_evidence))
                     if decision is None or not permitted():
                         return
