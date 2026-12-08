@@ -356,3 +356,24 @@ The bounded observation window is not an exhaustive inbox. A wake is data,
 not a new grant; the original human goal and cancellation remain authoritative.
 Applies to active pre-code and post-code wait_peer; no idle agent wake, restart
 recovery or independent new task admission. Existing factory mailbox remains.
+
+
+### Factory-05b — Idle attention (private reflection)
+
+Explicit `FACTORY_IDLE_ATTENTION_ACK=on` additionally requires Native Chat
+Activity, the trusted persistent Personality, configured peer mention logins
+and an admitted observation repository. While no WorkState task is active,
+Host periodically checks the existing natural store for fresh direct mentions.
+It reserves the exact repository/object/revision in SQLite before opening
+one private Personality turn, serializing with owner turns on the existing
+chat lock. A reserved revision is never automatically replayed by idle attention,
+including when its response is unknown or the process restarts. A later revision
+is a separate observation. The observer remains independent of the attention turn.
+No fake owner message, action parser, Telegram publication, work admission or
+new GitHub API. This slice asks the model to reflect without tools; native
+connector permissions remain outside Host enforcement. Existing fresh events
+may be considered on first enable. Idle checks are repeated before dispatch
+and acknowledgement, not an atomic reservation of every other Host activity.
+Active Coordinator attention has a separate cursor; cross-lane consumption
+is not yet unified. Automatic peer replies and new task authority are separate
+future work.
