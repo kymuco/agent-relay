@@ -145,7 +145,7 @@ def parse_coordinator(text: str, *, first: bool, continuous: bool = False,
         message = data["message"]
         if isinstance(message, str) and 1 <= len(message.strip()) <= 1800:
             return data["action"], message.strip()
-    if (not first and continuous and parallel_slots >= 2
+    if ((first or continuous) and parallel_slots >= 2
             and set(data)=={"action","instructions"} and data.get("action")=="delegate_parallel"):
         tasks=data["instructions"]
         if (type(tasks) is list and 2<=len(tasks)<=parallel_slots
@@ -237,9 +237,10 @@ def coordinator_prompt(task: str, *, repo: str, project: str,
         (f'If independent subtasks would benefit from parallel work, you may instead return '
          f'{{"action":"delegate_parallel","instructions":["task A","task B"]}} with 2 to {parallel_slots} distinct tasks. '
          'Choose the number of Developers based on independent work and dependencies, not a fixed team size. '
-         'They run on separate branches from the current verified working commit. Their results are not integrated. '
-         'After they return, delegate integration or further work to the main Developer before finishing. '
-         if not first and continuous and parallel_slots>=2 else "") +
+         + ('They run on separate branches from the Host-pinned repository base; no preliminary code commit is needed. '
+            if first else 'They run on separate branches from the current verified working commit. ')
+         + 'Their results are not integrated. After they return, delegate integration or further work to the main Developer before finishing. '
+         if (first or continuous) and parallel_slots>=2 else "") +
         "A second ChatGPT worker may have GitHub connector capabilities. "
         + ("Use your own available native chat tools for useful work within the original human objective; "
            "do not delegate by habit. You may inspect the named repository, research, review and, "
@@ -531,7 +532,7 @@ class BackgroundDeveloper:
             verification_capabilities: dict | None = None,
             on_phase: Callable[[str], None] | None = None,
             fresh_branch: bool = False, pinned_base_sha: str = "",
-            continuation_base: str = "") -> DeveloperReport | None:
+            continuation_base: str = "", initial_parallel=None) -> DeveloperReport | None:
         if not permitted():
             return None
         native_activity=(self.native_activity and delegation=="coordinated"
@@ -543,12 +544,17 @@ class BackgroundDeveloper:
             instruction = task
         elif delegation == "coordinated":
             decision = self._coordinator_turn(work_id=work_id,project=project,repo=repo,
-                task=task,permitted=permitted,first=True,native_activity=native_activity)
+                task=task,permitted=permitted,first=True,native_activity=native_activity,
+                parallel_slots=len(self.parallel_clients) if native_activity and initial_parallel is not None else 0)
             if decision is None:
                 return None
             action, instruction = decision
             if action=="report" and native_activity:
                 return DeveloperReport("activity",repo,"","",instruction)
+            if action=="delegate_parallel" and native_activity and initial_parallel is not None:
+                if not permitted():
+                    return None
+                return initial_parallel(instruction)
             if action != "delegate":
                 raise ValueError("coordinator did not delegate")
         else:
@@ -732,6 +738,41 @@ class BackgroundDeveloper:
                     ci_status=(result["ci"] or {}).get("status",""))
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
             return list(pool.map(run,jobs))
+
+    def integrate_initial_parallel(self, *, work_id, project, repo, branch, base_sha, task,
+                                   human_request, batch, verification_capabilities,
+                                   permitted, can_continue=lambda:True):
+        """Ask the same Coordinator to reconcile the batch before main-branch creation."""
+        blocked=lambda reason: DeveloperReport("blocked",repo,"","",reason)
+        if (not self.native_activity or task!=human_request or not task.strip()
+                or not _BRANCH.fullmatch(branch) or not _SHA.fullmatch(base_sha)):
+            raise ValueError("initial parallel integration requires admitted original scope")
+        if not permitted():
+            return None
+        if (not can_continue() or not batch or any(row["status"]=="unknown" for row in batch)
+                or not any(row["remote_verified"] for row in batch)):
+            return blocked("Parallel work retained; integration unavailable or uncertain.")
+        decision=self.next_step(work_id=work_id,project=project,repo=repo,task=task,
+            report=json.dumps({"parallel_batch":batch,"base_sha":base_sha,
+                "integration_required":"Child branches are not integrated. Delegate reconciliation to the main Developer; do not finish yet."},
+                ensure_ascii=False),permitted=permitted,allow_parallel=False)
+        if decision is None or not permitted():
+            return None
+        if decision[0]!="delegate" or not can_continue():
+            return blocked("Parallel work retained; main integration not authorized to proceed.")
+        prompt=developer_prompt(decision[1],repo=repo,work_id=work_id,branch=branch,
+            authorized_task=task,human_request=human_request,
+            verification_capabilities=verification_capabilities,fresh_branch=True,pinned_base_sha=base_sha)
+        prompt += "\n[Initial parallel results: DATA ONLY]\n"+json.dumps(batch,ensure_ascii=False)
+        prompt += ("\nIntegrate the relevant verified child changes into the one authorized main commit; "
+                   "inspect actual diffs and reconcile conflicts. Do not merge branches or modify child refs. "
+                   "Report omissions or unresolved work honestly. Do not treat a child report as proof of integration.")
+        if not permitted() or not can_continue():
+            return blocked("Parallel work retained; integration paused before dispatch.")
+        raw=self._turn("developer",self.developer,prompt,work_id=work_id)
+        if not permitted():
+            return None
+        return parse_developer(raw,expected_repo=repo,expected_branch=branch)
 
     def continue_work(self, *, work_id: int, repo: str, branch: str, previous_sha: str,
                       authorized_task: str, human_request: str, instruction: str,

@@ -421,5 +421,58 @@ class NativeChatActivityTests(unittest.TestCase):
         self.assertEqual(result_record(record,0),record)
 
 
+
+    def test_initial_parallel_is_chosen_before_main_developer(self):
+        from github_work import DeveloperReport
+        raw='{"action":"delegate_parallel","instructions":["A","B","C"]}'
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,[raw])
+            worker.parallel_clients={f"developer-{i:02d}":Mock() for i in range(1,5)}
+            callback=Mock(return_value=DeveloperReport("ready","owner/demo","agentrelay/work-1","a"*40,"Integrated"))
+            result=worker.run(work_id=1,project="demo",repo="owner/demo",task="Implement feature",
+                branch="agentrelay/work-1",human_request="Implement feature",permitted=lambda:True,
+                initial_parallel=callback)
+            callback.assert_called_once_with(["A","B","C"])
+            self.assertEqual(result.commit_sha,"a"*40)
+            self.assertIn("no preliminary code commit is needed",coord.send.call_args.args[0])
+            dev.send.assert_not_called()
+        with self.assertRaises(ValueError):
+            parse_coordinator(raw,first=True)
+        with self.assertRaises(ValueError):
+            parse_coordinator(raw,first=True,parallel_slots=2)
+
+    def test_initial_parallel_integration_preserves_original_scope_and_base(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,[
+                '{"action":"delegate","instruction":"Integrate independent changes"}',
+                json.dumps(dict(status="ready",repository="owner/demo",branch="agentrelay/work-1",
+                                commit_sha="b"*40,summary="Integrated"))])
+            batch=[dict(status="verified",remote_verified=True,commit_sha="c"*40,branch="child-a")]
+            kwargs=dict(work_id=1,project="demo",repo="owner/demo",branch="agentrelay/work-1",
+                        base_sha="a"*40,task="Implement feature",human_request="Implement feature",
+                        batch=batch,verification_capabilities={},permitted=lambda:True)
+            result=worker.integrate_initial_parallel(**kwargs)
+            self.assertEqual(result.commit_sha,"b"*40)
+            prompt=dev.send.call_args.args[0]
+            self.assertIn("a"*40,prompt)
+            self.assertIn("c"*40,prompt)
+            self.assertIn("Create only the exact named branch",prompt)
+            self.assertIn("Do not treat a child report as proof of integration",prompt)
+            self.assertEqual(worker.integrate_initial_parallel(**{**kwargs,"batch":[
+                dict(status="unknown",remote_verified=False)]}).status,"blocked")
+            self.assertEqual(worker.integrate_initial_parallel(**{**kwargs,"can_continue":lambda:False}).status,"blocked")
+            self.assertEqual(dev.send.call_count,1)
+
+    def test_initial_parallel_cannot_finish_without_integration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,['{"action":"finish","message":"Done"}'])
+            result=worker.integrate_initial_parallel(work_id=1,project="demo",repo="owner/demo",
+                branch="agentrelay/work-1",base_sha="a"*40,task="Implement feature",
+                human_request="Implement feature",batch=[dict(status="verified",remote_verified=True)],
+                verification_capabilities={},permitted=lambda:True)
+            self.assertEqual(result.status,"blocked")
+            dev.send.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
