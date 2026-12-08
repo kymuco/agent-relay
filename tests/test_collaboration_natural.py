@@ -396,3 +396,25 @@ class NaturalTests(unittest.TestCase):
         self.assertIsNone(factory_attention(host,REPO,now=now+1000))
         self.store.failure(REPO,now+3)
         self.assertIsNone(factory_attention(host,REPO,now=now+3))
+
+
+    def test_idle_attention_claim_persists_and_never_replays_after_uncertainty(self):
+        from datetime import datetime,timezone
+        now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.store.mention_login="kymuco"
+        self.git.comments=[message(1,10,"@kymuco Review",updated=LATER)]
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(now)
+        event,=self.store.pending_idle_attention(REPO,now=now)
+        self.assertTrue(self.store.claim_idle_attention(event,now=now))
+        self.assertFalse(self.store.claim_idle_attention(event,now=now))
+        self.store.settle_idle_attention(event,returned=False)
+        reopened=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+        reopened.mention_login="kymuco"
+        self.assertEqual(reopened.pending_idle_attention(REPO,now=now),[])
+        self.assertFalse(reopened.claim_idle_attention(event,now=now))
+        self.assertEqual(reopened.pending_idle_attention(REPO,now=now+1000),[])
