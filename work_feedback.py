@@ -86,7 +86,7 @@ def result_record(data: Mapping[str, Any], pending: int) -> dict[str, Any]:
     parallel=data.get("parallel_results")
     if isinstance(parallel,list):
         rows=[]
-        for item in parallel[-16:]:
+        for item in parallel:
             if not isinstance(item,dict):
                 continue
             lane=item.get("lane")
