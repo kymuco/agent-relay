@@ -287,3 +287,80 @@ class NaturalTests(unittest.TestCase):
         self.assertEqual(self.store.factory_mentions(REPO),[])
         self.store.mention_login=None
         self.assertEqual(self.store.factory_mentions(REPO),[])
+
+    def test_inline_review_observation_and_legacy_isolation(self):
+        from types import SimpleNamespace
+        from collaboration_natural import factory_awareness
+        self.store.review_repositories=frozenset({REPO})
+        self.store.mention_login="kymuco"
+        review=dict(id=11,pull_request_url=f"{API}/repos/{REPO}/pulls/2",
+                    url=f"{API}/repos/{REPO}/pulls/comments/11",path="runtime.py",
+                    commit_id="a"*40,original_commit_id="b"*40,line=42,
+                    original_line=39,side="RIGHT",body="@kymuco: check recovery",
+                    user={"id":2},created_at=STAMP,updated_at=LATER)
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            if path.startswith(f"/repos/{REPO}/pulls/comments?"):
+                return [deepcopy(review)],""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.assertEqual(self.scan(100),5)
+        self.assertEqual(self.scan(101),0)
+        # The review and an ordinary comment deliberately share a numeric ID.
+        self.assertEqual([x["text"] for x in self.comments(2)],["Looks good"])
+        self.assertFalse(any(x["object_kind"]=="review_comment"
+                             for x in self.store.context(REPO,2)["observations"]))
+        host=SimpleNamespace(natural_collaboration=self.store)
+        view=factory_awareness(host,REPO)
+        item,=view["inline_review_observations"]
+        self.assertEqual((item["remote_id"],item["number"],item["actor"]),(11,2,"silverwolf"))
+        self.assertEqual((item["path"],item["line"],item["original_line"]),("runtime.py",42,39))
+        self.assertEqual(item["commit_sha"],"a"*40)
+        self.assertEqual(item["original_commit_sha"],"b"*40)
+        self.assertEqual(item["authority"],"none")
+        self.assertFalse(item["current_anchor_verified"])
+        self.assertFalse(item["dispatch_allowed"])
+        note,=view["direct_mentions"]
+        self.assertEqual((note["object_kind"],note["remote_id"],note["path"]),
+                         ("review_comment",11,"runtime.py"))
+        self.assertNotIn("inline_review_observations",factory_awareness(host,REPO,include_mentions=False))
+        self.store=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+        self.assertEqual(self.store.factory_reviews(REPO),[])
+        self.store.review_repositories=frozenset({REPO})
+        self.assertEqual(self.store.factory_reviews(REPO),[item])
+
+    def test_inline_review_identity_and_ambiguity_fail_closed(self):
+        self.store.review_repositories=frozenset({REPO})
+        review=dict(id=88,pull_request_url=f"{API}/repos/{REPO}/pulls/2",
+                    url=f"{API}/repos/{REPO}/pulls/comments/88",path="runtime.py",
+                    commit_id="a"*40,original_commit_id="b"*40,line=None,
+                    original_line=39,side="LEFT",body="Outdated comment",
+                    user={"id":2},created_at=STAMP,updated_at=STAMP)
+        def request(path):
+            if path.startswith(f"/repos/{REPO}/pulls/comments?"):
+                return [deepcopy(review)],""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(100)
+        item,=self.store.factory_reviews(REPO)
+        self.assertIsNone(item["line"])
+        self.assertFalse(item["current_anchor_verified"])
+        review["body"]="Conflicting same timestamp"
+        self.scan(101)
+        item,=self.store.factory_reviews(REPO)
+        self.assertEqual(item["body_state"],"ambiguous_revision")
+        self.assertNotIn("text_excerpt",item)
+        self.assertNotIn("path",item)
+        review["pull_request_url"]=f"{API}/repos/{OTHER}/pulls/2"
+        with self.assertRaisesRegex(ProtocolError,"natural_review_route"):
+            self.scan(102)
+        review["pull_request_url"]=f"{API}/repos/{REPO}/pulls/1"
+        with self.assertRaisesRegex(ProtocolError,"natural_review_route"):
+            self.scan(103)
+        review["pull_request_url"]=f"{API}/repos/{REPO}/pulls/2"
+        review["commit_id"]="not-a-commit"
+        with self.assertRaisesRegex(ProtocolError,"natural_review_commit"):
+            self.scan(104)
+        self.store.failure(REPO,105)
+        self.assertEqual(self.store.factory_reviews(REPO),[])

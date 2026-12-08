@@ -112,6 +112,41 @@ def comment(repo,row,target):
                 number=number,**content(row.get("body")))
 
 
+def review_number(repo,row):
+    require(isinstance(row,dict),"natural_review_shape")
+    url=row.get("pull_request_url")
+    prefix=f"{API}/repos/{repo}/pulls/"
+    require(isinstance(url,str) and url.casefold().startswith(prefix.casefold()),
+            "natural_review_route")
+    suffix=url[len(prefix):]
+    require(re.fullmatch(r"[1-9][0-9]{0,18}",suffix) is not None and positive(int(suffix)),
+            "natural_review_route")
+    return int(suffix)
+
+
+def review_comment(repo,row,target):
+    result=common(row)
+    number=review_number(repo,row)
+    require(number==target["number"] and target["surface_kind"]=="pr"
+            and route(row.get("url"),f"{API}/repos/{repo}/pulls/comments/{result['remote_id']}"),
+            "natural_review_route")
+    path=row.get("path")
+    require(isinstance(path,str) and 0<len(path.encode("utf-8"))<=1024
+            and not any(ord(c)<32 or ord(c)==127 for c in path),"natural_review_path")
+    from collaboration_protocol import SHA_RE
+    commit,original=row.get("commit_id"),row.get("original_commit_id")
+    require(matches(commit,SHA_RE) and matches(original,SHA_RE),"natural_review_commit")
+    line,original_line=row.get("line"),row.get("original_line")
+    require(all(v is None or positive(v) for v in (line,original_line)),
+            "natural_review_line")
+    side=row.get("side")
+    require(side is None or side in ("LEFT","RIGHT"),"natural_review_side")
+    return dict(**result,object_kind="review_comment",surface_kind="pr",number=number,
+                path=path,commit_sha=commit,original_commit_sha=original,
+                line=line,original_line=original_line,side=side,
+                **content(row.get("body")))
+
+
 class NaturalStore:
     def __init__(self,path,agent,accounts,repositories):
         require(matches(agent,AGENT_RE) and agent in accounts and
@@ -124,6 +159,7 @@ class NaturalStore:
         self.agent=agent
         self.accounts=dict(accounts)
         self.mention_login=None
+        self.review_repositories=frozenset()
         self.path=Path(path)
         require(not self.path.is_symlink(),"natural_state_path")
         self.path.parent.mkdir(parents=True,exist_ok=True)
@@ -214,7 +250,7 @@ class NaturalStore:
                     r.updated_at,count(*),min(r.body)
                 FROM natural_objects o JOIN natural_revisions r
                 ON r.repo=o.repo AND r.kind=o.kind AND r.remote_id=o.remote_id
-                WHERE o.repo=? AND o.number=? AND r.updated_at=(
+                WHERE o.repo=? AND o.number=? AND o.kind IN ('surface','comment') AND r.updated_at=(
                     SELECT max(x.updated_at) FROM natural_revisions x
                     WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
                 GROUP BY o.kind,o.remote_id
@@ -259,7 +295,8 @@ class NaturalStore:
                 SELECT o.number,max(r.updated_at) AS latest
                 FROM natural_objects o JOIN natural_revisions r
                 ON r.repo=o.repo AND r.kind=o.kind AND r.remote_id=o.remote_id
-                WHERE o.repo=? GROUP BY o.number)
+                WHERE o.repo=? AND (o.kind IN ('surface','comment')
+                    OR (? AND o.kind='review_comment')) GROUP BY o.number)
                 SELECT o.number,o.surface_kind,a.latest,r.updated_at,count(*),min(r.body)
                 FROM natural_objects o JOIN activity a ON a.number=o.number
                 JOIN natural_revisions r ON r.repo=o.repo AND r.kind=o.kind AND r.remote_id=o.remote_id
@@ -267,7 +304,7 @@ class NaturalStore:
                     SELECT max(x.updated_at) FROM natural_revisions x
                     WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
                 GROUP BY o.number,o.surface_kind,a.latest,r.updated_at
-                ORDER BY a.latest DESC,o.number DESC LIMIT ?""",(repo,repo,limit+1)).fetchall()
+                ORDER BY a.latest DESC,o.number DESC LIMIT ?""",(repo,repo in self.review_repositories,repo,limit+1)).fetchall()
         surfaces=[]
         for number,kind,latest,updated,count,raw in rows[:limit]:
             item=dict(number=number,kind=kind,last_observed_activity=latest,
@@ -314,11 +351,12 @@ class NaturalStore:
                 FROM natural_objects o JOIN natural_revisions r
                 ON r.repo=o.repo AND r.kind=o.kind AND r.remote_id=o.remote_id
                 WHERE o.repo=? AND o.author_id IN ("""+placeholders+""")
+                AND (o.kind IN ('surface','comment') OR (? AND o.kind='review_comment'))
                 AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
                     WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
                 GROUP BY o.kind,o.remote_id,o.number,o.surface_kind,o.author_id,r.updated_at
                 ORDER BY r.updated_at DESC,o.kind,o.remote_id DESC LIMIT 128""",
-                (repo,*peer_ids)).fetchall()
+                (repo,*peer_ids,repo in self.review_repositories and decode(scan[1]).get("review_observed",False))).fetchall()
         pattern=re.compile(r"^ {0,3}@"+re.escape(login)+r"(?=$|[ \t\r\n:,.!?])",re.IGNORECASE)
         results=[]
         for kind,rid,number,skind,aid,updated,count,revision,raw in rows:
@@ -333,9 +371,52 @@ class NaturalStore:
                 sender=peer_ids[aid],sender_account_id=aid,recipient=self.agent,
                 revision_sha256=revision,updated_at=updated,text_excerpt=body[:512],
                 kind="direct_text_mention",authority="none",dispatch_allowed=False))
+            if kind=="review_comment":
+                results[-1].update(path=row["path"],commit_sha=row["commit_sha"],
+                    original_commit_sha=row["original_commit_sha"],line=row["line"],
+                    original_line=row["original_line"],side=row["side"])
             if len(results)==limit:
                 break
         return results
+
+    def factory_reviews(self,repo,*,limit=6):
+        """Bounded review observations, not verified current code or authority."""
+        repo=self.allowed(repo)
+        require(type(limit) is int and 1<=limit<=8,"natural_review_limit")
+        if repo not in self.review_repositories:
+            return []
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            scan=db.execute("SELECT status,detail FROM natural_scans WHERE repo=?",(repo,)).fetchone()
+            if (not scan or scan[0] not in ("partial","observed_window")
+                    or not scan[1] or not decode(scan[1]).get("review_observed")):
+                return []
+            rows=db.execute("""SELECT o.remote_id,o.number,o.author_id,r.updated_at,
+                    count(*),min(r.revision),min(r.body)
+                FROM natural_objects o JOIN natural_revisions r
+                ON r.repo=o.repo AND r.kind=o.kind AND r.remote_id=o.remote_id
+                WHERE o.repo=? AND o.kind='review_comment' AND r.updated_at=(
+                    SELECT max(x.updated_at) FROM natural_revisions x
+                    WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+                GROUP BY o.remote_id,o.number,o.author_id,r.updated_at
+                ORDER BY r.updated_at DESC,o.remote_id DESC LIMIT ?""",(repo,limit)).fetchall()
+        by_id={v:k for k,v in self.accounts.items()}
+        result=[]
+        for rid,number,aid,updated,count,revision,raw in rows:
+            item=dict(number=number,remote_id=rid,author_id=aid,actor=by_id.get(aid),
+                      updated_at=updated,authority="none",dispatch_allowed=False,
+                      current_anchor_verified=False)
+            if count!=1:
+                item["body_state"]="ambiguous_revision"
+            else:
+                row=decode(raw)
+                item.update({key:row[key] for key in ("path","commit_sha","original_commit_sha",
+                    "line","original_line","side","body_state")})
+                item["revision_sha256"]=revision
+                if row["body_state"]=="natural":
+                    item["text_excerpt"]=row["text"][:512]
+            result.append(item)
+        return result
 
     def status(self):
         lines=["Natural collaboration · read-only observation"]
@@ -399,7 +480,13 @@ class NaturalReader:
             require(target["number"] not in targets,"natural_surface_number_conflict")
             targets[target["number"]]=target
         # Resolve comments on older surfaces directly, bounded by read budget.
-        missing=sorted({comment_number(repo,row) for row in comments}-set(targets))
+        review_rows=[]
+        review_full=True
+        review_observed=repo in self.store.review_repositories
+        if review_observed:
+            review_rows,review_full=pages(f"/repos/{repo}/pulls/comments?sort=updated&direction=desc")
+        missing=sorted(({comment_number(repo,row) for row in comments} |
+                        {review_number(repo,row) for row in review_rows})-set(targets))
         for number in missing[:MAX_UNINDEXED]:
             row,_=get(f"{prefix}/{number}")
             target=surface(repo,row)
@@ -407,15 +494,20 @@ class NaturalReader:
             targets[number]=target
         messages=[comment(repo,row,targets[n]) for row in comments
                   if (n:=comment_number(repo,row)) in targets]
-        detail=dict(partial=not surface_full or not comment_full or len(missing)>MAX_UNINDEXED,
+        reviews=[review_comment(repo,row,targets[n]) for row in review_rows
+                 if (n:=review_number(repo,row)) in targets]
+        detail=dict(partial=not surface_full or not comment_full or not review_full or len(missing)>MAX_UNINDEXED,
                     surface_window_exhausted=surface_full,comment_window_exhausted=comment_full,
                     unresolved_routes=max(0,len(missing)-MAX_UNINDEXED),
                     latest_surface_update=max((x["updated_at"] for x in targets.values()),default=None),
                     latest_comment_update=max((x["updated_at"] for x in messages),default=None))
         if mention_login is not None:
             detail["mention_login"]=mention_login
+        if review_observed:
+            detail["review_observed"]=True
+            detail["review_window_exhausted"]=review_full
         require(permitted(),"natural_stopped")
-        return admit(lambda:self.store.record(repo,meta["id"],[*targets.values(),*messages],detail,now))
+        return admit(lambda:self.store.record(repo,meta["id"],[*targets.values(),*messages,*reviews],detail,now))
 
 
 def factory_awareness(host,repository,*,include_mentions=True):
@@ -427,6 +519,8 @@ def factory_awareness(host,repository,*,include_mentions=True):
         snapshot=store.factory_surfaces(repository)
         if include_mentions and store.mention_login is not None:
             snapshot["direct_mentions"]=store.factory_mentions(repository)
+        if include_mentions and repository.casefold() in store.review_repositories:
+            snapshot["inline_review_observations"]=store.factory_reviews(repository)
         return snapshot
     except (OSError,sqlite3.Error,ProtocolError):
         # An optional observation failure cannot block existing factory work.

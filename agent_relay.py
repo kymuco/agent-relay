@@ -224,6 +224,7 @@ class Config:
     collaboration_github_logins: str = ''
     collaboration_natural_repositories: tuple[str,...] = ()
     collaboration_factory_contextual: bool = False
+    collaboration_factory_review_observe: bool = False
     collaboration_natural_dialogue: bool = False
     collaboration_project_initiative: bool = False
     collaboration_dynamic_negotiation: bool = False
@@ -273,6 +274,9 @@ class Config:
         if os.getenv('AGENTRELAY_ENV_FILE') and not env_file.is_file():
             raise ValueError('Selected AGENTRELAY_ENV_FILE does not exist')
         load_dotenv(env_file)
+        factory_review=os.getenv('COLLABORATION_FACTORY_REVIEW_OBSERVE','off').strip().lower()
+        if factory_review not in ('on','off'):
+            raise ValueError('COLLABORATION_FACTORY_REVIEW_OBSERVE must be on or off')
         factory_contextual=os.getenv('COLLABORATION_FACTORY_CONTEXTUAL_ACK','off').strip().lower()
         if factory_contextual not in ('on','off'):
             raise ValueError('COLLABORATION_FACTORY_CONTEXTUAL_ACK must be on or off')
@@ -460,6 +464,7 @@ class Config:
             collaboration_github_logins=os.getenv('COLLABORATION_GITHUB_LOGINS','').strip(),
             collaboration_natural_repositories=tuple(x.strip() for x in os.getenv('COLLABORATION_NATURAL_REPOSITORIES','').split(',') if x.strip()),
             collaboration_factory_contextual=factory_contextual=='on',
+            collaboration_factory_review_observe=factory_review=='on',
             collaboration_natural_dialogue=os.getenv('COLLABORATION_NATURAL_DIALOGUE','off').strip().lower()=='on',
             collaboration_project_initiative=os.getenv('COLLABORATION_PROJECT_INITIATIVE','off').strip().lower()=='on',
             collaboration_dynamic_negotiation=os.getenv('COLLABORATION_DYNAMIC_NEGOTIATION','off').strip().lower()=='on',
@@ -760,6 +765,18 @@ class AgentRelay:
                 client.factory_logins=logins
                 client.factory_mention_repositories=repos
                 self.natural_collaboration.mention_login=logins[config.collaboration_id]
+            if getattr(config,"collaboration_factory_review_observe",False):
+                workers=getattr(self._gateway_runtime,"native_workers",None)
+                if (workers is None or not workers.factory_enabled or self.collaboration is None
+                        or config.collaboration_transport!="github" or self.natural_collaboration is None):
+                    raise ValueError("Factory review observation requires Native Factory GitHub scope")
+                repos=frozenset(repo.casefold() for alias,repo in workers.projects.items()
+                    if workers.allowed(self,alias,repo)
+                    and repo in self.collaboration.repositories
+                    and repo.casefold() in self.natural_collaboration.repositories)
+                if not repos:
+                    raise ValueError("Factory review observation requires an admitted repository")
+                self.natural_collaboration.review_repositories=repos
             if self._gateway_runtime is not None:
                 self._gateway_runtime.recover()
                 from gateway_cognition import GatewayCognition
