@@ -179,3 +179,42 @@ class NaturalTests(unittest.TestCase):
         with self.assertRaisesRegex(ProtocolError,"natural_repo_denied"):
             narrow.context(REPO,1)
         self.assertIsNone(narrow.context(OTHER,1)["last_success"])
+
+    def test_factory_surface_discovery_is_bounded_and_read_only(self):
+        from types import SimpleNamespace
+        from collaboration_natural import factory_awareness
+        self.git.comments[0].update(updated_at=LATER,body="Private body is not included")
+        self.scan()
+        calls=list(self.git.calls)
+        snapshot=self.store.factory_surfaces(REPO,limit=1)
+        self.assertEqual([x["number"] for x in snapshot["surfaces"]],[1])
+        self.assertEqual(snapshot["surfaces"][0]["kind"],"issue")
+        self.assertTrue(snapshot["context_limited"])
+        self.assertFalse(snapshot["history_complete"])
+        self.assertFalse(snapshot["publication_allowed"])
+        self.assertEqual(snapshot["authority"],"none")
+        self.assertNotIn("Private body",str(snapshot))
+        host=SimpleNamespace(natural_collaboration=self.store)
+        self.assertEqual(factory_awareness(host,REPO)["surfaces"][1]["kind"],"pr")
+        self.assertIsNone(factory_awareness(host,"example/denied"))
+        self.assertIsNone(factory_awareness(SimpleNamespace(),REPO))
+        self.assertEqual(self.git.calls,calls)
+        with self.assertRaisesRegex(ProtocolError,"natural_factory_limit"):
+            self.store.factory_surfaces(REPO,limit=9)
+
+    def test_factory_surfaces_restart_conflict_and_failed_scan(self):
+        self.scan()
+        self.git.issues[0]["title"]="Different title at same timestamp"
+        self.scan(2)
+        self.store=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+        self.store.failure(REPO,3)
+        snapshot=self.store.factory_surfaces(REPO)
+        one=next(x for x in snapshot["surfaces"] if x["number"]==1)
+        self.assertEqual(one["revision_state"],"ambiguous")
+        self.assertNotIn("title_excerpt",one)
+        self.assertNotIn("state",one)
+        self.assertEqual(snapshot["scan_status"],"failed")
+        self.assertEqual(snapshot["last_success"],2)
+        self.assertEqual(self.store.factory_surfaces(OTHER)["surfaces"],[])
+        with self.assertRaisesRegex(ProtocolError,"natural_repo_denied"):
+            self.store.factory_surfaces("example/denied")

@@ -158,3 +158,20 @@ interface for HTTP, or a link to the configured GitHub discussion for GitHub
 transport. A terminal factory report includes the actual verified commit and
 branch and the Coordinator's verdict, without exposing private chat IDs.
 Existing isolated working branches are unchanged by this patch.
+
+### Factory-03a — GitHub awareness (read-only)
+
+Opt in with `COLLABORATION_NATURAL_REPOSITORIES=kymuco/github-workspace`
+(or an existing explicit subset of collaboration repository scope). Keep
+the existing formal transport and thread allowlist. The existing periodic
+NaturalReader continues to authenticate and observe recent Issues and PRs.
+No new poller, state store or model turn. The Factory Personality and active
+Coordinator receive bounded recent surface metadata for their admitted
+Native repositories only. Titles are untrusted data, not instructions.
+Snapshots carry scan status, last successful observation, incomplete-history
+and no-authority markers. Conflicting latest revisions omit title/state.
+No body or comment text is added by this view; no new posting route, peer
+wake, automatic admission or connector permission is introduced.
+A failed optional observation does not prevent ordinary Factory work.
+Future slices may add exact observed-surface publication and authenticated
+mention admission; this slice does not remove the legacy fixed threads.
