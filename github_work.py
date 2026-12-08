@@ -282,6 +282,8 @@ def developer_prompt(instruction: str, *, repo: str, work_id: int,
            "if actual source changes are necessary. Never use the activity result to hide a code mutation, "
            "incomplete code task or unconfirmed side effect. Keep human-facing GitHub messages natural. "
            if native_activity else "")
+        + ("The remaining instructions apply ONLY if source changes are necessary or that code task is blocked. "
+           if native_activity else "")
         + "Use your GitHub connector to inspect it and, if available and authorized "
         "by your tool approval policies, "
         + ("continue EXACTLY this existing isolated work branch: " if continuation_base else "create EXACTLY this isolated work branch: ")
@@ -433,9 +435,12 @@ class BackgroundDeveloper:
         conversation = self.registry.get(lane)
         if conversation:
             params["conversation"] = conversation
-        if lane == "developer" or lane.startswith("developer-") or (
-                lane=="coordinator" and self.native_activity):
+        if lane == "developer" or lane.startswith("developer-"):
             prompt = self.account_instruction + prompt
+        elif lane=="coordinator" and self.native_activity:
+            prompt = self.account_instruction.replace(
+                "return the requested blocked JSON without repository changes",
+                "report the identity blocker using the permitted decision format without repository changes") + prompt
         result = self.send(prompt, purpose=f"work#{work_id}.{lane}", client=client, **params)
         returned_id = response_conversation_id(result)
         if not conversation:
@@ -523,6 +528,7 @@ class BackgroundDeveloper:
         if not permitted():
             return None
         native_activity=(self.native_activity and delegation=="coordinated"
+                         and bool(human_request.strip()) and human_request==task
                          and not (previous_sha or fresh_branch or pinned_base_sha or continuation_base))
         if delegation == "direct":
             if not branch or not human_request.strip():
