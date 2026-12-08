@@ -377,3 +377,25 @@ and acknowledgement, not an atomic reservation of every other Host activity.
 Active Coordinator attention has a separate cursor; cross-lane consumption
 is not yet unified. Automatic peer replies and new task authority are separate
 future work.
+
+
+### Factory-05c — Coordinator-owned idle attention and native response
+
+Supersedes the Personality dispatch in 05b. Idle attention uses the existing
+persistent Coordinator client, registry and lane lock, with the same native
+transport identity checks as work turns. Personality is not called or locked;
+no fabricated owner request, WorkState task or action parser. If Coordinator
+is busy, leave the event unclaimed for a later poll. If a human starts work
+during an idle turn, generation/idle checks reject stale returns; in-flight
+connector actions cannot be revoked and a claimed event is not replayed.
+
+`FACTORY_IDLE_ATTENTION_ACK=on` continues to permit private reflection.
+Optional `FACTORY_IDLE_NATIVE_RESPONSE_ACK=on` also permits the Coordinator
+to use its native GitHub connector to inspect/review the admitted repository
+and, if useful, leave one ordinary reply/comment on the exact observed thread.
+No new issues, PRs, commits, formal reviews, delegation or other mutations in
+this idle lane. This is a standing operator acknowledgement, not authority
+from the peer text. Connector permissions remain outside Host enforcement;
+the prompt is not an ACL. Returned text stays in Coordinator and is not a
+verified external effect or a Telegram message. Automatic work admission and
+independent verification of responses remain separate stages.
