@@ -283,3 +283,21 @@ without blind replay. No additional automatic wake or restart resume.
 All native reports remain reported_only, including when mixed with verified
 code. Mixed results need review until independent effect verification
 exists. Existing connector permission boundary remains unchanged.
+
+
+### Factory-04d/e — Flexible activity and developer capacity
+
+The four-turn and eight-report execution limits from 04c are removed. A repeated
+summary does not imply a repeated external action and no longer stops cognition.
+Distinct reports are retained in WorkState; the continuation prompt carries a
+recent eight-report context window without recursively encoding prior prompts.
+Cancellation, pending owner amendments and failed checkpoints still stop new
+turns. No automatic replay of ambiguous connector effects is introduced.
+
+`FACTORY_MAX_PARALLEL_DEVELOPERS=8` (default for Factory) selects the capacity
+of the existing persistent worker lanes; allowed values are 0 through 8.
+Coordinator chooses the number of independent tasks within that capacity after
+an integration commit is verified. Client objects are prepared locally but
+chats are opened lazily on real work. Lowering capacity does not delete saved
+chat identities. The main Developer is separate. Initial parallel dispatch and
+streaming scheduling are subsequent work; no new provider or account is added.

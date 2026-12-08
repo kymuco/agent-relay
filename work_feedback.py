@@ -74,7 +74,7 @@ def result_record(data: Mapping[str, Any], pending: int) -> dict[str, Any]:
     activities=data.get("native_activity_reports")
     if isinstance(activities,list):
         reports=[]
-        for item in activities[:8]:
+        for item in activities:
             if not isinstance(item,dict):
                 continue
             summary=_text(item.get("summary"),2300)

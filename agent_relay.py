@@ -4246,12 +4246,13 @@ class AgentRelay:
             def record_activity(summary,evidence):
                 if not permitted():
                     return False
-                if (not native_lifecycle or type(summary) is not str or not summary.strip()
-                        or len(native_activity_reports)>=8 or any(
-                            item["summary"]==summary.strip() for item in native_activity_reports)):
+                if not native_lifecycle or type(summary) is not str or not summary.strip():
                     return False
-                native_activity_reports.append({"summary":summary.strip()[:2300],
-                                               "verification":"reported_only"})
+                # Repeated prose is not proof of a repeated external action.
+                # Keep distinct summaries, but do not terminate cognition.
+                summary=summary.strip()[:2300]
+                if not any(item["summary"]==summary for item in native_activity_reports):
+                    native_activity_reports.append({"summary":summary,"verification":"reported_only"})
                 return self.work.checkpoint_result(work_id,{**evidence(),
                     "native_activity_reports":native_activity_reports})
             seen_trees = set()
@@ -4387,9 +4388,10 @@ class AgentRelay:
                         break
                     stage='feedback native activity'
                     decision=background.next_step(work_id=work_id,project=project,repo=repo,
-                        task=original_task,report=json.dumps(activity_evidence(),ensure_ascii=False),
+                        task=original_task,report=json.dumps({**activity_evidence(),
+                            "native_activity_reports":native_activity_reports[-8:]},ensure_ascii=False),
                         permitted=permitted,allow_parallel=False,
-                        can_wait=lambda:not self.work.pending_snapshot() and len(native_activity_reports)<8,
+                        can_wait=lambda:not self.work.pending_snapshot(),
                         on_activity=lambda summary:record_activity(summary,activity_evidence))
                     if decision is None or not permitted():
                         return
@@ -4397,13 +4399,14 @@ class AgentRelay:
                     if action!="delegate":
                         factory_message=instruction
                         break
-                    if self.work.pending_snapshot() or len(native_activity_reports)>=8:
+                    if self.work.pending_snapshot():
                         factory_message="Native activity reports retained; additional work requires review."
                         break
                     stage='feedback native activity developer'
                     candidate=background.activity_followup(work_id=work_id,repo=repo,branch=branch,
                         task=original_task,human_request=human_request,instruction=instruction,
-                        observed=activity_evidence(),verification_capabilities=caps,permitted=permitted)
+                        observed={**activity_evidence(),"native_activity_reports":native_activity_reports[-8:]},
+                        verification_capabilities=caps,permitted=permitted)
                     if candidate is None or not permitted():
                         return
                     report=candidate
@@ -4663,10 +4666,11 @@ class AgentRelay:
                     if not save_feedback('evaluating'):
                         return
                     decision = background.next_step(work_id=work_id, project=project, repo=repo,
-                        task=original_task, report=json.dumps(current_evidence(),ensure_ascii=False),
+                        task=original_task, report=json.dumps({**current_evidence(),
+                            **({"native_activity_reports":native_activity_reports[-8:]}
+                               if native_activity_reports else {})},ensure_ascii=False),
                         permitted=permitted,allow_parallel=not issue,on_wait=factory_wait,
-                        can_wait=lambda:not self.work.pending_snapshot() and (
-                            not native_lifecycle or len(native_activity_reports)<8),
+                        can_wait=lambda:not self.work.pending_snapshot(),
                         **({"on_activity":lambda summary:record_activity(summary,current_evidence)}
                            if native_lifecycle and not issue else {}))
                     if decision is None or not permitted():

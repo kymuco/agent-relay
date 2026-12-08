@@ -159,3 +159,14 @@ class BootstrapTests(TestCase):
             self.assertTrue(runtime.bridge.agency_enabled)
             default=factory_from_env(self.env,self.config)(self.host)
             self.assertFalse(default.bridge.agency_enabled)
+
+
+class FactoryParallelPoolTests(unittest.TestCase):
+    def test_parallel_capacity_and_names(self):
+        from gateway_bootstrap import factory_parallel_lanes
+        self.assertEqual(factory_parallel_lanes("0"),())
+        self.assertEqual(factory_parallel_lanes("1"),("developer-01",))
+        self.assertEqual(factory_parallel_lanes("8"),tuple(f"developer-{i:02d}" for i in range(1,9)))
+        for raw in ("9","-1","1.0","",True,None,"08"):
+            with self.assertRaisesRegex(ValueError,"factory_parallel_workers_invalid"):
+                factory_parallel_lanes(raw)

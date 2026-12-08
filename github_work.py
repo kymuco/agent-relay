@@ -236,6 +236,7 @@ def coordinator_prompt(task: str, *, repo: str, project: str,
         ('A native activity report is also a valid decision on this turn. ' if native_activity and not first else "") +
         (f'If independent subtasks would benefit from parallel work, you may instead return '
          f'{{"action":"delegate_parallel","instructions":["task A","task B"]}} with 2 to {parallel_slots} distinct tasks. '
+         'Choose the number of Developers based on independent work and dependencies, not a fixed team size. '
          'They run on separate branches from the current verified working commit. Their results are not integrated. '
          'After they return, delegate integration or further work to the main Developer before finishing. '
          if not first and continuous and parallel_slots>=2 else "") +
@@ -611,10 +612,11 @@ class BackgroundDeveloper:
                   can_wait=lambda: True, on_activity=None) -> tuple[str, str | list[str]] | None:
         """Resume the same Coordinator; checkpoint native reports before another turn."""
         native_activity=self.native_activity and on_activity is not None
-        reported=[]
+        recent_reports=[]
+        prior_evidence=report
         while permitted():
             if native_activity and not can_wait():
-                return "wait","Native activity paused for human clarification or report limit."
+                return "wait","Native activity paused for human clarification."
             decision=self._coordinator_turn(work_id=work_id,project=project,repo=repo,task=task,
                 permitted=permitted,first=False,report=report,continuous=True,
                 parallel_slots=len(self.parallel_clients) if allow_parallel else 0,
@@ -623,14 +625,16 @@ class BackgroundDeveloper:
                 summary=decision[1]
                 if not native_activity or not permitted():
                     return None
-                if summary in reported or not on_activity(summary):
-                    return ("wait","Native activity repeated or report budget exhausted; no automatic replay.")
-                reported.append(summary)
-                if len(reported)>=4 or not can_wait():
-                    return ("wait","Native activity checkpointed; review needed before more work.")
-                report=json.dumps({"prior_evidence":report,
-                    "latest_native_activity":{"summary":summary,"verification":"reported_only"}},
-                    ensure_ascii=False)
+                if not on_activity(summary):
+                    return ("wait","Native activity checkpoint unavailable; no automatic replay.")
+                recent_reports.append({"summary":summary,"verification":"reported_only"})
+                recent_reports=recent_reports[-8:]
+                if not can_wait():
+                    return ("wait","Native activity checkpointed; human clarification pending.")
+                # Do not recursively JSON-encode the preceding prompt. Recent
+                # reports are context, not a limit on the number of work turns.
+                report=json.dumps({"prior_evidence":prior_evidence,
+                    "recent_native_activity":recent_reports},ensure_ascii=False)
                 continue
             if decision is None or decision[0]!="wait_peer":
                 return decision

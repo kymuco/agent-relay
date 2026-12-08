@@ -51,6 +51,13 @@ def _secret(filename,roots):
         raise ValueError("gateway_credential_unavailable") from None
 
 
+def factory_parallel_lanes(raw):
+    """Resource ceiling; no chats are created until the selected worker turns."""
+    if not isinstance(raw,str) or not re.fullmatch(r"[0-8]",raw.strip()):
+        raise ValueError("factory_parallel_workers_invalid")
+    return tuple(f"developer-{n:02d}" for n in range(1,int(raw)+1))
+
+
 def factory_from_env(env,config):
     mode=env.get("GATEWAY_MODE","off").strip().lower()
     agency_ack=env.get("GATEWAY_AGENCY_ACK","off").strip().lower()
@@ -61,6 +68,9 @@ def factory_from_env(env,config):
         raise ValueError("gateway_personality_ack_invalid")
     native_ack=env.get("GATEWAY_TRUSTED_NATIVE_ACK","off").strip().lower()
     native_raw=env.get("GATEWAY_TRUSTED_NATIVE_PROJECTS","").strip()
+    parallel_lanes=factory_parallel_lanes(env.get("FACTORY_MAX_PARALLEL_DEVELOPERS","8"))
+    if "FACTORY_MAX_PARALLEL_DEVELOPERS" in env and native_ack!="factory":
+        raise ValueError("factory_parallel_workers_require_factory")
     if native_ack not in ("off","on","factory") or (native_ack!="off") != bool(native_raw):
         raise ValueError("gateway_trusted_native_ack_required")
     if native_ack=="factory" and (personality_ack!="on" or getattr(config,"project_natural_control",False)):
@@ -177,8 +187,7 @@ def factory_from_env(env,config):
                 BrowserlessHTTPClient(auth_file=str(developer_path)),
                 registry,native_projects,native_owners,factory_enabled=native_ack=="factory",
                 parallel_clients={lane:BrowserlessHTTPClient(auth_file=str(developer_path))
-                    for lane in sorted({lane for lane in registry.registered() if lane.startswith("developer-")}
-                                       | {"developer-01","developer-02"})}
+                    for lane in parallel_lanes}
                     if native_ack=="factory" else {})
         adapter=GitHubMutationAdapter(token,opener=build_opener(ProxyHandler({}),NoRedirect()))
         ledger=GatewayLedger(host.events,host.control)
