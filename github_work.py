@@ -233,6 +233,7 @@ def coordinator_prompt(task: str, *, repo: str, project: str,
         "authorized local-work task from a trusted human. You are the agent's work "
         "coordinator in a separate ChatGPT conversation, not the Telegram chat. "
         + instruction +
+        ('A native activity report is also a valid decision on this turn. ' if native_activity and not first else "") +
         (f'If independent subtasks would benefit from parallel work, you may instead return '
          f'{{"action":"delegate_parallel","instructions":["task A","task B"]}} with 2 to {parallel_slots} distinct tasks. '
          'They run on separate branches from the current verified working commit. Their results are not integrated. '
@@ -612,6 +613,8 @@ class BackgroundDeveloper:
         native_activity=self.native_activity and on_activity is not None
         reported=[]
         while permitted():
+            if native_activity and not can_wait():
+                return "wait","Native activity paused for human clarification or report limit."
             decision=self._coordinator_turn(work_id=work_id,project=project,repo=repo,task=task,
                 permitted=permitted,first=False,report=report,continuous=True,
                 parallel_slots=len(self.parallel_clients) if allow_parallel else 0,
