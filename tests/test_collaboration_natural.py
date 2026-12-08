@@ -364,3 +364,35 @@ class NaturalTests(unittest.TestCase):
             self.scan(104)
         self.store.failure(REPO,105)
         self.assertEqual(self.store.factory_reviews(REPO),[])
+
+
+    def test_native_attention_cursor_observes_only_new_fresh_mentions(self):
+        from datetime import datetime,timezone
+        from github_work import has_new_attention
+        from collaboration_natural import factory_attention
+        from types import SimpleNamespace
+        now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.store.mention_login="kymuco"
+        self.git.comments=[message(1,10,"@kymuco Old",user=2)]
+        self.git.comments[0].update(updated_at=LATER)
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(now)
+        host=SimpleNamespace(natural_collaboration=self.store)
+        before=factory_attention(host,REPO,now=now)
+        self.assertEqual(len(before["mentions"]),1)
+        self.scan(now+1)
+        self.assertFalse(has_new_attention(before,factory_attention(host,REPO,now=now+1)))
+        self.git.comments.append(message(1,20,"@kymuco New request",user=2))
+        self.git.comments[-1].update(updated_at=LATER)
+        self.scan(now+2)
+        after=factory_attention(host,REPO,now=now+2)
+        self.assertTrue(has_new_attention(before,after))
+        self.assertFalse(has_new_attention(after,after))
+        self.assertFalse(has_new_attention(before,{**after,"repository_id":100}))
+        self.assertIsNone(factory_attention(host,REPO,now=now+1000))
+        self.store.failure(REPO,now+3)
+        self.assertIsNone(factory_attention(host,REPO,now=now+3))
