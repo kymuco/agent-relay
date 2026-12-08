@@ -161,7 +161,7 @@ class BootstrapTests(TestCase):
             self.assertFalse(default.bridge.agency_enabled)
 
 
-class FactoryParallelPoolTests(unittest.TestCase):
+class FactoryParallelPoolTests(TestCase):
     def test_parallel_capacity_and_names(self):
         from gateway_bootstrap import factory_parallel_lanes
         self.assertEqual(factory_parallel_lanes("0"),())
