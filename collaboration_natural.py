@@ -182,6 +182,10 @@ class NaturalStore:
             db.execute("""CREATE TABLE IF NOT EXISTS natural_scans (
                 repo TEXT PRIMARY KEY,attempted_at INTEGER NOT NULL,last_success INTEGER,
                 status TEXT NOT NULL,detail BLOB)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS factory_idle_attention (
+                repo TEXT,repository_id INTEGER,kind TEXT,remote_id INTEGER,revision TEXT,
+                claimed_at INTEGER,state TEXT NOT NULL,
+                PRIMARY KEY(repo,repository_id,kind,remote_id,revision))""")
 
     def connect(self):
         db=sqlite3.connect(self.path,timeout=2)
@@ -393,6 +397,46 @@ class NaturalStore:
             return dict(repository=repo,repository_id=identity_row[0],cursor=cursor,
                         mentions=results,authority="none",dispatch_allowed=False)
         return results
+
+    @staticmethod
+    def idle_attention_key(event):
+        return (event["repository"],event["repository_id"],event["object_kind"],
+                event["remote_id"],event["revision_sha256"])
+
+    def pending_idle_attention(self,repo,*,now):
+        view=self.factory_mentions(repo,limit=8,attention_now=now)
+        if view is None:
+            return []
+        with closing(self.connect()) as db:
+            return [event for event in reversed(view["mentions"]) if not db.execute(
+                """SELECT 1 FROM factory_idle_attention WHERE repo=? AND repository_id=?
+                   AND kind=? AND remote_id=? AND revision=?""",
+                self.idle_attention_key(event)).fetchone()]
+
+    def claim_idle_attention(self,event,*,now):
+        """Reserve one observed revision before dispatch; never replay after uncertainty."""
+        repo=self.allowed(event["repository"])
+        view=self.factory_mentions(repo,limit=8,attention_now=now)
+        if view is None or event not in view["mentions"]:
+            return False
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            scan=db.execute("SELECT status,last_success,detail FROM natural_scans WHERE repo=?",(repo,)).fetchone()
+            identity=db.execute("SELECT remote_id FROM natural_repos WHERE repo=?",(repo,)).fetchone()
+            cursor=db.execute("SELECT coalesce(max(rowid),0) FROM natural_revisions WHERE repo=?",(repo,)).fetchone()[0]
+            if (not scan or scan[0] not in ("partial","observed_window")
+                    or type(scan[1]) is not int or not 0<=now-scan[1]<=900
+                    or not scan[2] or decode(scan[2]).get("mention_login")!=self.mention_login
+                    or identity!=(view["repository_id"],) or cursor!=view["cursor"]):
+                return False
+            return db.execute("""INSERT OR IGNORE INTO factory_idle_attention
+                VALUES (?,?,?,?,?,?,'claimed')""",(*self.idle_attention_key(event),now)).rowcount==1
+
+    def settle_idle_attention(self,event,*,returned):
+        with closing(self.connect()) as db,db:
+            db.execute("""UPDATE factory_idle_attention SET state=? WHERE repo=?
+                AND repository_id=? AND kind=? AND remote_id=? AND revision=? AND state='claimed'""",
+                ("returned" if returned else "unknown",*self.idle_attention_key(event)))
 
     def factory_reviews(self,repo,*,limit=6):
         """Bounded review observations, not verified current code or authority."""
