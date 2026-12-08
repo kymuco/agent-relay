@@ -218,3 +218,21 @@ class NaturalTests(unittest.TestCase):
         self.assertEqual(self.store.factory_surfaces(OTHER)["surfaces"],[])
         with self.assertRaisesRegex(ProtocolError,"natural_repo_denied"):
             self.store.factory_surfaces("example/denied")
+
+    def test_factory_route_candidates_require_recent_native_scope(self):
+        from types import SimpleNamespace
+        from collaboration_natural import factory_route_candidates
+        self.scan(100)
+        workers=SimpleNamespace(factory_enabled=True,projects={"demo":REPO,"other":OTHER},
+                                allowed=lambda host,alias,repo:alias=="demo")
+        host=SimpleNamespace(natural_collaboration=self.store,
+                             _gateway_runtime=SimpleNamespace(native_workers=workers))
+        self.assertEqual(factory_route_candidates(host,now=101),
+                         {REPO+"#1":(99,101),REPO+"#2":(99,102)})
+        self.assertEqual(factory_route_candidates(host,now=1001),{})
+        self.git.issues[0]["state"]="closed"
+        self.git.issues[0]["updated_at"]=LATER
+        self.scan(102)
+        self.assertEqual(factory_route_candidates(host,now=103),{REPO+"#2":(99,102)})
+        self.store.failure(REPO,104)
+        self.assertEqual(factory_route_candidates(host,now=105),{})

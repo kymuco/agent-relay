@@ -137,3 +137,103 @@ class GitHubTransportTests(unittest.TestCase):
         self.a.say("yuki",self.repo,"hello",thread=self.t)
         self.assertEqual(sync_github(self.a,self.ca,permitted=lambda:False),[])
         self.ca.post.assert_not_called()
+
+    def test_contextual_factory_route_roundtrip_and_legacy_denial(self):
+        from collaboration_natural import API
+        target=self.repo+"#99"
+        self.rows[target]=[]
+        for store,client in ((self.a,self.ca),(self.b,self.cb)):
+            store.factory_routes_provider=lambda:{target:(123,456)}
+            client.request=Mock(side_effect=lambda path:(
+                {"id":123,"full_name":self.repo} if path==f"/repos/{self.repo}" else
+                dict(id=456,number=99,url=f"{API}/repos/{self.repo}/issues/99",
+                     repository_url=f"{API}/repos/{self.repo}",title="Contextual",
+                     body="",state="open",user={"id":10},
+                     created_at="2026-12-08T00:00:00Z",updated_at="2026-12-08T00:00:00Z"),""))
+        self.assertIn(target,self.a.factory_context(self.repo)["threads"])
+        with self.assertRaisesRegex(ProtocolError,"thread_denied"):
+            self.a.say("yuki",self.repo,"legacy",thread=target)
+        event=self.a.say("yuki",self.repo,"factory review",thread=target,factory=True)
+        self.assertEqual(self.a.factory_binding(event["event_id"]),(123,456))
+        sync_github(self.a,self.ca)
+        self.assertEqual(self.ca.post.call_args.args,(target,event))
+        self.assertNotIn(target,self.ca.threads)
+        self.assertEqual(sync_github(self.b,self.cb),[event])
+        self.assertEqual(sync_github(self.b,self.cb),[])
+        self.assertEqual(self.b.factory_context(self.repo)["messages"][0]["thread"],target)
+
+    def test_contextual_route_revocation_and_identity_change_do_not_fallback(self):
+        target=self.repo+"#99"
+        self.rows[target]=[]
+        self.a.factory_routes_provider=lambda:{target:(123,456)}
+        event=self.a.say("yuki",self.repo,"factory",thread=target,factory=True)
+        self.ca.request=Mock(return_value=({"id":999,"full_name":self.repo},""))
+        fixed=self.a.say("yuki",self.repo,"fixed",thread=self.t)
+        sync_github(self.a,self.ca)
+        self.assertEqual(self.ca.post.call_args.args,(self.t,fixed))
+        self.a=self.store("ragna","yuki")
+        self.assertEqual(self.a.factory_binding(event["event_id"]),(123,456))
+        self.a.factory_routes_provider=lambda:{target:(123,789)}
+        sync_github(self.a,self.ca)
+        self.assertEqual(self.ca.post.call_count,1)
+        self.assertEqual(self.a.delivery_status()["pending"],1)
+        self.assertEqual(self.a.delivery_status()["reconciliation_required"],0)
+
+    def test_contextual_post_rechecks_surface_and_reconciles_without_retry(self):
+        from collaboration_natural import API
+        target=self.repo+"#99"
+        self.rows[target]=[]
+        self.a.factory_routes_provider=lambda:{target:(123,456)}
+        surface_id=456
+        reads=0
+        def request(path):
+            nonlocal reads
+            if path==f"/repos/{self.repo}":
+                return {"id":123,"full_name":self.repo},""
+            self.assertEqual(path,f"/repos/{self.repo}/issues/99")
+            reads+=1
+            # The target changes between the initial scan and pre-POST GET.
+            return dict(id=surface_id if reads!=2 else 999,number=99,
+                        url=f"{API}/repos/{self.repo}/issues/99",
+                        repository_url=f"{API}/repos/{self.repo}",title="Target",
+                        state="open",user={"id":10},created_at="2026-12-08T00:00:00Z",
+                        updated_at="2026-12-08T00:00:00Z"),""
+        self.ca.request=Mock(side_effect=request)
+        event=self.a.say("yuki",self.repo,"factory",thread=target,factory=True)
+        sync_github(self.a,self.ca)
+        self.ca.post.assert_not_called()
+        self.assertEqual(self.a.delivery_status()["pending"],1)
+        self.assertEqual(self.a.delivery_status()["reconciliation_required"],0)
+
+        def ambiguous(thread,note):
+            self.rows[thread].append(self.comment(note))
+            raise OSError("response lost")
+        self.ca.post.side_effect=ambiguous
+        with self.assertRaises(OSError):
+            sync_github(self.a,self.ca)
+        self.assertEqual(self.a.delivery_status()["reconciliation_required"],1)
+        self.a=self.store("ragna","yuki")
+        self.a.factory_routes_provider=lambda:{target:(123,456)}
+        sync_github(self.a,self.ca)
+        self.assertEqual(self.ca.post.call_count,1)
+        self.assertEqual(self.a.pending(),[])
+        self.assertEqual(self.a.factory_binding(event["event_id"]),(123,456))
+
+    def test_dynamic_thread_ignores_legacy_and_spoofed_events(self):
+        from collaboration_natural import API
+        target=self.repo+"#99"
+        self.a.factory_routes_provider=lambda:{target:(123,456)}
+        self.ca.request=Mock(side_effect=lambda path:(
+            {"id":123,"full_name":self.repo} if path==f"/repos/{self.repo}" else
+            dict(id=456,number=99,url=f"{API}/repos/{self.repo}/issues/99",
+                 repository_url=f"{API}/repos/{self.repo}",title="Target",state="open",
+                 user={"id":10},created_at="2026-12-08T00:00:00Z",
+                 updated_at="2026-12-08T00:00:00Z"),""))
+        legacy=message("yuki","ragna",self.repo,"legacy")
+        spoof=message("yuki","ragna",self.repo,"spoof",factory=True)
+        self.rows[target]=[]
+        self.rows[target].append(self.comment(legacy))
+        self.rows[target].append(self.comment(spoof,author=10))
+        self.assertEqual(sync_github(self.a,self.ca),[])
+        self.assertEqual(self.a.factory_context(self.repo)["messages"],[])
+        self.assertEqual(self.a.recent(),[])

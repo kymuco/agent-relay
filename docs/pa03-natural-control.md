@@ -175,3 +175,21 @@ wake, automatic admission or connector permission is introduced.
 A failed optional observation does not prevent ordinary Factory work.
 Future slices may add exact observed-surface publication and authenticated
 mention admission; this slice does not remove the legacy fixed threads.
+
+### Factory-03b — contextual routes (opt-in)
+
+Set `COLLABORATION_FACTORY_CONTEXTUAL_ACK=on` on each Factory GitHub
+profile that should exchange notes in discovered open Issues/PRs.
+Requires the existing Native Factory and Natural observation configuration.
+Up to four recent candidates across admitted Native repositories are selected
+from the observation cache (successful scan within 900 seconds). Exact
+repository and surface IDs are verified via GET before contextual scanning
+and again before posting. Coordinator chooses from the listed delivery
+threads; ordinary conversation, commitments and shared missions do not gain
+dynamic routes. Legacy fixed routes remain configured and unchanged.
+Contextual outbox events persist the repository/surface ID binding.
+A revoked, closed, unavailable, or changed route is deferred without
+fallback or replay; other successfully scanned routes can continue.
+A route outside the bounded candidate window may remain pending until
+observed again. No auto-wake of idle agents, true mentions, issue creation,
+inline reviews or execution authority are added.

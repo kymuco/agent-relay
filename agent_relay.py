@@ -222,6 +222,7 @@ class Config:
     collaboration_threads: tuple[str,...] = ()
     collaboration_github_accounts: str = ''
     collaboration_natural_repositories: tuple[str,...] = ()
+    collaboration_factory_contextual: bool = False
     collaboration_natural_dialogue: bool = False
     collaboration_project_initiative: bool = False
     collaboration_dynamic_negotiation: bool = False
@@ -271,6 +272,9 @@ class Config:
         if os.getenv('AGENTRELAY_ENV_FILE') and not env_file.is_file():
             raise ValueError('Selected AGENTRELAY_ENV_FILE does not exist')
         load_dotenv(env_file)
+        factory_contextual=os.getenv('COLLABORATION_FACTORY_CONTEXTUAL_ACK','off').strip().lower()
+        if factory_contextual not in ('on','off'):
+            raise ValueError('COLLABORATION_FACTORY_CONTEXTUAL_ACK must be on or off')
         goal_attachment=os.getenv('MISSION_GOAL_ATTACHMENT', 'off').strip().lower()
         if goal_attachment not in ('on','off'):
             raise ValueError('MISSION_GOAL_ATTACHMENT must be on or off')
@@ -453,6 +457,7 @@ class Config:
             collaboration_threads=tuple(x.strip() for x in os.getenv('COLLABORATION_GITHUB_THREADS','').split(',') if x.strip()),
             collaboration_github_accounts=os.getenv('COLLABORATION_GITHUB_ACCOUNTS','').strip(),
             collaboration_natural_repositories=tuple(x.strip() for x in os.getenv('COLLABORATION_NATURAL_REPOSITORIES','').split(',') if x.strip()),
+            collaboration_factory_contextual=factory_contextual=='on',
             collaboration_natural_dialogue=os.getenv('COLLABORATION_NATURAL_DIALOGUE','off').strip().lower()=='on',
             collaboration_project_initiative=os.getenv('COLLABORATION_PROJECT_INITIATIVE','off').strip().lower()=='on',
             collaboration_dynamic_negotiation=os.getenv('COLLABORATION_DYNAMIC_NEGOTIATION','off').strip().lower()=='on',
@@ -725,6 +730,16 @@ class AgentRelay:
                     raise ValueError("invalid Gateway runtime")
                 self._gateway_runtime = runtime
             self._gateway_required_projects = configure_route(self)
+            if getattr(config,"collaboration_factory_contextual",False):
+                workers=getattr(self._gateway_runtime,"native_workers",None)
+                if (workers is None or not workers.factory_enabled or self.collaboration is None
+                        or config.collaboration_transport!="github" or self.natural_collaboration is None
+                        or not any(workers.allowed(self,alias,repo)
+                            and repo.casefold() in self.natural_collaboration.repositories
+                            for alias,repo in workers.projects.items())):
+                    raise ValueError("Contextual Factory routes require explicit Native Factory GitHub observation scope")
+                from collaboration_natural import factory_route_candidates
+                self.collaboration.factory_routes_provider=lambda:factory_route_candidates(self)
             if self._gateway_runtime is not None:
                 self._gateway_runtime.recover()
                 from gateway_cognition import GatewayCognition
