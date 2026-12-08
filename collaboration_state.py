@@ -17,6 +17,7 @@ class CollaborationStore:
         self.peers=frozenset(peers)
         self.repositories=frozenset(repositories)
         self.threads=frozenset(threads)
+        self.factory_routes_provider=None
         if any(not isinstance(t,str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}#[1-9][0-9]{0,9}",t)
                or t.rsplit("#",1)[0] not in self.repositories for t in self.threads):
             raise ProtocolError("thread_policy")
@@ -40,11 +41,34 @@ class CollaborationStore:
             db.execute("CREATE TABLE IF NOT EXISTS commitment_routes (id TEXT PRIMARY KEY, thread TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS github_attempts (event_id TEXT PRIMARY KEY)")
             db.execute("CREATE TABLE IF NOT EXISTS github_receipts (event_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS factory_event_routes (event_id TEXT PRIMARY KEY,repository_id INTEGER NOT NULL,surface_id INTEGER NOT NULL)")
 
     def connect(self):
         db=sqlite3.connect(self.path,timeout=2)
         db.execute("PRAGMA synchronous=FULL")
         return db
+
+    def factory_routes(self):
+        """An opt-in live policy for factory messages only; legacy routes unchanged."""
+        if self.factory_routes_provider is None or not self.threads:
+            return {}
+        candidates=self.factory_routes_provider()
+        if type(candidates) is not dict or len(candidates)>4:
+            raise ProtocolError("factory_route_policy")
+        routes={}
+        for thread,binding in candidates.items():
+            if (not isinstance(thread,str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}#[1-9][0-9]{0,9}",thread)
+                    or thread.rsplit("#",1)[0] not in self.repositories
+                    or type(binding) is not tuple or len(binding)!=2
+                    or any(type(v) is not int or not 0<v<=2**63-1 for v in binding)):
+                raise ProtocolError("factory_route_policy")
+            if thread not in self.threads:
+                routes[thread]=binding
+        return routes
+
+    def factory_binding(self,eid):
+        with closing(self.connect()) as db:
+            return db.execute("SELECT repository_id,surface_id FROM factory_event_routes WHERE event_id=?",(eid,)).fetchone()
 
     @staticmethod
     def current(db,cid):
@@ -70,6 +94,7 @@ class CollaborationStore:
             return "duplicate"
         local,peer=(event["sender"],event["recipient"]) if direction=="out" else (event["recipient"],event["sender"])
         outcome="applied"
+        binding=None
         try:
             if local!=self.agent or peer not in self.peers:
                 raise ProtocolError("peer_denied")
@@ -78,7 +103,12 @@ class CollaborationStore:
             if repo not in self.repositories:
                 raise ProtocolError("repository_denied")
             if self.threads:
-                if thread not in self.threads or thread.rsplit("#",1)[0]!=repo:
+                if thread not in self.threads:
+                    if event["type"]=="factory.message" and isinstance(thread,str):
+                        binding=self.factory_routes().get(thread)
+                    if binding is None:
+                        raise ProtocolError("thread_denied")
+                if thread.rsplit("#",1)[0]!=repo:
                     raise ProtocolError("thread_denied")
                 if current:
                     bound=db.execute("SELECT thread FROM commitment_routes WHERE id=?",(event["commitment_id"],)).fetchone()
@@ -108,6 +138,8 @@ class CollaborationStore:
                    (event["event_id"],body,direction,outcome,int(direction=="in")))
         if thread is not None:
             db.execute("INSERT INTO event_routes VALUES (?,?)",(event["event_id"],thread))
+        if outcome=="applied" and binding is not None:
+            db.execute("INSERT INTO factory_event_routes VALUES (?,?,?)",(event["event_id"],*binding))
         return outcome
 
     def propose(self,peer,repository,sha,goal,criteria,*,thread=None):
@@ -128,7 +160,7 @@ class CollaborationStore:
         """Only factory messages for this configured repo; no implicit grants."""
         if repository not in self.repositories:
             return {}
-        routes=sorted(t for t in self.threads if t.rsplit("#",1)[0]==repository)
+        routes=sorted(t for t in self.threads|self.factory_routes().keys() if t.rsplit("#",1)[0]==repository)
         if self.threads and not routes:
             return {}
         with closing(self.connect()) as db:
@@ -216,7 +248,13 @@ class CollaborationStore:
             # candidate cannot skip an earlier unresolved same-route event.
             row=db.execute("""SELECT e.seq,r.thread FROM events e JOIN event_routes r ON r.event_id=e.event_id
                 WHERE e.event_id=? AND e.direction='out' AND e.outcome='applied' AND e.sent=0""",(eid,)).fetchone()
-            if not row or row[1] not in self.threads:
+            if not row:
+                return False
+            bound=db.execute("SELECT repository_id,surface_id FROM factory_event_routes WHERE event_id=?",(eid,)).fetchone()
+            if bound is not None:
+                if self.factory_routes().get(row[1])!=bound:
+                    return False
+            elif row[1] not in self.threads:
                 return False
             if db.execute("""SELECT 1 FROM events e JOIN event_routes r ON r.event_id=e.event_id
                 WHERE r.thread=? AND e.direction='out' AND e.outcome='applied'
