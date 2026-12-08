@@ -4324,6 +4324,14 @@ class AgentRelay:
                         raise ValueError('Mission base could not be durably pinned')
                     pinned_base_sha = base_sha
                     LOG.info('NA-07.6.2 · base pinned %s @ %s',base_ref,base_sha)
+            def retain_parallel(row,evidence):
+                if not permitted():
+                    return False
+                if not any(item["branch"]==row["branch"] for item in parallel_results):
+                    parallel_results.append(row)
+                return self.work.checkpoint_result(work_id,{**evidence(),
+                    "parallel_results":parallel_results})
+
             def start_initial_parallel(instructions):
                 nonlocal initial_parallel_base,stage
                 from github_work import DeveloperReport
@@ -4346,18 +4354,25 @@ class AgentRelay:
                     return blocked("Initial repository base unavailable or human amendments pending.")
                 initial_parallel_base=base
                 stage="feedback initial parallel developer"
+                def initial_evidence():
+                    return dict(delegation=delegation,developer_status="blocked",repository=repo,
+                        branch="",commit_sha="",remote_verified=False,
+                        developer_summary="Initial parallel branches are not integrated.",
+                        native_activity_reports=native_activity_reports)
                 batch=background.parallel_work(work_id=work_id,repo=repo,branch=branch,
                     base_sha=base,authorized_task=original_task,human_request=human_request,
                     instructions=instructions,workdir=self.work_projects[project],
-                    ci_wait=self.config.work_ci_wait_seconds,permitted=permitted)
+                    ci_wait=self.config.work_ci_wait_seconds,permitted=permitted,
+                    project=project,on_result=lambda row:retain_parallel(row,initial_evidence),
+                    can_schedule=lambda:not self.work.pending_snapshot() and remote_branch_absent(
+                        self.work_projects[project],repo,branch))
                 if not permitted():
                     return None
-                parallel_results.extend(batch)
-                if not self.work.checkpoint_result(work_id,dict(
-                        delegation=delegation,developer_status="blocked",repository=repo,
-                        branch="",commit_sha="",remote_verified=False,
-                        developer_summary="Initial parallel branches are not integrated.",
-                        parallel_results=parallel_results,native_activity_reports=native_activity_reports)):
+                for row in batch:
+                    if not any(item["branch"]==row["branch"] for item in parallel_results):
+                        parallel_results.append(row)
+                if not self.work.checkpoint_result(work_id,{**initial_evidence(),
+                        "parallel_results":parallel_results}):
                     return None
                 stage="feedback initial parallel integration"
                 return background.integrate_initial_parallel(work_id=work_id,project=project,repo=repo,
@@ -4749,11 +4764,16 @@ class AgentRelay:
                             branch=report.branch,base_sha=report.commit_sha,
                             authorized_task=original_task,human_request=human_request,
                             instructions=instruction,workdir=self.work_projects[project],
-                            ci_wait=self.config.work_ci_wait_seconds,permitted=permitted)
+                            ci_wait=self.config.work_ci_wait_seconds,permitted=permitted,
+                            **({"project":project,"on_result":lambda row:retain_parallel(row,current_evidence),
+                                "can_schedule":lambda:not self.work.pending_snapshot() and verify_remote_branch(
+                                    self.work_projects[project],repo,report.branch,report.commit_sha)}
+                               if native_lifecycle else {}))
                         if not permitted():
                             return
-                        parallel_results.extend(batch_observed)
-                        parallel_results=parallel_results[-16:]
+                        for row in batch_observed:
+                            if not any(item["branch"]==row["branch"] for item in parallel_results):
+                                parallel_results.append(row)
                         if not self.work.checkpoint_result(work_id,current_evidence()):
                             return
                         if self.work.pending_snapshot():
