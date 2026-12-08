@@ -319,3 +319,22 @@ batch for review rather than blindly retrying. Lineage proves ancestry, not
 semantic completeness of integration; the ordinary CI and Coordinator review
 remain necessary. Batch execution still waits for the group; streaming scheduling
 and durable in-flight recovery are not included. No new GitHub write adapter.
+
+
+### Factory-04g — Dynamic parallel scheduling (within a pinned group)
+
+For admitted Native Chat Activity, parallel groups deliver completed child
+results to the existing WorkState checkpoint individually before another
+Coordinator scheduling turn. Free lanes may receive independent follow-up
+tasks while other lanes are active. The same persistent chat is reused, with
+a new isolated child branch from the same pinned base. Coordinator chooses
+assign, wait_next or drain; it cannot integrate or finish while workers are
+active. Child outcomes, including older branches, are retained. Only a
+bounded recent result window is supplied in scheduling turns. Unknown worker
+outcomes, checkpoint failure, cancellation, owner amendments or changed
+integration scope prevent new dispatch; outstanding workers drain without
+blind replay. Non-native/legacy parallel batches keep their old behavior.
+No additional provider, write API, or worker count is introduced. A lane is
+free after its existing verification step, not immediately after model text.
+This is in-process scheduling, not restart recovery or cross-base dependency
+execution; integration remains a separate main Developer step after draining.
