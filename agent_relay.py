@@ -221,6 +221,7 @@ class Config:
     collaboration_transport: str = 'github'
     collaboration_threads: tuple[str,...] = ()
     collaboration_github_accounts: str = ''
+    collaboration_github_logins: str = ''
     collaboration_natural_repositories: tuple[str,...] = ()
     collaboration_factory_contextual: bool = False
     collaboration_natural_dialogue: bool = False
@@ -456,6 +457,7 @@ class Config:
             collaboration_transport=os.getenv('COLLABORATION_TRANSPORT','github').strip().lower(),
             collaboration_threads=tuple(x.strip() for x in os.getenv('COLLABORATION_GITHUB_THREADS','').split(',') if x.strip()),
             collaboration_github_accounts=os.getenv('COLLABORATION_GITHUB_ACCOUNTS','').strip(),
+            collaboration_github_logins=os.getenv('COLLABORATION_GITHUB_LOGINS','').strip(),
             collaboration_natural_repositories=tuple(x.strip() for x in os.getenv('COLLABORATION_NATURAL_REPOSITORIES','').split(',') if x.strip()),
             collaboration_factory_contextual=factory_contextual=='on',
             collaboration_natural_dialogue=os.getenv('COLLABORATION_NATURAL_DIALOGUE','off').strip().lower()=='on',
@@ -740,6 +742,24 @@ class AgentRelay:
                     raise ValueError("Contextual Factory routes require explicit Native Factory GitHub observation scope")
                 from collaboration_natural import factory_route_candidates
                 self.collaboration.factory_routes_provider=lambda:factory_route_candidates(self)
+            mention_logins=getattr(config,"collaboration_github_logins","")
+            if mention_logins:
+                workers=getattr(self._gateway_runtime,"native_workers",None)
+                if (workers is None or not workers.factory_enabled or self.collaboration is None
+                        or config.collaboration_transport!="github" or self.natural_collaboration is None):
+                    raise ValueError("Native mentions require Factory GitHub observation")
+                from collaboration_github import parse_logins
+                client=self.collaboration_client
+                logins=parse_logins(mention_logins,client.accounts)
+                repos=frozenset(repo for alias,repo in workers.projects.items()
+                    if workers.allowed(self,alias,repo)
+                    and repo in self.collaboration.repositories
+                    and repo.casefold() in self.natural_collaboration.repositories)
+                if not repos:
+                    raise ValueError("Native mentions require an admitted observation repository")
+                client.factory_logins=logins
+                client.factory_mention_repositories=repos
+                self.natural_collaboration.mention_login=logins[config.collaboration_id]
             if self._gateway_runtime is not None:
                 self._gateway_runtime.recover()
                 from gateway_cognition import GatewayCognition

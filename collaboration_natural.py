@@ -123,6 +123,7 @@ class NaturalStore:
         require(len(self.repositories)==len(repositories),"natural_duplicate_repository")
         self.agent=agent
         self.accounts=dict(accounts)
+        self.mention_login=None
         self.path=Path(path)
         require(not self.path.is_symlink(),"natural_state_path")
         self.path.parent.mkdir(parents=True,exist_ok=True)
@@ -283,6 +284,59 @@ class NaturalStore:
                     context_limited=len(rows)>limit,history_complete=False,
                     authority="none",publication_allowed=False)
 
+    def factory_mentions(self,repo,*,limit=4):
+        """Latest direct textual address observations, not GitHub notifications.
+
+        Reuse durable natural identities/revisions. No event dispatch or work
+        admission. Only a leading @login in an ordinary peer-authored body is
+        recognized; quoted/code/hidden/protocol content is not interpreted.
+        """
+        from collaboration_github import LOGIN_RE
+        repo=self.allowed(repo)
+        require(type(limit) is int and 1<=limit<=8,"natural_mention_limit")
+        login=self.mention_login
+        if not matches(login,LOGIN_RE):
+            return []
+        peer_ids={v:k for k,v in self.accounts.items() if k!=self.agent}
+        if not peer_ids:
+            return []
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            scan=db.execute("SELECT status,detail FROM natural_scans WHERE repo=?",(repo,)).fetchone()
+            identity_row=db.execute("SELECT remote_id FROM natural_repos WHERE repo=?",(repo,)).fetchone()
+            if (not scan or scan[0] not in ("partial","observed_window")
+                    or not scan[1] or decode(scan[1]).get("mention_login")!=login
+                    or not identity_row):
+                return []
+            placeholders=",".join("?" for _ in peer_ids)
+            rows=db.execute("""SELECT o.kind,o.remote_id,o.number,o.surface_kind,o.author_id,
+                    r.updated_at,count(*),min(r.revision),min(r.body)
+                FROM natural_objects o JOIN natural_revisions r
+                ON r.repo=o.repo AND r.kind=o.kind AND r.remote_id=o.remote_id
+                WHERE o.repo=? AND o.author_id IN ("""+placeholders+""")
+                AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
+                    WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+                GROUP BY o.kind,o.remote_id,o.number,o.surface_kind,o.author_id,r.updated_at
+                ORDER BY r.updated_at DESC,o.kind,o.remote_id DESC LIMIT 128""",
+                (repo,*peer_ids)).fetchall()
+        pattern=re.compile(r"^ {0,3}@"+re.escape(login)+r"(?=$|[ \t\r\n:,.!?])",re.IGNORECASE)
+        results=[]
+        for kind,rid,number,skind,aid,updated,count,revision,raw in rows:
+            if count!=1:
+                continue
+            row=decode(raw)
+            body=row.get("text")
+            if row.get("body_state")!="natural" or not isinstance(body,str) or not pattern.match(body):
+                continue
+            results.append(dict(repository=repo,repository_id=identity_row[0],
+                object_kind=kind,remote_id=rid,number=number,surface_kind=skind,
+                sender=peer_ids[aid],sender_account_id=aid,recipient=self.agent,
+                revision_sha256=revision,updated_at=updated,text_excerpt=body[:512],
+                kind="direct_text_mention",authority="none",dispatch_allowed=False))
+            if len(results)==limit:
+                break
+        return results
+
     def status(self):
         lines=["Natural collaboration · read-only observation"]
         with closing(self.connect()) as db:
@@ -328,6 +382,11 @@ class NaturalReader:
         identity,_=get("/user")
         require(isinstance(identity,dict) and identity.get("id")==self.store.accounts[self.store.agent]
                 and positive(identity.get("id")),"natural_identity_mismatch")
+        mention_login=self.store.mention_login
+        if mention_login is not None:
+            require(isinstance(identity.get("login"),str)
+                    and identity["login"].casefold()==mention_login.casefold(),
+                    "natural_mention_identity")
         meta,_=get(f"/repos/{repo}")
         require(isinstance(meta,dict) and positive(meta.get("id")) and
                 route(meta.get("full_name"),repo),"natural_repository_identity")
@@ -353,17 +412,22 @@ class NaturalReader:
                     unresolved_routes=max(0,len(missing)-MAX_UNINDEXED),
                     latest_surface_update=max((x["updated_at"] for x in targets.values()),default=None),
                     latest_comment_update=max((x["updated_at"] for x in messages),default=None))
+        if mention_login is not None:
+            detail["mention_login"]=mention_login
         require(permitted(),"natural_stopped")
         return admit(lambda:self.store.record(repo,meta["id"],[*targets.values(),*messages],detail,now))
 
 
-def factory_awareness(host,repository):
+def factory_awareness(host,repository,*,include_mentions=True):
     """Read only the existing optional observation store, never remote tools."""
     store=getattr(host,"natural_collaboration",None)
     if store is None or repository.casefold() not in store.repositories:
         return None
     try:
-        return store.factory_surfaces(repository)
+        snapshot=store.factory_surfaces(repository)
+        if include_mentions and store.mention_login is not None:
+            snapshot["direct_mentions"]=store.factory_mentions(repository)
+        return snapshot
     except (OSError,sqlite3.Error,ProtocolError):
         # An optional observation failure cannot block existing factory work.
         return dict(repository=repository,scan_status="unavailable",surfaces=[],
@@ -384,7 +448,7 @@ def factory_route_candidates(host, *, now=None):
     for project,repo in workers.projects.items():
         if not workers.allowed(host,project,repo):
             continue
-        view=factory_awareness(host,repo)
+        view=factory_awareness(host,repo,include_mentions=False)
         if (not view or view.get("scan_status") not in ("partial","observed_window")
                 or not positive(view.get("repository_id"))
                 or type(view.get("last_success")) is not int

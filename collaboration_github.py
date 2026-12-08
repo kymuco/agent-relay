@@ -20,9 +20,25 @@ MARKER=re.compile(r"\n\n<!-- agentrelay-v1:([A-Za-z0-9_-]+={0,2}) -->\s*\Z")
 PAGE_SIZE=30
 MAX_PAGES=34
 MAX_RESPONSE_BYTES=8*1024*1024
+LOGIN_RE=re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}")
 
 
-def render(event):
+def parse_logins(raw,accounts):
+    """Explicit actor-to-login map; names alone are not identity evidence."""
+    if not isinstance(raw,str):
+        raise ProtocolError("github_logins")
+    result={}
+    for entry in raw.split(","):
+        agent,sep,login=entry.strip().partition("=")
+        if not sep or agent not in accounts or agent in result or not matches(login,LOGIN_RE):
+            raise ProtocolError("github_logins")
+        result[agent]=login
+    if set(result)!=set(accounts) or len({v.casefold() for v in result.values()})!=len(result):
+        raise ProtocolError("github_logins")
+    return result
+
+
+def render(event,*,mention_login=None):
     validate(event)
     p=event["payload"]
     if event["type"] in ("conversation.message","factory.message"):
@@ -48,7 +64,13 @@ def render(event):
     # Escape HTML, prevent accidental GitHub mentions and preserve Markdown.
     visible=html.escape(visible,quote=False).replace("@","&#64;")
     hidden=base64.urlsafe_b64encode(encode(event)).decode("ascii")
-    return f'**{event["sender"]} → {event["recipient"]}**\n\n{visible}\n\n<!-- agentrelay-v1:{hidden} -->'
+    prefix=""
+    if mention_login is not None:
+        if event["type"]!="factory.message" or not matches(mention_login,LOGIN_RE):
+            raise ProtocolError("github_mention_scope")
+        # The only raw @ is Host-generated, outside the model-controlled prose.
+        prefix="@"+mention_login+" — "
+    return f'**{event["sender"]} → {event["recipient"]}**\n\n{prefix}{visible}\n\n<!-- agentrelay-v1:{hidden} -->'
 
 
 def extract(body):
@@ -97,6 +119,8 @@ class GitHubDiscussion:
             raise ProtocolError("github_threads")
         self.opener=build_opener(NoRedirect())
         self.authenticated=False
+        self.factory_logins={}
+        self.factory_mention_repositories=frozenset()
 
     def request(self,path,body=None):
         req=Request(API+path,data=None if body is None else encode(body),headers={
@@ -157,11 +181,34 @@ class GitHubDiscussion:
             return None
         return event
 
-    def post(self,thread,event):
+    def factory_mention(self,event):
+        """Resolve the configured recipient against its immutable numeric ID."""
+        if (event["type"]!="factory.message" or not self.factory_logins
+                or event["payload"]["repository"] not in self.factory_mention_repositories):
+            return None
+        self.authenticate()
+        login=self.factory_logins.get(event["recipient"])
+        if not matches(login,LOGIN_RE) or event["recipient"]==self.agent:
+            raise ProtocolError("github_mention_recipient")
+        row,_=self.request("/users/"+login)
+        if (not isinstance(row,dict) or type(row.get("id")) is not int
+                or row["id"]!=self.accounts.get(event["recipient"])
+                or not isinstance(row.get("login"),str)
+                or row["login"].casefold()!=login.casefold()):
+            raise ProtocolError("github_mention_identity")
+        return login
+
+    def post(self,thread,event,*,mention_login=None):
         self.authenticate()
         if event["sender"]!=self.agent:
             raise ProtocolError("github_sender")
-        data,_=self.request(self.path(thread),{"body":render(event)})
+        # Even direct callers cannot bypass the identity lookup by supplying
+        # a previously prepared name. A rename/rebind between preflight and
+        # POST fails closed under the existing durable reservation.
+        resolved=self.factory_mention(event)
+        if mention_login is not None and mention_login!=resolved:
+            raise ProtocolError("github_mention_scope")
+        data,_=self.request(self.path(thread),{"body":render(event,mention_login=resolved)})
         if not isinstance(data,dict) or self.event(data)!=event or type(data.get("id")) is not int:
             raise ProtocolError("github_post_unconfirmed")
 
@@ -286,12 +333,21 @@ def sync_github(store,client,*,permitted=lambda:True,before_post=None):
                 verify_factory_route(client,thread,dynamic[thread])
             except (OSError,ValueError):
                 continue
+        mention_login=None
+        if getattr(client,"factory_logins",None):
+            try:
+                mention_login=client.factory_mention(event)
+            except (OSError,ValueError):
+                continue  # no POST was attempted; retain the queued event
         if not permitted():
             break
         if store.claim_github_post(eid):
             if not permitted():
                 break
-            client.post(head["thread"],event)
+            if mention_login is None:
+                client.post(head["thread"],event)
+            else:
+                client.post(head["thread"],event,mention_login=mention_login)
             store.mark_sent(eid)
             break
     return applied

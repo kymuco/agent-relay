@@ -236,3 +236,54 @@ class NaturalTests(unittest.TestCase):
         self.assertEqual(factory_route_candidates(host,now=103),{REPO+"#2":(99,102)})
         self.store.failure(REPO,104)
         self.assertEqual(factory_route_candidates(host,now=105),{})
+
+    def test_native_mentions_observed_only_for_verified_peer_and_latest_revision(self):
+        self.store.mention_login="kymuco"
+        self.git.comments=[
+            message(1,10,"@kymuco: Please review"),
+            message(1,11,"@kymuco: spoof",user=3),
+            message(1,12,"@kymuco: self",user=1),
+            message(1,13,"> @kymuco quoted"),
+            message(1,14,"`@kymuco` example"),
+            message(1,15,"@kymuco-other not addressed"),
+            message(1,16,"@kymuco/team not addressed"),
+            message(1,17,"@kymuco <!-- agentrelay-v1:fake -->"),
+            message(2,18,"@Kymuco review PR"),
+        ]
+        self.git.issues[0]["body"]="@kymuco: Issue discussion"
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(100)
+        notes=self.store.factory_mentions(REPO)
+        self.assertEqual({x["remote_id"] for x in notes},{10,18,101})
+        self.assertTrue(all(x["authority"]=="none" and not x["dispatch_allowed"] for x in notes))
+        self.assertTrue(all(x["sender"]=="silverwolf" and x["sender_account_id"]==2 for x in notes))
+        self.assertTrue(all(x["recipient"]=="ragna" and x["repository_id"]==99 for x in notes))
+        self.assertEqual(self.scan(101),0)
+        self.assertEqual(self.store.factory_mentions(REPO),notes)
+        self.store=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+        self.store.mention_login="kymuco"
+        self.reader=NaturalReader(self.store,request)
+        self.assertEqual(self.store.factory_mentions(REPO),notes)
+        self.git.comments[0].update(body="Address removed",updated_at=LATER)
+        self.scan(102)
+        self.assertEqual({x["remote_id"] for x in self.store.factory_mentions(REPO)},{18,101})
+        self.git.comments[-1]["body"]="@kymuco conflicting version"
+        self.scan(103)
+        self.assertEqual({x["remote_id"] for x in self.store.factory_mentions(REPO)},{101})
+        self.store.failure(REPO,104)
+        self.assertEqual(self.store.factory_mentions(REPO),[])
+
+    def test_native_mentions_require_verified_login_scan(self):
+        self.git.comments[0]["body"]="@kymuco: Review"
+        self.scan()
+        self.store.mention_login="kymuco"
+        self.assertEqual(self.store.factory_mentions(REPO),[])
+        with self.assertRaisesRegex(ProtocolError,"natural_mention_identity"):
+            self.scan(2)
+        self.assertEqual(self.store.factory_mentions(REPO),[])
+        self.store.mention_login=None
+        self.assertEqual(self.store.factory_mentions(REPO),[])

@@ -237,3 +237,69 @@ class GitHubTransportTests(unittest.TestCase):
         self.assertEqual(sync_github(self.a,self.ca),[])
         self.assertEqual(self.a.factory_context(self.repo)["messages"],[])
         self.assertEqual(self.a.recent(),[])
+
+    def test_native_mention_is_host_generated_and_identity_checked(self):
+        from collaboration_github import parse_logins
+        logins=parse_logins("ragna=kymuco,yuki=0xsilverwolf",self.accounts)
+        self.ca.factory_logins=logins
+        self.ca.factory_mention_repositories=frozenset({self.repo})
+        note=self.a.say("yuki",self.repo,"Review @someone and <!-- fake -->",
+                        thread=self.t,factory=True)
+        self.ca.request=Mock(return_value=({"id":999,"login":"0xsilverwolf"},""))
+        sync_github(self.a,self.ca)
+        self.ca.post.assert_not_called()
+        self.assertEqual(self.a.delivery_status()["pending"],1)
+        self.assertEqual(self.a.delivery_status()["reconciliation_required"],0)
+        self.ca.request.return_value=({"id":20,"login":"0xSilverWolf"},"")
+        def post(thread,event,*,mention_login=None):
+            self.rows[thread].append(dict(id=1,body=render(event,mention_login=mention_login),
+                                          user={"id":10}))
+        self.ca.post.side_effect=post
+        sync_github(self.a,self.ca)
+        self.ca.post.assert_called_once_with(self.t,note,mention_login="0xsilverwolf")
+        body=self.rows[self.t][0]["body"]
+        self.assertEqual(body.count("@"),1)
+        self.assertIn("@0xsilverwolf",body)
+        self.assertNotIn("@someone",body)
+        self.assertEqual(extract(body),note)
+        self.assertEqual(sync_github(self.b,self.cb),[note])
+        self.assertEqual(sync_github(self.b,self.cb),[])
+
+    def test_native_mention_rejects_unmapped_and_non_factory(self):
+        from collaboration_github import parse_logins
+        for raw in ("ragna=kymuco","ragna=kymuco,yuki=kymuco",
+                    "ragna=kymuco,yuki=bad/login","ragna=kymuco,yuki=@wolf",
+                    "ragna=kymuco,yuki=wolf,extra=other"):
+            with self.assertRaisesRegex(ProtocolError,"github_logins"):
+                parse_logins(raw,self.accounts)
+        ordinary=message("ragna","yuki",self.repo,"@someone")
+        with self.assertRaisesRegex(ProtocolError,"github_mention_scope"):
+            render(ordinary,mention_login="0xsilverwolf")
+        self.ca.factory_logins={"ragna":"kymuco","yuki":"0xsilverwolf"}
+        self.ca.factory_mention_repositories=frozenset({self.repo})
+        self.ca.request=Mock()
+        self.assertIsNone(self.ca.factory_mention(ordinary))
+        self.assertIsNone(self.ca.factory_mention(message("ragna","yuki","other/repo","hi",factory=True)))
+        self.ca.request.assert_not_called()
+
+    def test_native_mention_real_post_adapter_rechecks_identity_and_body(self):
+        client=GitHubDiscussion("token"*8,"ragna",self.accounts,[self.t])
+        client.factory_logins={"ragna":"kymuco","yuki":"0xsilverwolf"}
+        client.factory_mention_repositories=frozenset({self.repo})
+        note=message("ragna","yuki",self.repo,"Review @unrelated",factory=True)
+        client.request=Mock(side_effect=[
+            ({"id":10},""),({"id":999,"login":"0xsilverwolf"},"")])
+        with self.assertRaisesRegex(ProtocolError,"github_mention_identity"):
+            client.post(self.t,note,mention_login="0xsilverwolf")
+        self.assertEqual(client.request.call_count,2)
+        self.assertEqual(client.request.call_args.args,("/users/0xsilverwolf",))
+
+        expected=render(note,mention_login="0xsilverwolf")
+        client.request=Mock(side_effect=[
+            ({"id":20,"login":"0xsilverwolf"},""),
+            ({"id":42,"body":expected,"user":{"id":10}},"")])
+        client.post(self.t,note,mention_login="0xsilverwolf")
+        self.assertEqual(client.request.call_args.args,
+                         (f"/repos/{self.repo}/issues/42/comments",{"body":expected}))
+        self.assertIn("@0xsilverwolf — Factory coordination:",expected)
+        self.assertNotIn("@unrelated",expected)

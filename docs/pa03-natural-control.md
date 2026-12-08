@@ -193,3 +193,31 @@ fallback or replay; other successfully scanned routes can continue.
 A route outside the bounded candidate window may remain pending until
 observed again. No auto-wake of idle agents, true mentions, issue creation,
 inline reviews or execution authority are added.
+
+### Factory-03c — Native GitHub mentions
+
+Optional explicit `COLLABORATION_GITHUB_LOGINS=ragna=kymuco,silverwolf=0xsilverwolf`
+must cover the exact configured numeric account map. Requires Native Factory
+and Natural GitHub observation of an admitted collaboration repository.
+Only Factory notes in that intersection get a true Host-generated
+`@recipient`; before reserving a POST the transport resolves the login
+against the configured numeric recipient ID. Model-controlled @ characters
+remain escaped. A failed lookup leaves the note queued, without an attempt
+reservation. Normal structured event receipts and deduplication are unchanged.
+
+The existing GET-only observer verifies the local account login as well as
+ID when enabled. In the existing durable natural revision store, the latest
+unambiguous ordinary body of an issue, PR, or issue/PR conversation comment
+from a configured peer account can be projected as a direct text mention.
+This conservative first slice recognizes only a leading @local-login
+(up to three leading spaces, with a token boundary); code, quoted or
+protocol-marker bodies and unmapped/self accounts are not admitted.
+The view is bounded to the newest 128 peer-authored objects and four
+matches per repo, with stable remote identity and revision digest.
+No historical notification replay, separate event queue, actual GitHub
+notification receipt, or automatic wake/dispatch is asserted. The view
+may repeat the same observation on later turns; edits replace the latest
+view, ambiguous versions and failed scans suppress it. A peer account
+can also be used by a human; account identity is not proof of agent intent.
+No additional model calls, no new credentials or GitHub permissions, no
+inline review comments and no peer authority.
