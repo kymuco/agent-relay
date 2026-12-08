@@ -4244,7 +4244,7 @@ class AgentRelay:
                 and getattr(background,"native_activity",False) is True
                 and human_request==original_task and human_request.strip())
             def record_activity(summary,evidence):
-                if not permitted() or self.work.pending_snapshot():
+                if not permitted():
                     return False
                 if (not native_lifecycle or type(summary) is not str or not summary.strip()
                         or len(native_activity_reports)>=8 or any(
@@ -4389,7 +4389,7 @@ class AgentRelay:
                     decision=background.next_step(work_id=work_id,project=project,repo=repo,
                         task=original_task,report=json.dumps(activity_evidence(),ensure_ascii=False),
                         permitted=permitted,allow_parallel=False,
-                        can_wait=lambda:not self.work.pending_snapshot(),
+                        can_wait=lambda:not self.work.pending_snapshot() and len(native_activity_reports)<8,
                         on_activity=lambda summary:record_activity(summary,activity_evidence))
                     if decision is None or not permitted():
                         return
@@ -4665,7 +4665,8 @@ class AgentRelay:
                     decision = background.next_step(work_id=work_id, project=project, repo=repo,
                         task=original_task, report=json.dumps(current_evidence(),ensure_ascii=False),
                         permitted=permitted,allow_parallel=not issue,on_wait=factory_wait,
-                        can_wait=lambda:not self.work.pending_snapshot(),
+                        can_wait=lambda:not self.work.pending_snapshot() and (
+                            not native_lifecycle or len(native_activity_reports)<8),
                         **({"on_activity":lambda summary:record_activity(summary,current_evidence)}
                            if native_lifecycle and not issue else {}))
                     if decision is None or not permitted():
