@@ -72,6 +72,24 @@ class TrustedPersonalityTests(TestCase):
         self.assertNotIn("Do not call connectors",prompt)
         self.assertTrue(prompt.endswith(self.message["text"]))
 
+    def test_private_idle_attention_claim_before_dispatch_and_no_owner_impersonation(self):
+        event=dict(kind="direct_text_mention",authority="none",dispatch_allowed=False,
+                   text_excerpt="@kymuco review")
+        claim=Mock(return_value=True)
+        with self.send(text="I should review this.") as ignored:
+            self.assertEqual(self.lane.attend(event,4,claim=claim,idle=lambda:True),
+                             "I should review this.")
+        claim.assert_called_once()
+        prompt=self.calls[-1][1]
+        self.assertIn("private idle attention",prompt)
+        self.assertIn("no new owner request",prompt)
+        self.assertIn("Do not call tools",prompt)
+        self.assertNotIn("Owner message:",prompt)
+        with self.send():
+            self.assertIsNone(self.lane.attend(event,4,claim=lambda:False,idle=lambda:True))
+            self.assertIsNone(self.lane.attend(event,4,claim=claim,idle=lambda:False))
+        self.assertEqual(len(self.calls),1)
+
     def test_peer_non_owner_forward_reply_and_attachment_never_reach_client(self):
         bad=[{**self.message,"from":dict(id=10,is_bot=True)},
              {**self.message,"from":dict(id=11,is_bot=False)},
