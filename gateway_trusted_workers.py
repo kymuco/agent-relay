@@ -175,6 +175,12 @@ class TrustedNativeWorkers:
                     snapshot["observed_surfaces"]=awareness
             return snapshot
 
+        def attention_context():
+            if not live() or not admission.factory or not self.factory_enabled:
+                return None
+            from collaboration_natural import factory_attention
+            return factory_attention(host,repo)
+
         def peer_send(peer,text,thread):
             # Keep the original authorization; the peer decides whether its own
             # active goal permits the suggestion. This does not start peer work.
@@ -259,4 +265,6 @@ class TrustedNativeWorkers:
             on_chat_state=state,peer_context=peer_context if self.factory_enabled else None,
             peer_send=peer_send if self.factory_enabled else None,
             native_activity=bool(admission.factory and self.factory_enabled
-                and getattr(host.config,"factory_native_chat_activity",False)))
+                and getattr(host.config,"factory_native_chat_activity",False)),
+            attention_context=attention_context if (admission.factory and self.factory_enabled
+                and getattr(host.config,"factory_native_chat_activity",False)) else None)
