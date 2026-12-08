@@ -301,3 +301,21 @@ an integration commit is verified. Client objects are prepared locally but
 chats are opened lazily on real work. Lowering capacity does not delete saved
 chat identities. The main Developer is separate. Initial parallel dispatch and
 streaming scheduling are subsequent work; no new provider or account is added.
+
+
+### Factory-04f — Initial parallel dispatch
+
+In the admitted natural Factory route with Native Chat Activity enabled, the
+Coordinator can choose 2–8 independent code tasks on the first turn or after
+non-code activity, according to configured capacity. Host observes the remote
+default ref, pins its exact commit, and uses existing isolated persistent
+Developer lanes with separate branch identities. No preliminary source change
+or dummy commit is required. Child observations are checkpointed before the
+Coordinator directs the main Developer to reconcile changes into one initial
+integration commit on the reserved branch; its sole parent must match the pinned
+base. No merge or default-branch mutation. An unknown child, no verified child,
+existing integration branch, owner amendment, or refused integration leaves the
+batch for review rather than blindly retrying. Lineage proves ancestry, not
+semantic completeness of integration; the ordinary CI and Coordinator review
+remain necessary. Batch execution still waits for the group; streaming scheduling
+and durable in-flight recovery are not included. No new GitHub write adapter.
