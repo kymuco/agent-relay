@@ -202,14 +202,13 @@ class GitHubDiscussion:
         self.authenticate()
         if event["sender"]!=self.agent:
             raise ProtocolError("github_sender")
-        if mention_login is not None:
-            if (event["type"]!="factory.message"
-                    or event["payload"]["repository"] not in self.factory_mention_repositories
-                    or mention_login!=self.factory_logins.get(event["recipient"])):
-                raise ProtocolError("github_mention_scope")
-        else:
-            mention_login=self.factory_mention(event)
-        data,_=self.request(self.path(thread),{"body":render(event,mention_login=mention_login)})
+        # Even direct callers cannot bypass the identity lookup by supplying
+        # a previously prepared name. A rename/rebind between preflight and
+        # POST fails closed under the existing durable reservation.
+        resolved=self.factory_mention(event)
+        if mention_login is not None and mention_login!=resolved:
+            raise ProtocolError("github_mention_scope")
+        data,_=self.request(self.path(thread),{"body":render(event,mention_login=resolved)})
         if not isinstance(data,dict) or self.event(data)!=event or type(data.get("id")) is not int:
             raise ProtocolError("github_post_unconfirmed")
 
