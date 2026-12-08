@@ -258,5 +258,84 @@ class GitHubWorkTests(unittest.TestCase):
                 self.app(folder, verify=True)
 
 
+class NativeChatActivityTests(unittest.TestCase):
+    def worker(self,folder,responses,*,enabled=True,login="kymuco"):
+        coord,dev=Mock(),Mock()
+        coord.send.return_value=response(responses[0],"coord-activity")
+        if len(responses)>1:
+            dev.send.return_value=response(responses[1],"dev-activity")
+        registry=ChatRegistry(str(Path(folder)/"chats.json"))
+        worker=BackgroundDeveloper(coord,dev,registry,
+            lambda prompt,*,client,**kw:client.send(prompt,**kw),
+            native_activity=enabled,github_login=login)
+        return worker,coord,dev
+
+    def test_coordinator_can_use_native_chat_without_developer(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,[
+                '{"action":"report","message":"Reviewed PR #3; two issues found."}'])
+            result=worker.run(work_id=1,project="demo",repo="owner/demo",task="Review PR #3",
+                              branch="agentrelay/work-1",human_request="Review PR #3",permitted=lambda:True)
+            self.assertEqual((result.status,result.branch,result.commit_sha),
+                             ("activity","",""))
+            self.assertIn("Reviewed PR #3",result.summary)
+            self.assertIn("Use your own available native chat tools",coord.send.call_args.args[0])
+            self.assertIn("authenticated login is kymuco",coord.send.call_args.args[0])
+            dev.send.assert_not_called()
+
+    def test_developer_can_report_non_code_without_fabricating_commit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,[
+                '{"action":"delegate","instruction":"Review PR #3"}',
+                '{"status":"activity","repository":"owner/demo","summary":"Review posted in PR #3."}'])
+            result=worker.run(work_id=1,project="demo",repo="owner/demo",task="Review PR #3",
+                              branch="agentrelay/work-1",human_request="Review PR #3",permitted=lambda:True)
+            self.assertEqual((result.status,result.branch,result.commit_sha),("activity","",""))
+            self.assertIsNone(result.verification)
+            self.assertIn("Do not create a branch or commit merely",dev.send.call_args.args[0])
+
+    def test_activity_contract_fail_closed_on_legacy_or_code_claims(self):
+        raw='{"status":"activity","repository":"owner/demo","summary":"Reviewed."}'
+        with self.assertRaises(ValueError):
+            parse_developer(raw,expected_repo="owner/demo")
+        with self.assertRaises(ValueError):
+            parse_developer(raw,expected_repo="owner/other",native_activity=True)
+        with self.assertRaises(ValueError):
+            parse_developer(raw,expected_repo="owner/demo",native_activity=True,feedback_sha="a"*40)
+        data=json.loads(raw)
+        for key,value in (("commit_sha","a"*40),("branch","agentrelay/work-1"),
+                          ("verification",{}),("artifacts",[])):
+            with self.assertRaises(ValueError):
+                parse_developer(json.dumps({**data,key:value}),expected_repo="owner/demo",native_activity=True)
+        with self.assertRaises(ValueError):
+            parse_coordinator('{"action":"report","message":"reviewed"}',first=True)
+        with self.assertRaises(ValueError):
+            parse_coordinator('{"action":"report","message":"reviewed"}',first=False,
+                              continuous=True,native_activity=True)
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,['{"action":"report","message":"done"}'],login="")
+            with self.assertRaises(ValueError):
+                worker.run(work_id=1,project="demo",repo="owner/demo",task="Review",permitted=lambda:True)
+            dev.send.assert_not_called()
+
+    def test_code_continuation_does_not_advertise_activity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,['{"action":"report","message":"done"}'])
+            with self.assertRaises(ValueError):
+                worker.run(work_id=1,project="demo",repo="owner/demo",task="Continue code",
+                           previous_sha="a"*40,permitted=lambda:True)
+            self.assertIn("Do not use your own tools or GitHub in this turn",coord.send.call_args.args[0])
+            dev.send.assert_not_called()
+
+    def test_activity_does_not_become_verified_commit_in_state(self):
+        from work_feedback import result_record
+        record=result_record({"developer_status":"activity","repository":"owner/demo",
+                              "developer_summary":"Reviewed PR #3", "branch":"",
+                              "commit_sha":"","remote_verified":True},0)
+        self.assertFalse(record["remote_verified"])
+        self.assertEqual(record["developer_status"],"activity")
+        self.assertEqual(record["developer_summary"],"Reviewed PR #3")
+
+
 if __name__ == "__main__":
     unittest.main()
