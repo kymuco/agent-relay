@@ -281,3 +281,25 @@ class GitHubTransportTests(unittest.TestCase):
         self.assertIsNone(self.ca.factory_mention(ordinary))
         self.assertIsNone(self.ca.factory_mention(message("ragna","yuki","other/repo","hi",factory=True)))
         self.ca.request.assert_not_called()
+
+    def test_native_mention_real_post_adapter_rechecks_identity_and_body(self):
+        client=GitHubDiscussion("token"*8,"ragna",self.accounts,[self.t])
+        client.factory_logins={"ragna":"kymuco","yuki":"0xsilverwolf"}
+        client.factory_mention_repositories=frozenset({self.repo})
+        note=message("ragna","yuki",self.repo,"Review @unrelated",factory=True)
+        client.request=Mock(side_effect=[
+            ({"id":10},""),({"id":999,"login":"0xsilverwolf"},"")])
+        with self.assertRaisesRegex(ProtocolError,"github_mention_identity"):
+            client.post(self.t,note,mention_login="0xsilverwolf")
+        self.assertEqual(client.request.call_count,2)
+        self.assertEqual(client.request.call_args.args,("/users/0xsilverwolf",))
+
+        expected=render(note,mention_login="0xsilverwolf")
+        client.request=Mock(side_effect=[
+            ({"id":20,"login":"0xsilverwolf"},""),
+            ({"id":42,"body":expected,"user":{"id":10}},"")])
+        client.post(self.t,note,mention_login="0xsilverwolf")
+        self.assertEqual(client.request.call_args.args,
+                         (f"/repos/{self.repo}/issues/42/comments",{"body":expected}))
+        self.assertIn("@0xsilverwolf — Factory coordination:",expected)
+        self.assertNotIn("@unrelated",expected)
