@@ -355,24 +355,38 @@ class NativeChatActivityTests(unittest.TestCase):
             self.assertIn("reported_only",coord.send.call_args.args[0])
             dev.send.assert_not_called()
 
-    def test_followup_native_reports_stop_on_repeat_and_bound(self):
-        with tempfile.TemporaryDirectory() as folder:
-            worker,coord,dev=self.worker(folder,['{"action":"report","message":"same"}'])
-            reports=[]
-            decision=worker.next_step(work_id=1,project="demo",repo="owner/demo",task="Review",
-                report="",permitted=lambda:True,on_activity=lambda s:reports.append(s) or True)
-            self.assertEqual(decision[0],"wait")
-            self.assertEqual(reports,["same"])
-            self.assertEqual(coord.send.call_count,2)
+    def test_native_reports_continue_past_previous_limits_and_keep_context_bounded(self):
         with tempfile.TemporaryDirectory() as folder:
             worker,coord,dev=self.worker(folder,['{"action":"report","message":"unused"}'])
-            coord.send.side_effect=[response(json.dumps({"action":"report","message":str(i)}),
-                                            "coord-activity") for i in range(4)]
+            coord.send.side_effect=[response(json.dumps({"action":"report","message":str(i%10)}),
+                                            "coord-activity") for i in range(12)]+[
+                response('{"action":"finish","message":"Review complete"}',"coord-activity")]
             reports=[]
             decision=worker.next_step(work_id=1,project="demo",repo="owner/demo",task="Review",
-                report="",permitted=lambda:True,on_activity=lambda s:reports.append(s) or True)
+                report="original evidence",permitted=lambda:True,on_activity=lambda s:reports.append(s) or True)
+            self.assertEqual(decision,("finish","Review complete"))
+            self.assertEqual(len(reports),12)
+            self.assertEqual(coord.send.call_count,13)
+            prompt=coord.send.call_args.args[0]
+            self.assertIn("original evidence",prompt)
+            self.assertLess(len(prompt),12000)
+            dev.send.assert_not_called()
+
+    def test_native_reports_stop_on_checkpoint_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,['{"action":"report","message":"done"}'])
+            decision=worker.next_step(work_id=1,project="demo",repo="owner/demo",task="Review",
+                report="",permitted=lambda:True,on_activity=lambda s:False)
             self.assertEqual(decision[0],"wait")
-            self.assertEqual(reports,["0","1","2","3"])
+            self.assertEqual(coord.send.call_count,1)
+
+    def test_native_activity_history_retains_more_than_eight_reports(self):
+        from work_feedback import result_record
+        reports=[{"summary":str(i)} for i in range(20)]
+        result=result_record({"developer_status":"activity","native_activity_reports":reports},0)
+        self.assertEqual([x["summary"] for x in result["native_activity_reports"]],
+                         [str(i) for i in range(20)])
+        self.assertEqual(result_record(result,0),result)
 
     def test_followup_native_activity_then_code_preserves_scope(self):
         with tempfile.TemporaryDirectory() as folder:
