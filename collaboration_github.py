@@ -6,6 +6,7 @@ explicitly configured existing threads and authenticated account IDs.
 from __future__ import annotations
 
 import base64
+from copy import copy
 from datetime import datetime, timezone
 import html
 import re
@@ -175,6 +176,21 @@ def comment_created_at(comment):
         return None
 
 
+def verify_factory_route(client,thread,binding):
+    """Verify exact live repository and open surface before dynamic effects."""
+    from collaboration_natural import surface,positive
+    repo,number=thread.rsplit("#",1)
+    meta,_=client.request(f"/repos/{repo}")
+    if (not isinstance(meta,dict) or not positive(meta.get("id"))
+            or meta["id"]!=binding[0] or str(meta.get("full_name","")).casefold()!=repo.casefold()):
+        raise ProtocolError("factory_repository_changed")
+    row,_=client.request(f"/repos/{repo}/issues/{number}")
+    item=surface(repo,row)
+    if (item["number"]!=int(number) or item["remote_id"]!=binding[1]
+            or item["state"]!="open"):
+        raise ProtocolError("factory_surface_changed")
+
+
 def sync_github(store,client,*,permitted=lambda:True,before_post=None):
     """Reconcile exact per-thread FIFO heads, then attempt at most one new POST.
 
@@ -190,19 +206,44 @@ def sync_github(store,client,*,permitted=lambda:True,before_post=None):
             or set(client.accounts)!={store.agent,*store.peers}):
         raise ProtocolError("github_policy_mismatch")
     applied=[]
-    heads=store.github_heads()
-    if any(h["thread"] not in store.threads for h in heads):
-        raise ProtocolError("github_route_unavailable")
+    dynamic=store.factory_routes()
+    # Keep the original client and its fixed policy immutable; only this sync
+    # can address the independently checked contextual candidates.
+    if dynamic:
+        client=copy(client)
+        client.threads=tuple(sorted(store.threads|dynamic.keys()))
+    heads=[]
+    for head in store.github_heads():
+        thread=head["thread"]
+        bound=store.factory_binding(head["event"]["event_id"])
+        if bound is not None:
+            if dynamic.get(thread)!=bound:
+                continue  # retained, no silent fallback or replay
+        elif thread not in store.threads:
+            raise ProtocolError("github_route_unavailable")
+        heads.append(head)
     by_id={h["event"]["event_id"]:h for h in heads}
     found=set()
+    scanned=set()
     for thread in client.threads:
         if not permitted():
             return applied
-        for comment in client.comments(thread):
+        if thread in dynamic:
+            try:
+                verify_factory_route(client,thread,dynamic[thread])
+                if not permitted():
+                    return applied
+                comments=client.comments(thread)
+            except (OSError,ValueError):
+                continue  # one unavailable contextual route cannot block fixed routes
+        else:
+            comments=client.comments(thread)
+        scanned.add(thread)
+        for comment in comments:
             if not permitted():
                 return applied
             event=client.event(comment)
-            if not event:
+            if not event or (thread in dynamic and event["type"]!="factory.message"):
                 continue
             eid=event["event_id"]
             if eid in by_id:
@@ -233,10 +274,20 @@ def sync_github(store,client,*,permitted=lambda:True,before_post=None):
             break
         event=head["event"]
         eid=event["event_id"]
-        if eid in found or head["attempted"]:
+        thread=head["thread"]
+        if eid in found or head["attempted"] or thread not in scanned:
             continue
         if before_post is not None and not before_post(eid):
             continue
+        if thread in dynamic:
+            try:
+                if store.factory_routes().get(thread)!=dynamic[thread]:
+                    continue
+                verify_factory_route(client,thread,dynamic[thread])
+            except (OSError,ValueError):
+                continue
+        if not permitted():
+            break
         if store.claim_github_post(eid):
             if not permitted():
                 break
