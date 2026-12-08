@@ -226,6 +226,7 @@ class Config:
     collaboration_factory_contextual: bool = False
     collaboration_factory_review_observe: bool = False
     factory_native_chat_activity: bool = False
+    factory_idle_attention: bool = False
     collaboration_natural_dialogue: bool = False
     collaboration_project_initiative: bool = False
     collaboration_dynamic_negotiation: bool = False
@@ -275,6 +276,9 @@ class Config:
         if os.getenv('AGENTRELAY_ENV_FILE') and not env_file.is_file():
             raise ValueError('Selected AGENTRELAY_ENV_FILE does not exist')
         load_dotenv(env_file)
+        idle_attention=os.getenv('FACTORY_IDLE_ATTENTION_ACK','off').strip().lower()
+        if idle_attention not in ('on','off'):
+            raise ValueError('FACTORY_IDLE_ATTENTION_ACK must be on or off')
         native_activity=os.getenv('FACTORY_NATIVE_CHAT_ACTIVITY_ACK','off').strip().lower()
         if native_activity not in ('on','off'):
             raise ValueError('FACTORY_NATIVE_CHAT_ACTIVITY_ACK must be on or off')
@@ -470,6 +474,7 @@ class Config:
             collaboration_factory_contextual=factory_contextual=='on',
             collaboration_factory_review_observe=factory_review=='on',
             factory_native_chat_activity=native_activity=='on',
+            factory_idle_attention=idle_attention=='on',
             collaboration_natural_dialogue=os.getenv('COLLABORATION_NATURAL_DIALOGUE','off').strip().lower()=='on',
             collaboration_project_initiative=os.getenv('COLLABORATION_PROJECT_INITIATIVE','off').strip().lower()=='on',
             collaboration_dynamic_negotiation=os.getenv('COLLABORATION_DYNAMIC_NEGOTIATION','off').strip().lower()=='on',
@@ -775,6 +780,18 @@ class AgentRelay:
                 if (workers is None or not workers.factory_enabled or not config.work_github_login
                         or not any(workers.allowed(self,alias,repo) for alias,repo in workers.projects.items())):
                     raise ValueError("Native chat activity requires admitted Factory scope and explicit GitHub login")
+            if getattr(config,"factory_idle_attention",False):
+                from gateway_personality import TrustedPersonality
+                workers=getattr(self._gateway_runtime,"native_workers",None)
+                if (not config.factory_native_chat_activity or workers is None or not workers.factory_enabled
+                        or type(getattr(self._gateway_runtime,"personality",None)) is not TrustedPersonality
+                        or self.natural_collaboration is None
+                        or not self.natural_collaboration.mention_login
+                        or self.natural_collaboration.mention_login.casefold()!=config.work_github_login.casefold()
+                        or not any(workers.allowed(self,alias,repo)
+                            and repo.casefold() in self.natural_collaboration.repositories
+                            for alias,repo in workers.projects.items())):
+                    raise ValueError("Idle attention requires explicit Native Factory, Personality and verified mention scope")
             if getattr(config,"collaboration_factory_review_observe",False):
                 workers=getattr(self._gateway_runtime,"native_workers",None)
                 if (workers is None or not workers.factory_enabled or self.collaboration is None
@@ -2971,6 +2988,71 @@ class AgentRelay:
                 "Shared mission completed · "+cp["shared_id"]+"\n"+cp["repository"]+"\n"+
                 cp["branch"]+" @ "+cp["head_sha"]+"\n"+
                 "Both assessments approved · "+result["completion_sha256"]+"\nNo default branch merge."})
+
+    def _tick_factory_idle_attention(self):
+        if (not getattr(self.config,"factory_idle_attention",False)
+                or self.control.paused or self._shutdown.is_set()):
+            return
+        old=getattr(self,"_factory_idle_thread",None)
+        if old is not None and old.is_alive():
+            return
+        if time.monotonic()<getattr(self,"_factory_idle_next_poll",0):
+            return
+        self._factory_idle_next_poll=time.monotonic()+10
+        generation=self.control.generation()
+        self._factory_idle_thread=threading.Thread(
+            target=lambda:self._factory_idle_attention_once(generation),
+            name="AgentRelayIdleAttention",daemon=True)
+        self._start_managed_thread(self._factory_idle_thread)
+
+    def _factory_idle_attention_once(self,generation):
+        """Observe a peer without fabricating a human request or dispatching work."""
+        if not getattr(self.config,"factory_idle_attention",False):
+            return
+        runtime=getattr(self,"_gateway_runtime",None)
+        workers=getattr(runtime,"native_workers",None)
+        personality=getattr(runtime,"personality",None)
+        store=getattr(self,"natural_collaboration",None)
+        from gateway_personality import TrustedPersonality
+        if (workers is None or not workers.factory_enabled or type(personality) is not TrustedPersonality
+                or store is None or self.work is None):
+            return
+        def idle():
+            return self.work.admission_snapshot()["status"] not in self.work.ACTIVE
+        def permitted():
+            return self._run_permitted(generation) and idle()
+        if not permitted():
+            return
+        try:
+            for alias,repo in sorted(workers.projects.items()):
+                if not permitted():
+                    return
+                if not workers.allowed(self,alias,repo) or repo.casefold() not in store.repositories:
+                    continue
+                for event in store.pending_idle_attention(repo,now=int(time.time())):
+                    if not permitted():
+                        return
+                    claimed=False
+                    returned=False
+                    def claim():
+                        nonlocal claimed
+                        if not permitted() or not workers.allowed(self,alias,repo):
+                            return False
+                        claimed=self.control.admit(generation,lambda:
+                            idle() and store.claim_idle_attention(event,now=int(time.time()))) is True
+                        return claimed
+                    try:
+                        # Same persistent Personality lock and identity checks as
+                        # owner turns, but no owner-message or action parser.
+                        result=personality.attend(event,generation,claim=claim,idle=permitted)
+                        returned=result is not None
+                    finally:
+                        if claimed:
+                            store.settle_idle_attention(event,returned=returned)
+                    if claimed:
+                        return
+        except Exception as exc:
+            LOG.warning("Idle attention deferred (%s)",type(exc).__name__)
 
     def _tick_natural_observation(self):
         reader=getattr(self,"_natural_reader",None)
@@ -7226,6 +7308,7 @@ class AgentRelay:
                 self._tick_agency_runtime()
                 self._tick_collaboration()
                 self._tick_natural_observation()
+                self._tick_factory_idle_attention()
                 updates = self.api.call('getUpdates', {
                     'offset': self.cursor.offset,
                     'timeout': 30,
