@@ -137,3 +137,44 @@ class GitHubTransportTests(unittest.TestCase):
         self.a.say("yuki",self.repo,"hello",thread=self.t)
         self.assertEqual(sync_github(self.a,self.ca,permitted=lambda:False),[])
         self.ca.post.assert_not_called()
+
+    def test_contextual_factory_route_roundtrip_and_legacy_denial(self):
+        from collaboration_natural import API
+        target=self.repo+"#99"
+        self.rows[target]=[]
+        for store,client in ((self.a,self.ca),(self.b,self.cb)):
+            store.factory_routes_provider=lambda:{target:(123,456)}
+            client.request=Mock(side_effect=lambda path:(
+                {"id":123,"full_name":self.repo} if path==f"/repos/{self.repo}" else
+                dict(id=456,number=99,url=f"{API}/repos/{self.repo}/issues/99",
+                     repository_url=f"{API}/repos/{self.repo}",title="Contextual",
+                     body="",state="open",user={"id":10},
+                     created_at="2026-12-08T00:00:00Z",updated_at="2026-12-08T00:00:00Z"),""))
+        self.assertIn(target,self.a.factory_context(self.repo)["threads"])
+        with self.assertRaisesRegex(ProtocolError,"thread_denied"):
+            self.a.say("yuki",self.repo,"legacy",thread=target)
+        event=self.a.say("yuki",self.repo,"factory review",thread=target,factory=True)
+        self.assertEqual(self.a.factory_binding(event["event_id"]),(123,456))
+        sync_github(self.a,self.ca)
+        self.assertEqual(self.ca.post.call_args.args,(target,event))
+        self.assertNotIn(target,self.ca.threads)
+        self.assertEqual(sync_github(self.b,self.cb),[event])
+        self.assertEqual(sync_github(self.b,self.cb),[])
+        self.assertEqual(self.b.factory_context(self.repo)["messages"][0]["thread"],target)
+
+    def test_contextual_route_revocation_and_identity_change_do_not_fallback(self):
+        target=self.repo+"#99"
+        self.rows[target]=[]
+        self.a.factory_routes_provider=lambda:{target:(123,456)}
+        event=self.a.say("yuki",self.repo,"factory",thread=target,factory=True)
+        self.ca.request=Mock(return_value=({"id":999,"full_name":self.repo},""))
+        fixed=self.a.say("yuki",self.repo,"fixed",thread=self.t)
+        sync_github(self.a,self.ca)
+        self.assertEqual(self.ca.post.call_args.args,(self.t,fixed))
+        self.a=self.store("ragna","yuki")
+        self.assertEqual(self.a.factory_binding(event["event_id"]),(123,456))
+        self.a.factory_routes_provider=lambda:{target:(123,789)}
+        sync_github(self.a,self.ca)
+        self.assertEqual(self.ca.post.call_count,1)
+        self.assertEqual(self.a.delivery_status()["pending"],1)
+        self.assertEqual(self.a.delivery_status()["reconciliation_required"],0)
