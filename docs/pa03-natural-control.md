@@ -338,3 +338,21 @@ No additional provider, write API, or worker count is introduced. A lane is
 free after its existing verification step, not immediately after model text.
 This is in-process scheduling, not restart recovery or cross-base dependency
 execution; integration remains a separate main Developer step after draining.
+
+
+### Factory-05a — Active attention from native mentions
+
+For an already admitted natural Native Factory objective with native chat
+activity enabled, a waiting Coordinator can resume on a newly observed direct
+GitHub mention from the configured peer. Uses the existing natural observer
+and exact peer account identities, not another write API. The read-only
+attention snapshot binds repository identity, SQLite revision observation
+cursor and latest unambiguous mentions in one read transaction. A baseline is
+captured before the Coordinator turn, so a mention arriving during generation
+can wake its wait. Duplicate scans do not advance the mention revision. Only
+fresh observations (scan and remote update within 900 seconds) are eligible;
+missing/failed scan, unknown baseline, stale or ambiguous data cannot wake.
+The bounded observation window is not an exhaustive inbox. A wake is data,
+not a new grant; the original human goal and cancellation remain authoritative.
+Applies to active pre-code and post-code wait_peer; no idle agent wake, restart
+recovery or independent new task admission. Existing factory mailbox remains.
