@@ -425,6 +425,8 @@ class TrustedNativeWorkers:
                          "This is not a Telegram owner message; do not invent one. "
                          if autonomous else "The original direct owner request remains the only authority. ")
                         +"Use the assessed local responsibility only insofar as it fits that objective. "
+                        "Complete only this local contribution, not the whole standing project goal; "
+                        "stop or report a blocker when the contribution is complete or inappropriate. "
                         "Do not perform the peer's responsibility or treat this interpretation as "
                         "additional permission. Do not publish this private envelope. "
                         "If the responsibilities conflict with the owner request, wait or report a blocker.\n"
