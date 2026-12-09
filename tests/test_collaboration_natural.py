@@ -720,6 +720,12 @@ class NaturalTests(unittest.TestCase):
 
 
     def test_result_exchange_keeps_original_agreement_and_fences_changed_peer_evidence(self):
+        self._collective_round_fixture(repair=False)
+
+    def test_collective_repair_reopens_independent_assessments_in_two_stores(self):
+        self._collective_round_fixture(repair=True)
+
+    def _collective_round_fixture(self,*,repair):
         from datetime import datetime,timezone
         from factory_result_exchange import agreement_url,verified_result,result_links
         now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
@@ -865,6 +871,8 @@ class NaturalTests(unittest.TestCase):
         self.assertIsNotNone(remote)
         self.assertIsNone(again.reserve_collective_assessment(standing,local_context,merged,ci(sha),0,now=now+5))
         own=again.advance_collective(standing,local_context,own,"assessed",now=now+5,value=value)
+        if repair:
+            other_value=dict(verdict="revise",reason="Missing regression test.")
         remote=peer_store.advance_collective(peer_grant,remote_context,remote,"assessed",now=now+5,value=other_value)
         own=again.advance_collective(standing,local_context,own,"publication_reserved_unknown",now=now+5)
         remote=peer_store.advance_collective(peer_grant,remote_context,remote,"publication_reserved_unknown",now=now+5)
@@ -877,6 +885,7 @@ class NaturalTests(unittest.TestCase):
         observation=again.observe_collective_decision(standing,local_context,own,merged,ci(sha),now=now+6)
         self.assertEqual(observation["status"],"awaiting_votes")
         own=again.collective_record(standing,local_context)
+        self.assertEqual(again.revision_candidates(standing,now=now+6),[])
         self.git.comments.append(message(6,21,ballot_body(REPO,sha,other_value),user=2,updated=LATER))
         self.git.issues[-1]["updated_at"]="2026-12-04T00:01:07Z"
         self.scan(now+7)
@@ -886,9 +895,81 @@ class NaturalTests(unittest.TestCase):
         for store,g,c,r in ((again,standing,local_context,own),
                             (peer_store,peer_grant,remote_context,remote)):
             observation=store.observe_collective_decision(g,c,r,merged,ci(sha),now=now+7)
-            self.assertEqual(observation["status"],"accepted_observed")
+            self.assertEqual(observation["status"],"changes_requested" if repair else "accepted_observed")
             self.assertFalse(observation["merge_allowed"])
             self.assertFalse(store.collective_history(REPO)[0]["current"])
+        if repair:
+            from factory_collective_revision import revision_suffix
+            self.assertEqual(peer_store.revision_candidates(peer_grant,now=now+7),[])
+            request,=again.revision_candidates(standing,now=now+7)
+            self.assertEqual(revision_suffix(standing,request["basis"]),
+                             revision_suffix(peer_grant,request["basis"]))
+            self.assertIsNone(again.reserve_repair(standing,request["context"],request["basis"],
+                5,1,now=now+7))
+            fix=again.reserve_repair(standing,request["context"],request["basis"],5,0,now=now+7)
+            self.assertIsNotNone(fix)
+            self.assertEqual(fix["plan"]["parents"],[sha])
+            self.assertEqual(again.revision_candidates(standing,now=now+7),[])
+            new_sha="9"*40
+            new_identity=dict(sha=new_sha,tree="8"*40,parents=[sha])
+            self.assertIsNone(again.advance_repair(standing,fix,"submitted",now=now+7,
+                identity=dict(new_identity,parents=[sha_left,sha_right])))
+            fix=again.advance_repair(standing,fix,"submitted",now=now+7,identity=new_identity)
+            self.assertIsNotNone(fix)
+            self.assertIsNone(again.advance_repair(standing,fix,"verified",now=now+7,ci=ci(sha)))
+            self.assertIsNone(again.advance_repair(standing,fix,"verified",now=now+7,ci=ci(new_sha,"pending")))
+            restart=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+            restart.mention_login="kymuco"
+            self.assertEqual(restart.revision_candidates(standing,now=now+7)[0]["repair"],fix)
+            fix=restart.advance_repair(standing,fix,"verified",now=now+7,ci=ci(new_sha))
+            fix=restart.advance_repair(standing,fix,"notification_reserved_unknown",now=now+7)
+            self.assertIsNotNone(fix)
+            new_issue=issue(7)
+            new_issue.update(user={"id":1},body="\n".join(["Revised candidate.",url,
+                f"https://github.com/{REPO}/issues/6",
+                f"https://github.com/{REPO}/tree/{fix['plan']['branch']}",
+                *[f"https://github.com/{REPO}/commit/{s}" for s in (new_sha,sha,sha_left,sha_right)]]),
+                updated_at=LATER)
+            self.git.issues.append(new_issue)
+            self.scan(now+8)
+            peer_reader.scan(REPO,now=now+8)
+            self.assertEqual(len(restart.collective_candidates(standing,now=now+8)),1)
+            c1,old1=restart.collective_candidates(standing,now=now+8,revisions=True)
+            c2,old2=peer_store.collective_candidates(peer_grant,now=now+8,revisions=True)
+            self.assertEqual(c1["candidate"],c2["candidate"])
+            self.assertEqual(c1["candidate"]["commit_sha"],new_sha)
+            self.assertEqual(c1["ballots"],{})
+            self.assertEqual(c2["ballots"],{})
+            self.assertIsNone(restart.collective_record(standing,c1))
+            self.assertIsNotNone(restart.collective_record(standing,old1))
+            self.assertEqual(restart.revision_candidates(standing,now=now+8),[])
+            self.assertTrue(restart.collective_thread(REPO,7,(standing,),now=now+8))
+            for store,g,c in ((restart,standing,c1),(peer_store,peer_grant,c2)):
+                self.assertIsNone(store.reserve_collective_assessment(g,c,merged,ci(sha),0,now=now+8))
+                item=store.reserve_collective_assessment(g,c,new_identity,ci(new_sha),0,now=now+8)
+                self.assertIsNotNone(item)
+                item=store.advance_collective(g,c,item,"assessed",now=now+8,value=value)
+                item=store.advance_collective(g,c,item,"publication_reserved_unknown",now=now+8)
+                self.assertIsNotNone(item)
+            self.git.comments.extend([message(7,22,ballot_body(REPO,new_sha,value),user=1,updated=LATER),
+                                      message(7,23,ballot_body(REPO,new_sha,value),user=2,updated=LATER)])
+            new_issue["updated_at"]="2026-12-04T00:01:09Z"
+            self.scan(now+9)
+            peer_reader.scan(REPO,now=now+9)
+            for store,g in ((restart,standing),(peer_store,peer_grant)):
+                revised,initial=store.collective_candidates(g,now=now+9,revisions=True)
+                record=store.collective_record(g,revised)
+                outcome=store.observe_collective_decision(g,revised,record,new_identity,ci(new_sha),now=now+9)
+                self.assertEqual(outcome["status"],"accepted_observed")
+                self.assertFalse(outcome["merge_allowed"])
+                self.assertEqual(store.collective_record(g,initial)["last_observation"]["status"],
+                                 "changes_requested")
+            self.git.comments[3].update(body="Edited earlier vote",updated_at="2026-12-04T00:01:10Z")
+            self.scan(now+10)
+            self.assertFalse(any("predecessor" in c for c in
+                restart.collective_candidates(standing,now=now+10,revisions=True)))
+            return
+        self.assertEqual(again.revision_candidates(standing,now=now+7),[])
         # Editing a ballot invalidates consensus even at a later timestamp.
         self.git.comments[-1].update(body=ballot_body(REPO,sha,
             dict(verdict="revise",reason="Changed my assessment.")),updated_at="2026-12-04T00:01:08Z")
