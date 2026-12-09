@@ -249,6 +249,41 @@ class MixedWorkersTests(TestCase):
         self.host.api.call.assert_not_called()
         self.host._gateway_runtime.personality.reply.assert_not_called()
 
+    def test_idle_agreement_is_private_assessment_not_dispatch(self):
+        event=self.idle_fixture()
+        event["revision_sha256"]="a"*64
+        self.config.factory_project_awareness=True
+        self.config.factory_idle_native_response=True
+        self.config.factory_proactive_assistance=True
+        self.config.factory_shared_agreement=True
+        store=self.host.natural_collaboration
+        context=dict(repository="owner/native",number=3,agent="ragna",peer="silverwolf",
+                     comments=[dict(remote_id=10,revision="a"*64,actor="silverwolf")])
+        store.agreement_context=Mock(return_value=context)
+        store.record_agreement_assessment=Mock(return_value=True)
+        claim=Mock(return_value=True)
+        proposal=dict(goal="Shared feature",responsibilities={"ragna":"Tests","silverwolf":"Code"},
+                      evidence=[9,10])
+        import json
+        response=json.dumps(dict(summary="Observed agreement",agreement=proposal))
+        self.host._dispatch_native_action=Mock()
+        with patch.object(self.workers,"_send_locked",return_value=SimpleNamespace(text=response)) as send:
+            result=self.workers.attend(self.host,event,0,project="native",repo="owner/native",
+                claim=claim,idle=lambda:True)
+        self.assertEqual(result,"Observed agreement")
+        self.assertIn("Private agreement assessment",send.call_args.args[1])
+        self.assertIn("never permission to execute",send.call_args.args[1])
+        store.record_agreement_assessment.assert_called_once()
+        self.assertEqual(store.record_agreement_assessment.call_args.args,(context,proposal))
+        self.host._dispatch_native_action.assert_not_called()
+        self.config.factory_shared_agreement=False
+        store.agreement_context.reset_mock()
+        with patch.object(self.workers,"_send_locked",return_value=SimpleNamespace(text=response)):
+            self.workers.attend(self.host,event,0,project="native",repo="owner/native",
+                claim=claim,idle=lambda:True)
+        store.agreement_context.assert_not_called()
+        store.record_agreement_assessment.assert_called_once()
+
     def test_idle_attention_rejects_busy_lane_stale_generation_and_wrong_repository(self):
         event=self.idle_fixture()
         claim=Mock(return_value=True)
