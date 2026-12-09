@@ -399,3 +399,25 @@ from the peer text. Connector permissions remain outside Host enforcement;
 the prompt is not an ACL. Returned text stays in Coordinator and is not a
 verified external effect or a Telegram message. Automatic work admission and
 independent verification of responses remain separate stages.
+
+
+### Factory-05d — Project awareness, observed discussions
+
+Optional `FACTORY_PROJECT_AWARENESS_ACK=on` requires idle attention. Reuse the
+same Coordinator lane, repository fence, peer account identities and durable
+object/revision claim. In addition to direct mentions, fresh peer-authored
+newly observed Issues/PRs, ordinary comments and observed inline reviews can
+wake the idle Coordinator. General events permit native read-only inspection,
+not comments, formal reviews, delegation or repository writes, even if direct
+mention native replies are enabled. Direct addresses retain priority and the
+existing response policy. Self-authored, unknown-author, protocol-marker and
+other-recipient direct-address bodies do not become general events. Surface
+updates alone are not attributed to the original author; only the first
+observed revision of a recently created surface qualifies as general activity.
+Existing latest/unambiguous and 900-second checks remain. Previously claimed
+revisions are excluded before selecting the delivery window, avoiding a stuck
+window of consumed mentions. This is bounded observation, not complete GitHub
+notifications. CI changes, branch updates, merges and actor-attributed surface
+state changes are not independently observed by this slice. No new task grant,
+Personality dispatch or GitHub writer. Native read-only instructions are not an
+ACL for the account's connectors.
