@@ -607,3 +607,57 @@ class NaturalTests(unittest.TestCase):
         self.scan(now+1)
         self.assertFalse(self.store.claim_idle_attention(event,now=now+1,
             project_events=True,proactive_offer=True))
+
+
+    def test_agreement_assessment_requires_bilateral_current_evidence(self):
+        from datetime import datetime,timezone
+        now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.store.mention_login="kymuco"
+        self.git.comments=[message(1,10,"I can write the tests",user=1,updated=LATER),
+                           message(1,11,"@kymuco Yes, tests for you, implementation for me",updated=LATER)]
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(now)
+        context=self.store.agreement_context(REPO,1,"silverwolf",now=now)
+        self.assertEqual({x["actor"] for x in context["comments"]},{"ragna","silverwolf"})
+        self.assertFalse(context["history_complete"])
+        proposal=dict(goal="Recovery feature",responsibilities={"ragna":"Tests","silverwolf":"Implementation"},
+                      evidence=[10,11])
+        self.assertFalse(self.store.record_agreement_assessment(context,{**proposal,"evidence":[10,99]},now=now))
+        self.assertFalse(self.store.record_agreement_assessment(context,{**proposal,"evidence":[10,10]},now=now))
+        self.assertTrue(self.store.record_agreement_assessment(context,proposal,now=now))
+        self.assertFalse(self.store.record_agreement_assessment(context,proposal,now=now))
+        restored=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+        restored.mention_login="kymuco"
+        item,=restored.factory_agreement_assessments(REPO,now=now)
+        self.assertEqual(item["status"],"model_assessment")
+        self.assertEqual(item["authority"],"none")
+        self.assertFalse(item["dispatch_allowed"])
+        self.assertEqual(item["responsibilities"],proposal["responsibilities"])
+        self.assertEqual(restored.factory_agreement_assessments(REPO,now=now+1000),[])
+        self.git.comments.append(message(1,12,"Actually wait",updated=LATER))
+        self.scan(now+1)
+        self.assertEqual(restored.factory_agreement_assessments(REPO,now=now+1),[])
+        self.assertFalse(restored.record_agreement_assessment(context,proposal,now=now+1))
+
+    def test_agreement_context_rejects_one_sided_or_ambiguous_discussion(self):
+        from datetime import datetime,timezone
+        now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.store.mention_login="kymuco"
+        self.git.comments=[message(1,10,"Offer",user=1,updated=LATER)]
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(now)
+        self.assertIsNone(self.store.agreement_context(REPO,1,"silverwolf",now=now))
+        self.git.comments.append(message(1,11,"Acceptance",updated=LATER))
+        self.scan(now+1)
+        self.assertIsNotNone(self.store.agreement_context(REPO,1,"silverwolf",now=now+1))
+        self.git.comments[1]["body"]="Not accepted"
+        self.scan(now+2)
+        self.assertIsNone(self.store.agreement_context(REPO,1,"silverwolf",now=now+2))
