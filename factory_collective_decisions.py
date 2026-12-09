@@ -19,7 +19,7 @@ def looks_like_candidate(repo,body):
     branches={t[len(prefix+"tree/"):] for t in tokens if t.startswith(prefix+"tree/")}
     commits={t[len(prefix+"commit/"):] for t in tokens if t.startswith(prefix+"commit/")}
     return (len(branches)==1 and all(matches(b,BRANCH) for b in branches)
-        and len(commits)==3 and all(matches(s,SHA_RE) for s in commits)
+        and len(commits) in (3,4) and all(matches(s,SHA_RE) for s in commits)
         and any(re.fullmatch(re.escape(prefix)+r"(?:issues|pull)/[1-9][0-9]{0,18}",t)
                 for t in tokens))
 
