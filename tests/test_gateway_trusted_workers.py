@@ -406,6 +406,56 @@ class MixedWorkersTests(TestCase):
                 task=request,generation=self.source.generation,branch=self.work.record["branch"],
                 delegation="coordinated",human_request=request,permitted=lambda:True)
 
+    def recovery_fixture(self):
+        from dataclasses import asdict
+        from action_policy import request_digest
+        self.workers.factory_enabled=True
+        self.config.factory_native_chat_activity=True
+        self.config.factory_recovery=True
+        self.config.work_github_login="kymuco"
+        self.host.control=self.control
+        goal="Implement feature with exact original goal"
+        self.source=replace(self.source,request_sha256=request_digest(goal))
+        self.assertTrue(self.claims.claim(self.source,self.decision.proposal_id))
+        wid=self.work.start("native",branch=self.branch,proposal_id=self.decision.proposal_id,
+            repository="owner/native",task=goal,delegation="coordinated")
+        self.assertTrue(self.work.bind_factory_activity(wid,goal,asdict(self.source)))
+        seq=self.work.reserve_factory_turn(wid,"coordinator","a"*64,"old-controller")
+        self.assertTrue(self.work.checkpoint_factory_turn(wid,"coordinator",seq,"acknowledged",
+            dict(conversation_id="old-controller",parent_message_id="parent",user_message_id="user",temporary=False)))
+        self.host.work=WorkState(str(self.root/"work.json"))
+        return wid,goal
+
+    def test_recovery_assesses_once_in_same_coordinator_without_new_work(self):
+        wid,goal=self.recovery_fixture()
+        self.host._gateway_runtime.personality=Mock()
+        with self.fake_send(),patch("github_work.remote_branch_absent",return_value=True):
+            result=self.workers.recover_activity(self.host,0)
+            self.assertTrue(result)
+            self.assertIsNone(self.workers.recover_activity(self.host,0))
+        self.assertEqual(len(self.calls),1)
+        self.assertIs(self.calls[0][0],self.coordinator)
+        prompt=self.calls[0][1]
+        self.assertIn(goal,prompt)
+        self.assertIn("absent_at_check",prompt)
+        self.assertIn("No writes, delegation",prompt)
+        self.assertIn('"phase": "unknown"',prompt)
+        self.assertEqual(self.host.work.feedback_snapshot(wid)["status"],"interrupted")
+        self.assertEqual(self.host.work.factory_recovery_snapshot()["recovery"]["phase"],"returned")
+        self.host._gateway_runtime.personality.reply.assert_not_called()
+
+    def test_recovery_denies_revoked_scope_and_changed_generation(self):
+        wid,_=self.recovery_fixture()
+        with patch.object(BrowserlessHTTPClient,"send") as send:
+            self.config.work_allowed_user_ids=frozenset()
+            self.assertIsNone(self.workers.recover_activity(self.host,0))
+            self.config.work_allowed_user_ids=frozenset({10})
+            self.control.stop()
+            self.control.resume()
+            self.assertIsNone(self.workers.recover_activity(self.host,self.control.generation()))
+            send.assert_not_called()
+        self.assertIsNone(self.host.work.factory_recovery_snapshot()["recovery"])
+
     def test_parallel_native_developers_use_distinct_chats_and_branches(self):
         import json
         from threading import Barrier
