@@ -199,6 +199,9 @@ class NaturalStore:
             db.execute("""CREATE TABLE IF NOT EXISTS factory_result_exchange (
                 repo TEXT,repository_id INTEGER,surface_id INTEGER,body BLOB NOT NULL,
                 PRIMARY KEY(repo,repository_id,surface_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS factory_result_integrations (
+                repo TEXT,repository_id INTEGER,surface_id INTEGER,body BLOB NOT NULL,
+                PRIMARY KEY(repo,repository_id,surface_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS factory_result_reviews (
                 repo TEXT,repository_id INTEGER,surface_id INTEGER,pair_sha256 TEXT,
                 body BLOB NOT NULL,PRIMARY KEY(repo,repository_id,surface_id))""")
@@ -666,6 +669,108 @@ class NaturalStore:
                 WHERE repo=? AND repository_id=? AND surface_id=?""",
                 (encode(item),repo,a["repository_id"],a["surface_id"]))
             return True
+
+    def _integration_review_current(self,db,review,now):
+        pair=review["pair"]
+        local=pair["local"]
+        a=local["reservation"]["assessment"]
+        repo=a["repository"]
+        row=db.execute("""SELECT body FROM factory_result_reviews
+            WHERE repo=? AND repository_id=? AND surface_id=?""",
+            (repo,a["repository_id"],a["surface_id"])).fetchone()
+        return bool(row and decode(row[0])==review and review["status"]=="review_reported"
+            and pair in self._result_candidates(db,repo,a["peer"],a["repository_id"],
+                local["grant_sha256"],now,surface_id=a["surface_id"]))
+
+    def integration_candidates(self,grant,*,now):
+        from factory_result_integration import elected
+        repo=self.allowed(grant.repository)
+        if not elected(grant):
+            return []
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            rows=db.execute("""SELECT r.body,i.body FROM factory_result_reviews r
+                LEFT JOIN factory_result_integrations i ON r.repo=i.repo
+                AND r.repository_id=i.repository_id AND r.surface_id=i.surface_id
+                WHERE r.repo=? AND r.repository_id=? ORDER BY r.rowid DESC LIMIT 32""",
+                (repo,grant.repository_id)).fetchall()
+            result=[]
+            for raw,existing in rows:
+                review=decode(raw)
+                a=review["pair"]["local"]["reservation"]["assessment"]
+                if (a["peer"]!=grant.peer or a["agent"]!=grant.agent
+                        or review["pair"]["local"]["grant_sha256"]!=grant.digest
+                        or not self._integration_review_current(db,review,now)):
+                    continue
+                item=decode(existing) if existing else None
+                if item is not None and item["phase"] not in ("submitted","verified"):
+                    continue
+                result.append(dict(review=review,integration=item))
+                if len(result)==4:
+                    break
+            return result
+
+    def reserve_integration(self,review,grant,bot_id,generation,*,now):
+        from factory_result_integration import integration_plan
+        plan=integration_plan(review,grant,bot_id,generation)
+        if plan is None:
+            return None
+        repo=self.allowed(grant.repository)
+        item=dict(plan=plan,review=review,phase="reserved_unknown",created_at=now,
+                  authority="standing_operator_scope")
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            if not self._integration_review_current(db,review,now):
+                return None
+            count=db.execute("""INSERT OR IGNORE INTO factory_result_integrations
+                VALUES (?,?,?,?)""",(repo,plan["repository_id"],plan["surface_id"],encode(item))).rowcount
+            return item if count==1 else None
+
+    def _integration_current(self,db,item,now):
+        p=item["plan"]
+        repo=self.allowed(p["repository"])
+        row=db.execute("""SELECT body FROM factory_result_integrations
+            WHERE repo=? AND repository_id=? AND surface_id=?""",
+            (repo,p["repository_id"],p["surface_id"])).fetchone()
+        return bool(row and decode(row[0])==item
+            and self._integration_review_current(db,item["review"],now))
+
+    def integration_current(self,item,*,now):
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            return self._integration_current(db,item,now)
+
+    def advance_integration(self,item,phase,*,now,identity=None,ci=None):
+        """Compare and swap exact durable record; never replay a Developer turn."""
+        from factory_result_integration import lineage,integrated_ci
+        p=item["plan"]
+        repo=self.allowed(p["repository"])
+        if (item["phase"],phase) not in {
+                ("reserved_unknown","submitted"),("submitted","verified"),
+                ("submitted","ci_failed"),("verified","notification_reserved_unknown")}:
+            return None
+        next_item=dict(item,phase=phase,updated_at=now)
+        if phase=="submitted":
+            checked=lineage(p,identity.get("sha") if isinstance(identity,dict) else None,identity)
+            if checked is None:
+                return None
+            next_item["identity"]=checked
+        elif phase in ("verified","ci_failed"):
+            from github_ci import ci_record
+            sha=item["identity"]["sha"]
+            observed=ci_record(ci,sha)
+            if (observed is None or (phase=="verified" and integrated_ci(sha,observed) is None)
+                    or (phase=="ci_failed" and observed["status"] not in ("failed","incomplete"))):
+                return None
+            next_item["ci"]=observed
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            if not self._integration_current(db,item,now):
+                return None
+            db.execute("""UPDATE factory_result_integrations SET body=?
+                WHERE repo=? AND repository_id=? AND surface_id=?""",
+                (encode(next_item),repo,p["repository_id"],p["surface_id"]))
+            return next_item
 
     def factory_peer_activity(self,repo,*,now,limit=6):
         """Peer-authored observed artifacts, not a remote worker-state monitor."""
