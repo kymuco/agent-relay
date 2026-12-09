@@ -211,6 +211,11 @@ class NaturalStore:
             db.execute("""CREATE TABLE IF NOT EXISTS factory_revised_decisions (
                 repo TEXT,repository_id INTEGER,surface_id INTEGER,body BLOB NOT NULL,
                 PRIMARY KEY(repo,repository_id,surface_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS factory_resource_turns (
+                id INTEGER PRIMARY KEY,repo TEXT NOT NULL,lane TEXT NOT NULL,
+                reserved_at INTEGER NOT NULL)""")
+            db.execute("""CREATE INDEX IF NOT EXISTS factory_resource_turn_time
+                ON factory_resource_turns(reserved_at,repo)""")
             db.execute("""CREATE TABLE IF NOT EXISTS factory_project_initiatives (
                 repo TEXT,repository_id INTEGER,body BLOB NOT NULL,
                 PRIMARY KEY(repo,repository_id))""")
@@ -1481,6 +1486,22 @@ class NaturalStore:
                 WHERE repo=? AND repository_id=?""",(encode(next_item),repo,grant.repository_id))
             return next_item
 
+    def factory_resource_usage(self,repo,*,now):
+        from factory_resource_management import usage
+        repo=self.allowed(repo)
+        with closing(self.connect()) as db:
+            return usage(db,repo,now)
+
+    def reserve_factory_resource(self,repo,lane,limits,*,now):
+        from factory_resource_management import ResourceLimits,reserve
+        from github_work import ChatRegistry
+        repo=self.allowed(repo)
+        require(type(limits) is ResourceLimits and ChatRegistry.valid_lane(lane),
+                "factory_resource_scope")
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            return reserve(db,repo,lane,now,limits)
+
     def factory_peer_activity(self,repo,*,now,limit=6):
         """Peer-authored observed artifacts, not a remote worker-state monitor."""
         repo=self.allowed(repo)
@@ -1934,6 +1955,13 @@ def factory_peer_awareness(host,repository,*,now=None):
             view["project_agendas"]=[a for g in getattr(host.config,"factory_autonomous_contributions",())
                 if g.repository.casefold()==repository.casefold()
                 for a in [store.project_agenda_history(g)] if a is not None]
+        if getattr(host.config,"factory_resource_management",False) is True:
+            from factory_resource_management import limits_for
+            limits=limits_for(host.config)
+            view["local_resource_usage"]=dict(store.factory_resource_usage(repository,now=instant),
+                global_limit=limits.global_turns,repository_limit=limits.repository_turns,
+                autonomous_parallel_children=limits.parallel_children,
+                measure="reserved_model_turns",authority="none")
         return view
     except (OSError,sqlite3.Error,ProtocolError,ValueError,AttributeError):
         return dict(repository=repository,scan_status="unavailable",peers=[],
