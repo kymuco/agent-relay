@@ -474,3 +474,31 @@ class NaturalTests(unittest.TestCase):
             self.assertTrue(self.store.claim_idle_attention(event,now=now))
         self.assertEqual(seen,set(range(10,22)))
         self.assertEqual(self.store.pending_idle_attention(REPO,now=now),[])
+
+
+    def test_project_awareness_observes_inline_review_only_when_enabled(self):
+        from datetime import datetime,timezone
+        now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.store.mention_login="kymuco"
+        self.store.review_repositories=frozenset({REPO})
+        self.git.comments=[]
+        review=dict(id=80,pull_request_url=f"{API}/repos/{REPO}/pulls/2",
+                    url=f"{API}/repos/{REPO}/pulls/comments/80",path="runtime.py",
+                    commit_id="a"*40,original_commit_id="b"*40,line=42,
+                    original_line=39,side="RIGHT",body="Consider recovery here",
+                    user={"id":2},created_at=STAMP,updated_at=LATER)
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            if path.startswith(f"/repos/{REPO}/pulls/comments?"):
+                return [deepcopy(review)],""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(now)
+        self.assertEqual(self.store.pending_idle_attention(REPO,now=now),[])
+        event,=[x for x in self.store.pending_idle_attention(REPO,now=now,project_events=True)
+                if x["kind"]=="project_review"]
+        self.assertEqual((event["remote_id"],event["path"],event["line"]),(80,"runtime.py",42))
+        self.assertFalse(event["dispatch_allowed"])
+        self.store.review_repositories=frozenset()
+        self.assertFalse(self.store.claim_idle_attention(event,now=now,project_events=True))
