@@ -1362,6 +1362,13 @@ class NaturalStore:
             previous=self._initiative_record(db,grant)
             if not eligible(previous,now):
                 return None
+            if previous and previous["phase"]=="observed_closed":
+                # A stale closure is not an available slot.
+                if previous["grant_sha256"]!=grant.digest:
+                    return None
+                observed=self._initiative_issue(db,grant,previous,now)
+                if observed is None or observed!=previous["issue"] or observed["state"]!="closed":
+                    return None
             agenda=self._initiative_agenda(db,grant,head,now)
             if agenda is None:
                 return None
@@ -1398,6 +1405,8 @@ class NaturalStore:
                 next_item.update(title=checked["title"],
                     body=issue_body(repo,item["head"][1],checked),
                     priority_index=checked["priority_index"])
+        elif phase=="publication_reserved_unknown":
+            next_item["publication_at"]=now
         with closing(self.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
             if not self._initiative_current(db,grant,item,now):
@@ -1406,13 +1415,54 @@ class NaturalStore:
                 WHERE repo=? AND repository_id=?""",(encode(next_item),repo,grant.repository_id))
             return next_item
 
+    def _initiative_issue(self,db,grant,item,now):
+        repo=self.allowed(grant.repository)
+        # Use the fresh identity/scan checks without requiring the old
+        # agenda to remain current after the new Issue changes the project.
+        fresh=self._project_agenda_snapshot(db,grant,*item["head"],now)
+        if fresh is None:
+            return None
+        rows=db.execute("""SELECT o.remote_id,o.number,r.body FROM natural_scan_members m
+            JOIN natural_objects o ON o.repo=m.repo AND o.kind=m.kind AND o.remote_id=m.remote_id
+            JOIN natural_revisions r ON r.repo=m.repo AND r.kind=m.kind
+                AND r.remote_id=m.remote_id AND r.revision=m.revision
+            WHERE m.repo=? AND m.observed_at=? AND o.kind='surface'
+                AND o.surface_kind='issue' AND o.author_id=?
+                AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
+                    WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+                AND 1=(SELECT count(*) FROM natural_revisions x WHERE x.repo=o.repo
+                    AND x.kind=o.kind AND x.remote_id=o.remote_id AND x.updated_at=r.updated_at)""",
+            (repo,fresh["scan_at"],grant.account_id)).fetchall()
+        candidates=[]
+        for rid,number,raw in rows:
+            surface=decode(raw)
+            if (surface["title"]!=item["title"] or surface.get("text")!=item["body"]
+                    or surface.get("body_state")!="natural"):
+                continue
+            created=int(datetime.strptime(surface["created_at"],"%Y-%m-%dT%H:%M:%SZ")
+                .replace(tzinfo=timezone.utc).timestamp())
+            if created<item["publication_at"]:
+                continue
+            versions=db.execute("""SELECT body FROM natural_revisions WHERE repo=?
+                AND kind='surface' AND remote_id=?""",(repo,rid)).fetchall()
+            if any(any(decode(v[0]).get(k)!=surface[k] for k in
+                ("title","body_sha256")) for v in versions):
+                continue
+            candidates.append(dict(remote_id=rid,number=number,state=surface["state"]))
+        if len(candidates)!=1:
+            return None
+        observed=candidates[0]
+        if item.get("issue") and any(item["issue"][k]!=observed[k] for k in ("remote_id","number")):
+            return None
+        return observed
+
     def observe_initiative(self,grant,item,*,now):
         """Reconcile only exact authored issue content in the current scan.
 
         A worker's return text is never a publication receipt. Missing, edited
         or duplicate evidence blocks future automatic publication.
         """
-        if item["phase"] not in ("publication_reserved_unknown","observed_open"):
+        if item["phase"] not in ("publication_reserved_unknown","observed_open","observed_closed"):
             return None
         repo=self.allowed(grant.repository)
         with closing(self.connect()) as db,db:
@@ -1420,42 +1470,8 @@ class NaturalStore:
             if (self._initiative_record(db,grant)!=item
                     or item["grant_sha256"]!=grant.digest):
                 return None
-            # Use the fresh identity/scan checks without requiring the old
-            # agenda to remain current after the new Issue changes the project.
-            fresh=self._project_agenda_snapshot(db,grant,*item["head"],now)
-            if fresh is None:
-                return None
-            rows=db.execute("""SELECT o.remote_id,o.number,r.body FROM natural_scan_members m
-                JOIN natural_objects o ON o.repo=m.repo AND o.kind=m.kind AND o.remote_id=m.remote_id
-                JOIN natural_revisions r ON r.repo=m.repo AND r.kind=m.kind
-                    AND r.remote_id=m.remote_id AND r.revision=m.revision
-                WHERE m.repo=? AND m.observed_at=? AND o.kind='surface'
-                    AND o.surface_kind='issue' AND o.author_id=?
-                    AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
-                        WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
-                    AND 1=(SELECT count(*) FROM natural_revisions x WHERE x.repo=o.repo
-                        AND x.kind=o.kind AND x.remote_id=o.remote_id AND x.updated_at=r.updated_at)""",
-                (repo,fresh["scan_at"],grant.account_id)).fetchall()
-            candidates=[]
-            for rid,number,raw in rows:
-                surface=decode(raw)
-                if (surface["title"]!=item["title"] or surface.get("text")!=item["body"]
-                        or surface.get("body_state")!="natural"):
-                    continue
-                created=int(datetime.strptime(surface["created_at"],"%Y-%m-%dT%H:%M:%SZ")
-                    .replace(tzinfo=timezone.utc).timestamp())
-                if created<item["reserved_at"]:
-                    continue
-                versions=db.execute("""SELECT body FROM natural_revisions WHERE repo=?
-                    AND kind='surface' AND remote_id=?""",(repo,rid)).fetchall()
-                if any(any(decode(v[0]).get(k)!=surface[k] for k in
-                    ("title","body_sha256")) for v in versions):
-                    continue
-                candidates.append(dict(remote_id=rid,number=number,state=surface["state"]))
-            if len(candidates)!=1:
-                return None
-            observed=candidates[0]
-            if item.get("issue") and any(item["issue"][k]!=observed[k] for k in ("remote_id","number")):
+            observed=self._initiative_issue(db,grant,item,now)
+            if observed is None:
                 return None
             phase="observed_open" if observed["state"]=="open" else "observed_closed"
             if item["phase"]==phase:
