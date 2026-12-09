@@ -465,3 +465,21 @@ child branch, recover an unbound objective, or execute the proposed continuation
 Recovery assessment and idle attention share the Coordinator lane lock; active
 owner work remains authoritative. Starting new work removes the private current
 recovery state under the existing history policy.
+
+
+### Factory-06c — Durable parallel Developer assignments
+
+For admitted native streaming Factory batches, Host persists each exact child
+branch, pinned base, lane and instruction before submitting its worker, including
+dynamic reassignment. A child outcome checkpoint precedes the regular result
+checkpoint and further scheduling. A checkpoint failure prevents new dispatch,
+while already running siblings drain. Per-branch history survives lane reuse;
+unsettled assignments become unknown on restart (not proof of submission or
+failure). No automatic replay. Existing non-native batches remain unchanged.
+The private current-task child ledger is validated on load and omitted from
+ordinary feedback. The existing recovery assessment includes child plans,
+outcomes and exact read-only remote head observations in batches of 32 refs.
+Absent means absent at observation time; present is not verified lineage, CI or
+integration. Failed reads remain unavailable. Old tasks can lack the ledger.
+No resumption, automatic branch changes, new grants or Personality calls.
+No extra configuration beyond the existing Factory and recovery opt-ins.

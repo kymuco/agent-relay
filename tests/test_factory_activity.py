@@ -106,3 +106,28 @@ class FactoryActivityTests(TestCase):
         self.assertFalse(restored.settle_factory_recovery(self.wid,0,"late"))
         restored.start("native",repository="owner/native")
         self.assertIsNone(restored.factory_recovery_snapshot())
+
+
+    def test_child_assignments_survive_crash_and_lane_reuse(self):
+        a=dict(lane="developer-01",task="Part A",branch="agentrelay/bot-5/isolated-p-"+"1"*12,
+               base_sha="a"*40)
+        b={**a,"lane":"developer-02","task":"Part B","branch":"agentrelay/bot-5/isolated-p-"+"2"*12}
+        self.assertTrue(self.work.assign_factory_child(self.wid,a))
+        self.assertTrue(self.work.assign_factory_child(self.wid,b))
+        with self.assertRaises(ValueError):
+            self.work.assign_factory_child(self.wid,{**a,"branch":"agentrelay/bot-5/isolated-p-"+"3"*12})
+        with self.assertRaises(ValueError):
+            self.work.assign_factory_child(self.wid,{**a,"branch":"main"})
+        self.assertTrue(self.work.settle_factory_child(self.wid,{**a,"status":"verified",
+            "commit_sha":"b"*40,"remote_verified":True,"ci":{"status":"passed"}}))
+        c={**a,"task":"Part C","branch":"agentrelay/bot-5/isolated-p-"+"3"*12}
+        self.assertTrue(self.work.assign_factory_child(self.wid,c))
+        restored=WorkState(self.path)
+        rows=restored.factory_recovery_snapshot()["children"]
+        self.assertEqual(len(rows),3)
+        self.assertEqual(rows[a["branch"]]["outcome"]["commit_sha"],"b"*40)
+        self.assertEqual(rows[a["branch"]]["phase"],"settled")
+        self.assertEqual(rows[b["branch"]]["phase"],"unknown")
+        self.assertEqual(rows[c["branch"]]["phase"],"unknown")
+        self.assertFalse(restored.assign_factory_child(self.wid,a))
+        self.assertNotIn("factory_children",restored.feedback_snapshot(self.wid))

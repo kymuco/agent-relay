@@ -423,14 +423,20 @@ class MixedWorkersTests(TestCase):
         seq=self.work.reserve_factory_turn(wid,"coordinator","a"*64,"old-controller")
         self.assertTrue(self.work.checkpoint_factory_turn(wid,"coordinator",seq,"acknowledged",
             dict(conversation_id="old-controller",parent_message_id="parent",user_message_id="user",temporary=False)))
+        child=dict(lane="developer-01",task="Independent part",
+                   branch=self.branch+"-p-"+"1"*12,base_sha="a"*40)
+        self.assertTrue(self.work.assign_factory_child(wid,child))
         self.host.work=WorkState(str(self.root/"work.json"))
         return wid,goal
 
     def test_recovery_assesses_once_in_same_coordinator_without_new_work(self):
         wid,goal=self.recovery_fixture()
         self.host._gateway_runtime.personality=Mock()
-        with self.fake_send(),patch("github_work.remote_branch_absent",return_value=True):
+        with self.fake_send(),patch("github_work.remote_branch_absent",return_value=True), \
+             patch("github_work.observe_child_heads",return_value={
+                 self.branch+"-p-"+"1"*12:dict(status="present",head="b"*40)}) as observe:
             result=self.workers.recover_activity(self.host,0)
+            observe.assert_called_once()
             self.assertTrue(result)
             self.assertIsNone(self.workers.recover_activity(self.host,0))
         self.assertEqual(len(self.calls),1)
@@ -438,6 +444,9 @@ class MixedWorkersTests(TestCase):
         prompt=self.calls[0][1]
         self.assertIn(goal,prompt)
         self.assertIn("absent_at_check",prompt)
+        self.assertIn("Independent part",prompt)
+        self.assertIn(self.branch+"-p-"+"1"*12,prompt)
+        self.assertIn('"head": "'+"b"*40+'"',prompt)
         self.assertIn("No writes, delegation",prompt)
         self.assertIn('"phase": "unknown"',prompt)
         self.assertEqual(self.host.work.feedback_snapshot(wid)["status"],"interrupted")

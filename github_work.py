@@ -731,7 +731,8 @@ class BackgroundDeveloper:
 
     def parallel_work(self, *, work_id, repo, branch, base_sha, authorized_task,
                       human_request, instructions, workdir, ci_wait, permitted,
-                      project=None, on_result=None, can_schedule=lambda:True):
+                      project=None, on_result=None, can_schedule=lambda:True,
+                      on_assignment=None, on_settlement=None):
         """Run independent Native chats concurrently; return separate branch evidence.
         Nothing is merged here. The main Developer must reconcile results later.
         """
@@ -745,6 +746,9 @@ class BackgroundDeveloper:
                        and authorized_task==human_request and human_request.strip())
         if on_result is not None and not streaming:
             raise ValueError("dynamic parallel scheduling requires admitted native objective")
+        if (on_assignment is None)!=(on_settlement is None) or (
+                on_assignment is not None and not streaming):
+            raise ValueError("durable child assignments require admitted native scheduling")
         def job(lane,task,observed=()):
             return (lane,self.parallel_clients[lane],task,branch+"-p-"+uuid4().hex[:12],observed)
         jobs=[job(lane,task) for lane,task in zip(sorted(self.parallel_clients),instructions)]
@@ -814,8 +818,24 @@ class BackgroundDeveloper:
         failure=None
         with ThreadPoolExecutor(max_workers=len(self.parallel_clients)) as pool:
             def submit(item):
-                active[pool.submit(run,item)]=item
+                nonlocal failure,draining
+                lane,_,task,child,_=item
+                try:
+                    if on_assignment is not None and on_assignment(dict(
+                            lane=lane,task=task,branch=child,base_sha=base_sha)) is not True:
+                        raise RuntimeError("child assignment checkpoint unavailable")
+                    if not permitted() or not can_schedule():
+                        draining=True
+                        return
+                    active[pool.submit(run,item)]=item
+                except Exception as exc:
+                    # Already running siblings must drain even if a new
+                    # assignment could not be persisted or submitted.
+                    failure=exc
+                    draining=True
             for item in jobs:
+                if draining:
+                    break
                 if permitted() and can_schedule():
                     submit(item)
             while active:
@@ -837,6 +857,8 @@ class BackgroundDeveloper:
                     recent.append(row)
                     if permitted():
                         try:
+                            if on_settlement is not None and on_settlement(row) is not True:
+                                raise RuntimeError("child outcome checkpoint unavailable")
                             if not on_result(row):
                                 failure=RuntimeError("parallel result checkpoint unavailable")
                         except Exception as exc:
@@ -882,6 +904,8 @@ class BackgroundDeveloper:
                                 draining=True
                                 break
                             submit(job(lane,task,tuple(results[-8:])))
+                            if draining:
+                                break
                 except Exception as exc:
                     # Active workers may already have written. Drain and retain
                     # their observations, never retry an ambiguous scheduler turn.
@@ -1012,6 +1036,49 @@ def remote_default_base(workdir: Path, repo: str, *, timeout: int = 30) -> tuple
     if len(refs) != 1 or len(shas) != 1 or not _BRANCH.fullmatch(refs[0][len("refs/heads/"):]):
         raise ValueError("invalid remote default ref")
     return refs[0],shas[0]
+
+
+def observe_child_heads(workdir: Path, repo: str, branches, *, permitted=lambda:True, timeout=30):
+    """Read exact planned refs in batches. No checkout, no inferred success."""
+    names=list(branches)
+    if (not _REPO.fullmatch(repo) or len(set(names))!=len(names)
+            or any(not _BRANCH.fullmatch(b) for b in names)):
+        raise ValueError("invalid child observation scope")
+    result={b:dict(status="unavailable",head=None) for b in names}
+    def git(*args):
+        proc=subprocess.run(["git","-C",str(workdir),*args],
+            capture_output=True,text=True,timeout=timeout,
+            env={**_child_environment(),"GIT_TERMINAL_PROMPT":"0"},check=False)
+        if proc.returncode:
+            raise RuntimeError("git child observation failed")
+        return proc.stdout.strip()
+    if not names or not permitted():
+        return result
+    if not _github_origin_matches(git("remote","get-url","origin"),repo):
+        raise ValueError("local origin does not match allowlisted GitHub repository")
+    for start in range(0,len(names),32):
+        if not permitted():
+            break
+        batch=names[start:start+32]
+        refs={"refs/heads/"+b:b for b in batch}
+        try:
+            raw=git("ls-remote","--heads","origin",*refs)
+            found={}
+            for line in raw.splitlines():
+                parts=line.split()
+                if (len(parts)!=2 or not _SHA.fullmatch(parts[0].lower())
+                        or parts[1] not in refs or parts[1] in found):
+                    raise ValueError("invalid child ref observation")
+                found[parts[1]]=parts[0].lower()
+            if not permitted():
+                break
+            for ref,b in refs.items():
+                result[b]=dict(status="present" if ref in found else "absent_at_check",
+                               head=found.get(ref))
+        except (ValueError,OSError,RuntimeError,subprocess.TimeoutExpired):
+            # A failed batch is unknown, never treated as absent.
+            continue
+    return result
 
 
 def remote_branch_absent(workdir: Path, repo: str, branch: str, *, timeout: int = 30) -> bool:

@@ -4509,6 +4509,8 @@ class AgentRelay:
                     instructions=instructions,workdir=self.work_projects[project],
                     ci_wait=self.config.work_ci_wait_seconds,permitted=permitted,
                     project=project,on_result=lambda row:retain_parallel(row,initial_evidence),
+                    on_assignment=lambda plan:self.work.assign_factory_child(work_id,plan),
+                    on_settlement=lambda row:self.work.settle_factory_child(work_id,row),
                     can_schedule=lambda:not self.work.pending_snapshot() and remote_branch_absent(
                         self.work_projects[project],repo,branch))
                 if not permitted():
@@ -4918,6 +4920,8 @@ class AgentRelay:
                             instructions=instruction,workdir=self.work_projects[project],
                             ci_wait=self.config.work_ci_wait_seconds,permitted=permitted,
                             **({"project":project,"on_result":lambda row:retain_parallel(row,current_evidence),
+                                "on_assignment":lambda plan:self.work.assign_factory_child(work_id,plan),
+                                "on_settlement":lambda row:self.work.settle_factory_child(work_id,row),
                                 "can_schedule":lambda:not self.work.pending_snapshot() and verify_remote_branch(
                                     self.work_projects[project],repo,report.branch,report.commit_sha)}
                                if native_lifecycle else {}))
