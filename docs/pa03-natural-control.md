@@ -421,3 +421,24 @@ notifications. CI changes, branch updates, merges and actor-attributed surface
 state changes are not independently observed by this slice. No new task grant,
 Personality dispatch or GitHub writer. Native read-only instructions are not an
 ACL for the account's connectors.
+
+
+### Factory-06a — Durable active Factory activity checkpoint
+
+Natural owner-admitted Factory work binds the exact original objective and
+source digest/identity, work ID, repository, branch and proposal to the existing
+atomic WorkState before its first worker turn. Each persistent lane keeps the
+latest sequence and phase: reserved before transport, acknowledged before the
+stream, returned after canonical identity checks, or unknown. Only prompt and
+response digests and dispatch/response message identities are retained, not
+worker prompt or response bodies. The exact original owner text is private local
+recovery material; ordinary feedback and history still omit it. No new database,
+permission, synthetic owner request or replay. On restart existing active work
+is still interrupted, and unfinished lane reservations become unknown; a
+returned model response is not proof its decision was applied or external
+changes verified. The record is for the current task only; starting another task
+archives ordinary feedback, not private recovery material. The prior result and
+parallel evidence checkpoints remain separate. Legacy work and idle attention
+retain existing paths. This slice does not recover an objective interrupted
+before binding or persist all in-flight child branch plans; those are later
+recovery work. No automatic resumption or task admission is introduced.
