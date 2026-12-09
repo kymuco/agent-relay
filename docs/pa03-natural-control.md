@@ -624,3 +624,49 @@ manual reconciliation is required. No automatic retry, release, remote
 assignment, new autonomous work admission, or distributed lock is introduced.
 The next step must establish explicit standing owner authorization for
 independent peer-triggered contributions and evidence-linked settlement.
+
+
+### Factory-07d2 — Standing-authority autonomous contribution
+
+The optional local operator setting `FACTORY_AUTONOMOUS_CONTRIBUTIONS`
+is a JSON array (default `[]`, maximum eight) of explicit grants. Each
+grant must identify a configured Native project alias, exact repository,
+numeric repository ID, local agent and account ID, peer and account ID,
+local GitHub login, and the owner's standing goal. Example shape (illustrative
+identities; never copy IDs without verifying them):
+
+```json
+[{"project":"demo","repository":"owner/demo","repository_id":123,
+  "agent":"ragna","account_id":1,"peer":"silverwolf","peer_account_id":2,
+  "github_login":"example-login","goal":"Improve the project's recovery tests"}]
+```
+
+Requires `FACTORY_DISTRIBUTED_DEVELOPMENT_ACK=on` and its existing
+prerequisites. No new permission comes from GitHub comments or a model
+assessment. The grant is an explicit standing operator authority, not
+a technical connector ACL. Use only dedicated, appropriately restricted
+Native accounts and projects. Protected Gateway repositories stay excluded.
+
+On an idle tick after pending natural attention, Host considers current
+unclaimed assessed contributions matching the exact grant identities.
+It acquires the existing Native execution lock and rechecks current
+scope under the stop-generation reservation lock. SQLite consumes the
+exact observation digest once per local surface; WorkState then records
+the standing goal, grant digest, observation digest, generation, and
+isolated branch in a distinct activity schema. No synthetic Telegram
+message, user ID, or DispatchClaims row is produced. A crash between
+stores consumes the claim, never retries it.
+
+The existing Coordinator and Developer pool receives the owner-configured
+goal and the model's assessed local contribution as separate inputs. Host
+checks grant, identity, generation, and observed context before model turns,
+on return, and during verification; the model must keep to the local
+contribution rather than undertake the whole standing goal. Human-readable
+result semantics and exact Git/CI checks are inherited from Native Factory.
+An uncertain return, revoked permission, or changed observation is not
+silently replayed. Autonomous interruption checkpoints deliberately bypass
+the ordinary owner-message recovery path; review/interruption prevents
+another automatic admission until normal operator reconciliation. Native
+connector text restrictions are not a file-level sandbox; independently
+proven consent, remote locking, peer result delivery, and distributed
+settlement remain future work. Neither actor can mint a grant for the other.
