@@ -591,3 +591,9 @@ No synthetic owner request, task reservation, code changes, formal protocol,
 public JSON or automatic delegation. Existing active/idle/recovery peer
 awareness can carry current assessments as untrusted planning context.
 The original human authority remains unchanged. Personality is independent.
+
+The bilateral assessment also fails closed on observed third-party or unreadable
+comments and retains a per-thread monotonic revision cursor in its context.
+Previously observed new revisions cannot be forgotten merely because their
+objects leave a subsequent bounded scan window. This is not a complete remote
+history or a reliable detector of unobserved deletions.
