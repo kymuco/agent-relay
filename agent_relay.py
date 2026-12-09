@@ -229,6 +229,7 @@ class Config:
     factory_idle_attention: bool = False
     factory_idle_native_response: bool = False
     factory_project_awareness: bool = False
+    factory_recovery: bool = False
     collaboration_natural_dialogue: bool = False
     collaboration_project_initiative: bool = False
     collaboration_dynamic_negotiation: bool = False
@@ -281,6 +282,9 @@ class Config:
         project_awareness=os.getenv('FACTORY_PROJECT_AWARENESS_ACK','off').strip().lower()
         if project_awareness not in ('on','off'):
             raise ValueError('FACTORY_PROJECT_AWARENESS_ACK must be on or off')
+        recovery=os.getenv('FACTORY_RECOVERY_ACK','off').strip().lower()
+        if recovery not in ('on','off'):
+            raise ValueError('FACTORY_RECOVERY_ACK must be on or off')
         idle_response=os.getenv('FACTORY_IDLE_NATIVE_RESPONSE_ACK','off').strip().lower()
         if idle_response not in ('on','off'):
             raise ValueError('FACTORY_IDLE_NATIVE_RESPONSE_ACK must be on or off')
@@ -294,6 +298,8 @@ class Config:
         native_activity=os.getenv('FACTORY_NATIVE_CHAT_ACTIVITY_ACK','off').strip().lower()
         if native_activity not in ('on','off'):
             raise ValueError('FACTORY_NATIVE_CHAT_ACTIVITY_ACK must be on or off')
+        if recovery=='on' and native_activity!='on':
+            raise ValueError('Factory recovery requires native chat activity')
         factory_review=os.getenv('COLLABORATION_FACTORY_REVIEW_OBSERVE','off').strip().lower()
         if factory_review not in ('on','off'):
             raise ValueError('COLLABORATION_FACTORY_REVIEW_OBSERVE must be on or off')
@@ -489,6 +495,7 @@ class Config:
             factory_idle_attention=idle_attention=='on',
             factory_idle_native_response=idle_response=='on',
             factory_project_awareness=project_awareness=='on',
+            factory_recovery=recovery=='on',
             collaboration_natural_dialogue=os.getenv('COLLABORATION_NATURAL_DIALOGUE','off').strip().lower()=='on',
             collaboration_project_initiative=os.getenv('COLLABORATION_PROJECT_INITIATIVE','off').strip().lower()=='on',
             collaboration_dynamic_negotiation=os.getenv('COLLABORATION_DYNAMIC_NEGOTIATION','off').strip().lower()=='on',
@@ -796,6 +803,13 @@ class AgentRelay:
                     raise ValueError("Native chat activity requires admitted Factory scope and explicit GitHub login")
             if getattr(config,"factory_idle_native_response",False) and not getattr(config,"factory_idle_attention",False):
                 raise ValueError("Idle native response requires idle attention")
+            if getattr(config,"factory_recovery",False):
+                from gateway_trusted_workers import TrustedNativeWorkers
+                workers=getattr(self._gateway_runtime,"native_workers",None)
+                if (not config.factory_native_chat_activity or type(workers) is not TrustedNativeWorkers
+                        or not workers.factory_enabled or not config.work_github_login
+                        or not any(workers.allowed(self,alias,repo) for alias,repo in workers.projects.items())):
+                    raise ValueError("Factory recovery requires admitted Native Factory and explicit GitHub login")
             if getattr(config,"factory_project_awareness",False) and not getattr(config,"factory_idle_attention",False):
                 raise ValueError("Project awareness requires idle attention")
             if getattr(config,"factory_idle_attention",False):
@@ -3007,9 +3021,39 @@ class AgentRelay:
                 cp["branch"]+" @ "+cp["head_sha"]+"\n"+
                 "Both assessments approved · "+result["completion_sha256"]+"\nNo default branch merge."})
 
+    def _tick_factory_recovery(self):
+        if (not getattr(self.config,"factory_recovery",False) or self.control.paused
+                or self._shutdown.is_set() or self.work is None):
+            return
+        old=getattr(self,"_factory_recovery_thread",None)
+        if old is not None and old.is_alive():
+            return
+        if time.monotonic()<getattr(self,"_factory_recovery_next_poll",0):
+            return
+        self._factory_recovery_next_poll=time.monotonic()+10
+        saved=self.work.factory_recovery_snapshot()
+        if saved is None or saved["recovery"] is not None:
+            return
+        from gateway_trusted_workers import TrustedNativeWorkers
+        workers=getattr(getattr(self,"_gateway_runtime",None),"native_workers",None)
+        if type(workers) is not TrustedNativeWorkers:
+            return
+        generation=self.control.generation()
+        def assess():
+            try:
+                workers.recover_activity(self,generation)
+            except Exception as exc:
+                LOG.warning("Factory recovery assessment deferred (%s)",type(exc).__name__)
+        self._factory_recovery_thread=threading.Thread(target=assess,
+            name="AgentRelayFactoryRecovery",daemon=True)
+        self._start_managed_thread(self._factory_recovery_thread)
+
     def _tick_factory_idle_attention(self):
         if (not getattr(self.config,"factory_idle_attention",False)
                 or self.control.paused or self._shutdown.is_set()):
+            return
+        recovery_thread=getattr(self,"_factory_recovery_thread",None)
+        if recovery_thread is not None and recovery_thread.is_alive():
             return
         old=getattr(self,"_factory_idle_thread",None)
         if old is not None and old.is_alive():
@@ -7327,6 +7371,7 @@ class AgentRelay:
                 self._tick_agency_runtime()
                 self._tick_collaboration()
                 self._tick_natural_observation()
+                self._tick_factory_recovery()
                 self._tick_factory_idle_attention()
                 updates = self.api.call('getUpdates', {
                     'offset': self.cursor.offset,
