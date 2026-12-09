@@ -126,3 +126,27 @@ def interrupted(activity,record):
             row["phase"]="unknown"
     validate(item,record)
     return item
+
+
+def validate_recovery(item,record):
+    check(type(item) is dict and set(item)=={
+        "schema","sequence","generation","phase","assessment"}
+        and item["schema"]=="agentrelay.factory-recovery.v1"
+        and "factory_activity" in record and record["status"]=="interrupted"
+        and type(item["sequence"]) is int
+        and item["sequence"]==record["factory_activity"]["sequence"]
+        and type(item["generation"]) is int
+        and item["generation"]==record["factory_activity"]["source"]["generation"]
+        and item["phase"] in ("reserved","returned","unknown"))
+    report=item["assessment"]
+    check((item["phase"]=="returned" and type(report) is str
+           and bool(report.strip()) and len(report.encode("utf-8"))<=24000)
+          or (item["phase"]!="returned" and report is None))
+
+
+def new_recovery(record):
+    activity=record["factory_activity"]
+    item=dict(schema="agentrelay.factory-recovery.v1",sequence=activity["sequence"],
+        generation=activity["source"]["generation"],phase="reserved",assessment=None)
+    validate_recovery(item,record)
+    return item

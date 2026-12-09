@@ -347,6 +347,8 @@ class WorkState:
                         self.event_journal.validate(event)
                 if "factory_activity" in saved:
                     factory_activity.validate(saved["factory_activity"],saved)
+                if "factory_recovery" in saved:
+                    factory_activity.validate_recovery(saved["factory_recovery"],saved)
                 self._event_outbox = pending_events
                 self.record = saved
             except (OSError, ValueError, UnicodeError) as exc:
@@ -361,6 +363,10 @@ class WorkState:
             if item!=self.record["factory_activity"]:
                 self.record["factory_activity"]=item
                 changed=True
+        recovery=self.record.get("factory_recovery")
+        if recovery is not None and recovery["phase"]=="reserved":
+            self.record["factory_recovery"]={**recovery,"phase":"unknown"}
+            changed=True
         if changed:
             self._write()
         self.flush_events()
@@ -537,6 +543,39 @@ class WorkState:
                 return None
             item=self.record.get("factory_activity")
             return deepcopy(item) if item is not None else None
+
+    def factory_recovery_snapshot(self):
+        """Exact current interrupted activity, never a resumed execution grant."""
+        from copy import deepcopy
+        with self._lock:
+            if self.record["status"]!="interrupted" or "factory_activity" not in self.record:
+                return None
+            return deepcopy(dict(activity=self.record["factory_activity"],
+                feedback=snapshot(self.record),recovery=self.record.get("factory_recovery")))
+
+    def claim_factory_recovery(self,work_id,sequence,generation):
+        with self._lock:
+            item=self.record.get("factory_activity")
+            if (self.record["id"]!=work_id or self.record["status"]!="interrupted"
+                    or item is None or "factory_recovery" in self.record
+                    or item["sequence"]!=sequence or item["source"]["generation"]!=generation):
+                return False
+            self.record["factory_recovery"]=factory_activity.new_recovery(self.record)
+            self._write()
+            return True
+
+    def settle_factory_recovery(self,work_id,sequence,assessment):
+        with self._lock:
+            item=self.record.get("factory_recovery")
+            if (self.record["id"]!=work_id or self.record["status"]!="interrupted"
+                    or item is None or item["sequence"]!=sequence or item["phase"]!="reserved"):
+                return False
+            item={**item,"phase":"returned" if assessment is not None else "unknown",
+                  "assessment":assessment}
+            factory_activity.validate_recovery(item,self.record)
+            self.record["factory_recovery"]=item
+            self._write()
+            return True
 
     def checkpoint_result(self, work_id: int, result: dict[str, Any]) -> bool:
         """Persist observed evidence before review/Telegram, only for active task."""
