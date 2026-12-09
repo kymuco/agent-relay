@@ -233,6 +233,7 @@ class Config:
     factory_shared_agreement: bool = False
     factory_distributed_development: bool = False
     factory_autonomous_contributions: tuple = ()
+    factory_result_exchange: bool = False
     factory_recovery: bool = False
     factory_continuation: bool = False
     factory_continuous: bool = False
@@ -287,6 +288,11 @@ class Config:
         load_dotenv(env_file)
         from factory_contribution import parse_grants
         autonomous_contributions=parse_grants(os.getenv('FACTORY_AUTONOMOUS_CONTRIBUTIONS','[]'))
+        result_exchange=os.getenv('FACTORY_RESULT_EXCHANGE_ACK','off').strip().lower()
+        if result_exchange not in ('on','off'):
+            raise ValueError('FACTORY_RESULT_EXCHANGE_ACK must be on or off')
+        if result_exchange=='on' and not autonomous_contributions:
+            raise ValueError('Result exchange requires standing contribution grants')
         distributed_development=os.getenv('FACTORY_DISTRIBUTED_DEVELOPMENT_ACK','off').strip().lower()
         if distributed_development not in ('on','off'):
             raise ValueError('FACTORY_DISTRIBUTED_DEVELOPMENT_ACK must be on or off')
@@ -534,6 +540,7 @@ class Config:
             factory_shared_agreement=shared_agreement=='on',
             factory_distributed_development=distributed_development=='on',
             factory_autonomous_contributions=autonomous_contributions,
+            factory_result_exchange=result_exchange=='on',
             factory_recovery=recovery=='on',
             factory_continuation=continuation=='on',
             factory_continuous=continuous=='on',
@@ -856,6 +863,9 @@ class AgentRelay:
                         or not workers.factory_enabled or not config.work_github_login
                         or not any(workers.allowed(self,alias,repo) for alias,repo in workers.projects.items())):
                     raise ValueError("Factory recovery requires admitted Native Factory and explicit GitHub login")
+            if getattr(config,"factory_result_exchange",False) and (
+                    not getattr(config,"factory_autonomous_contributions",()) or not config.work_ci_verify):
+                raise ValueError("Result exchange requires standing contribution grants and cloud CI")
             if getattr(config,"factory_autonomous_contributions",()) and (
                     not getattr(config,"factory_distributed_development",False)):
                 raise ValueError("Autonomous contributions require distributed development")
@@ -3202,6 +3212,9 @@ class AgentRelay:
             # No peer text is a human message. A separate, operator-configured
             # authority can admit one observed local contribution when idle.
             if permitted() and getattr(self.config,"factory_autonomous_contributions",()):
+                if (getattr(self.config,"factory_result_exchange",False)
+                        and workers.try_review_contribution_results(self,generation)):
+                    return
                 workers.try_autonomous_contribution(self,generation)
         except Exception as exc:
             LOG.warning("Idle attention deferred (%s)",type(exc).__name__)
