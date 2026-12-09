@@ -525,9 +525,11 @@ class NaturalStore:
         return sorted(view["mentions"],key=lambda event:(
             event["kind"]!="direct_text_mention",event["updated_at"],event["remote_id"]))
 
-    def claim_idle_attention(self,event,*,now,project_events=False):
+    def claim_idle_attention(self,event,*,now,project_events=False,proactive_offer=False):
         """Reserve one observed revision before dispatch; never replay after uncertainty."""
         repo=self.allowed(event["repository"])
+        if proactive_offer and (not project_events or not is_proactive_surface(event)):
+            return False
         view=self.factory_mentions(repo,limit=8,attention_now=now,
             project_events=project_events,pending_only=True)
         if view is None or event not in view["mentions"]:
@@ -544,6 +546,21 @@ class NaturalStore:
                     or (event["object_kind"]=="review_comment" and
                         (repo not in self.review_repositories or not decode(scan[2]).get("review_observed")))):
                 return False
+            if proactive_offer:
+                # A publication-capable turn must refer to a current, exact
+                # newly observed open surface, not merely a retained revision.
+                member=db.execute("""SELECT 1 FROM natural_scan_members
+                    WHERE repo=? AND kind='surface' AND remote_id=? AND revision=?
+                    AND observed_at=?""",(repo,event["remote_id"],event["revision_sha256"],scan[1])).fetchone()
+                if member is None:
+                    return False
+                # Only one proactive opportunity per original surface, even
+                # if its event is later presented under a different revision.
+                earlier=db.execute("""SELECT 1 FROM factory_idle_attention WHERE repo=?
+                    AND repository_id=? AND kind='surface' AND remote_id=? LIMIT 1""",
+                    (repo,event["repository_id"],event["remote_id"])).fetchone()
+                if earlier is not None:
+                    return False
             return db.execute("""INSERT OR IGNORE INTO factory_idle_attention
                 VALUES (?,?,?,?,?,?,'claimed')""",(*self.idle_attention_key(event),now)).rowcount==1
 
@@ -700,6 +717,16 @@ def factory_awareness(host,repository,*,include_mentions=True):
         # An optional observation failure cannot block existing factory work.
         return dict(repository=repository,scan_status="unavailable",surfaces=[],
                     history_complete=False,authority="none",publication_allowed=False)
+
+
+def is_proactive_surface(event):
+    """Only an observed new open peer surface can motivate a proactive offer."""
+    return (type(event) is dict and event.get("kind")=="project_surface"
+            and event.get("object_kind")=="surface" and event.get("state")=="open"
+            and event.get("surface_kind") in ("issue","pr")
+            and positive(event.get("repository_id")) and positive(event.get("remote_id"))
+            and positive(event.get("number")) and event.get("authority")=="none"
+            and event.get("dispatch_allowed") is False)
 
 
 def factory_peer_awareness(host,repository,*,now=None):
