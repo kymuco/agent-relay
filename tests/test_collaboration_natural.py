@@ -642,6 +642,10 @@ class NaturalTests(unittest.TestCase):
         self.scan(now+1)
         self.assertEqual(restored.factory_agreement_assessments(REPO,now=now+1),[])
         self.assertFalse(restored.record_agreement_assessment(context,proposal,now=now+1))
+        self.git.comments.pop()
+        self.scan(now+2)
+        self.assertEqual(restored.factory_agreement_assessments(REPO,now=now+2),[])
+        self.assertFalse(restored.record_agreement_assessment(context,proposal,now=now+2))
 
     def test_agreement_context_rejects_one_sided_or_ambiguous_discussion(self):
         from datetime import datetime,timezone
@@ -658,6 +662,10 @@ class NaturalTests(unittest.TestCase):
         self.git.comments.append(message(1,11,"Acceptance",updated=LATER))
         self.scan(now+1)
         self.assertIsNotNone(self.store.agreement_context(REPO,1,"silverwolf",now=now+1))
+        self.git.comments.append(message(1,12,"Third-party objection",user=3,updated=LATER))
+        self.scan(now+2)
+        self.assertIsNone(self.store.agreement_context(REPO,1,"silverwolf",now=now+2))
+        self.git.comments.pop()
         self.git.comments[1]["body"]="Not accepted"
         self.scan(now+2)
         self.assertIsNone(self.store.agreement_context(REPO,1,"silverwolf",now=now+2))
