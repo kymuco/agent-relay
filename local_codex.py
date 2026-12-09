@@ -24,6 +24,7 @@ from typing import Any
 from work_feedback import HISTORY_LIMIT, TERMINAL, result_record, snapshot
 from artifact_registry import artifact_records, withhold_artifacts
 from agent_events import EventJournal, STATUS_EVENTS, transition_event
+import factory_activity
 
 _ALIAS = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 _ALLOWED_ENV = {
@@ -344,13 +345,23 @@ class WorkState:
                 if self.event_journal is not None:
                     for event in pending_events:
                         self.event_journal.validate(event)
+                if "factory_activity" in saved:
+                    factory_activity.validate(saved["factory_activity"],saved)
                 self._event_outbox = pending_events
                 self.record = saved
             except (OSError, ValueError, UnicodeError) as exc:
                 raise ValueError("Work state unreadable; refusing local work") from exc
         self._event_state = (self.record["id"], self.record["status"])
+        changed=False
         if self.record["status"] in self.ACTIVE:
             self.record["status"] = "interrupted"
+            changed=True
+        if "factory_activity" in self.record:
+            item=factory_activity.interrupted(self.record["factory_activity"],self.record)
+            if item!=self.record["factory_activity"]:
+                self.record["factory_activity"]=item
+                changed=True
+        if changed:
             self._write()
         self.flush_events()
 
@@ -480,6 +491,52 @@ class WorkState:
                 self.record["result"] = result_record(result, len(pending))
             self._write()
             return real_status
+
+    def bind_factory_activity(self,work_id,objective,source):
+        """Persist the exact already-admitted owner goal; not a recovery grant."""
+        with self._lock:
+            if (self.record["id"]!=work_id or self._cancel.is_set()
+                    or self.record["status"] not in self.ACTIVE):
+                return False
+            candidate=factory_activity.new_activity(self.record,objective,source)
+            existing=self.record.get("factory_activity")
+            if existing is not None:
+                return all(existing[k]==candidate[k] for k in ("schema","objective","source","binding"))
+            self.record["factory_activity"]=candidate
+            self._write()
+            return True
+
+    def reserve_factory_turn(self,work_id,lane,prompt_sha256,conversation_id):
+        with self._lock:
+            if (self.record["id"]!=work_id or self._cancel.is_set()
+                    or self.record["status"] not in self.ACTIVE
+                    or "factory_activity" not in self.record):
+                return None
+            item,sequence=factory_activity.reserve(self.record["factory_activity"],self.record,
+                lane,prompt_sha256,conversation_id)
+            self.record["factory_activity"]=item
+            self._write()
+            return sequence
+
+    def checkpoint_factory_turn(self,work_id,lane,sequence,phase,evidence=None):
+        with self._lock:
+            if (self.record["id"]!=work_id or self._cancel.is_set()
+                    or self.record["status"] not in self.ACTIVE
+                    or "factory_activity" not in self.record):
+                return False
+            self.record["factory_activity"]=factory_activity.transition(
+                self.record["factory_activity"],self.record,lane,sequence,phase,evidence)
+            self._write()
+            return True
+
+    def factory_activity_snapshot(self,work_id):
+        """Private current-task recovery material; not included in public feedback."""
+        from copy import deepcopy
+        with self._lock:
+            if self.record["id"]!=work_id:
+                return None
+            item=self.record.get("factory_activity")
+            return deepcopy(item) if item is not None else None
 
     def checkpoint_result(self, work_id: int, result: dict[str, Any]) -> bool:
         """Persist observed evidence before review/Telegram, only for active task."""
