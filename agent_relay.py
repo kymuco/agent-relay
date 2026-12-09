@@ -232,6 +232,7 @@ class Config:
     factory_proactive_assistance: bool = False
     factory_shared_agreement: bool = False
     factory_distributed_development: bool = False
+    factory_autonomous_contributions: tuple = ()
     factory_recovery: bool = False
     factory_continuation: bool = False
     factory_continuous: bool = False
@@ -284,9 +285,13 @@ class Config:
         if os.getenv('AGENTRELAY_ENV_FILE') and not env_file.is_file():
             raise ValueError('Selected AGENTRELAY_ENV_FILE does not exist')
         load_dotenv(env_file)
+        from factory_contribution import parse_grants
+        autonomous_contributions=parse_grants(os.getenv('FACTORY_AUTONOMOUS_CONTRIBUTIONS','[]'))
         distributed_development=os.getenv('FACTORY_DISTRIBUTED_DEVELOPMENT_ACK','off').strip().lower()
         if distributed_development not in ('on','off'):
             raise ValueError('FACTORY_DISTRIBUTED_DEVELOPMENT_ACK must be on or off')
+        if autonomous_contributions and distributed_development!='on':
+            raise ValueError('Autonomous contributions require distributed development')
         shared_agreement=os.getenv('FACTORY_SHARED_AGREEMENT_ACK','off').strip().lower()
         if shared_agreement not in ('on','off'):
             raise ValueError('FACTORY_SHARED_AGREEMENT_ACK must be on or off')
@@ -528,6 +533,7 @@ class Config:
             factory_proactive_assistance=proactive_assistance=='on',
             factory_shared_agreement=shared_agreement=='on',
             factory_distributed_development=distributed_development=='on',
+            factory_autonomous_contributions=autonomous_contributions,
             factory_recovery=recovery=='on',
             factory_continuation=continuation=='on',
             factory_continuous=continuous=='on',
@@ -850,6 +856,9 @@ class AgentRelay:
                         or not workers.factory_enabled or not config.work_github_login
                         or not any(workers.allowed(self,alias,repo) for alias,repo in workers.projects.items())):
                     raise ValueError("Factory recovery requires admitted Native Factory and explicit GitHub login")
+            if getattr(config,"factory_autonomous_contributions",()) and (
+                    not getattr(config,"factory_distributed_development",False)):
+                raise ValueError("Autonomous contributions require distributed development")
             if getattr(config,"factory_distributed_development",False) and (
                     not getattr(config,"factory_shared_agreement",False)
                     or not getattr(config,"factory_native_chat_activity",False)):
@@ -3190,6 +3199,10 @@ class AgentRelay:
                             store.settle_idle_attention(event,returned=returned)
                     if claimed:
                         return
+            # No peer text is a human message. A separate, operator-configured
+            # authority can admit one observed local contribution when idle.
+            if permitted() and getattr(self.config,"factory_autonomous_contributions",()):
+                workers.try_autonomous_contribution(self,generation)
         except Exception as exc:
             LOG.warning("Idle attention deferred (%s)",type(exc).__name__)
 
@@ -4408,7 +4421,13 @@ class AgentRelay:
                         and current['dispatch']['state'] == 'bound'
                         and (not current.get('integration_branch')
                              or (fresh_branch and branch == current['integration_branch'])))
-        permitted = lambda: self._run_permitted(generation) and self.work.active(work_id) and mission_live()
+        from factory_contribution import AutonomousContribution
+        def contribution_live():
+            if type(native_admission) is not AutonomousContribution:
+                return True
+            workers=getattr(getattr(self,"_gateway_runtime",None),"native_workers",None)
+            return workers is not None and workers.autonomous_scope(self,native_admission)
+        permitted = lambda: self._run_permitted(generation) and self.work.active(work_id) and mission_live() and contribution_live()
         if not permitted():
             return
         repo = self.work_repos[project]
@@ -5261,7 +5280,8 @@ class AgentRelay:
             evidence = json.loads(review_data)
             evidence['coordinator_summary'] = message
             status = self.control.admit(generation, lambda: self.work.finalize(
-                work_id, target_status, rounds, title, result=evidence) if mission_live() else None)
+                work_id, target_status, rounds, title, result=evidence)
+                if mission_live() and contribution_live() else None)
             if status is None:
                 return
             final_snapshot = self.work.feedback_snapshot(work_id)
