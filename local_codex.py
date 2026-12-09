@@ -349,6 +349,8 @@ class WorkState:
                     factory_activity.validate(saved["factory_activity"],saved)
                 if "factory_recovery" in saved:
                     factory_activity.validate_recovery(saved["factory_recovery"],saved)
+                if "factory_children" in saved:
+                    factory_activity.validate_children(saved["factory_children"],saved)
                 self._event_outbox = pending_events
                 self.record = saved
             except (OSError, ValueError, UnicodeError) as exc:
@@ -362,6 +364,11 @@ class WorkState:
             item=factory_activity.interrupted(self.record["factory_activity"],self.record)
             if item!=self.record["factory_activity"]:
                 self.record["factory_activity"]=item
+                changed=True
+        if "factory_children" in self.record:
+            children=factory_activity.interrupt_children(self.record["factory_children"],self.record)
+            if children!=self.record["factory_children"]:
+                self.record["factory_children"]=children
                 changed=True
         recovery=self.record.get("factory_recovery")
         if recovery is not None and recovery["phase"]=="reserved":
@@ -544,6 +551,29 @@ class WorkState:
             item=self.record.get("factory_activity")
             return deepcopy(item) if item is not None else None
 
+    def assign_factory_child(self,work_id,plan):
+        """Persist exact child branch and task before scheduling its worker."""
+        with self._lock:
+            if (self.record["id"]!=work_id or self._cancel.is_set()
+                    or self.record["status"] not in self.ACTIVE
+                    or "factory_activity" not in self.record):
+                return False
+            self.record["factory_children"]=factory_activity.assign_child(
+                self.record.get("factory_children",{}),self.record,plan)
+            self._write()
+            return True
+
+    def settle_factory_child(self,work_id,result):
+        with self._lock:
+            if (self.record["id"]!=work_id or self._cancel.is_set()
+                    or self.record["status"] not in self.ACTIVE
+                    or "factory_children" not in self.record):
+                return False
+            self.record["factory_children"]=factory_activity.settle_child(
+                self.record["factory_children"],self.record,result)
+            self._write()
+            return True
+
     def factory_recovery_snapshot(self):
         """Exact current interrupted activity, never a resumed execution grant."""
         from copy import deepcopy
@@ -551,7 +581,8 @@ class WorkState:
             if self.record["status"]!="interrupted" or "factory_activity" not in self.record:
                 return None
             return deepcopy(dict(activity=self.record["factory_activity"],
-                feedback=snapshot(self.record),recovery=self.record.get("factory_recovery")))
+                feedback=snapshot(self.record),recovery=self.record.get("factory_recovery"),
+                children=self.record.get("factory_children",{})))
 
     def claim_factory_recovery(self,work_id,sequence,generation):
         with self._lock:
