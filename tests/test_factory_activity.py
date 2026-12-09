@@ -195,3 +195,52 @@ class FactoryActivityTests(TestCase):
                 record["result"]["remote_verified"]=False
             with self.subTest(change=change):
                 self.assertIsNone(continuation_base(record))
+
+
+    @staticmethod
+    def passed_result(evidence,sha):
+        return {**evidence,"commit_sha":sha,"ci":dict(status="passed",commit_sha=sha,
+            run_ids=[1],run_count=1,observed_at="2026-12-09T12:00:00+00:00")}
+
+    def test_continuous_successors_persist_chain_and_resume_only_clean_boundary(self):
+        state,evidence=self.continuation_fixture()
+        self.assertTrue(state.claim_factory_continuation(self.wid,"a"*40,0,continuous=True))
+        self.assertTrue(state.dispatch_factory_continuation(self.wid,"First part"))
+        self.assertTrue(state.settle_factory_continuation(self.wid,note="First",
+            result=self.passed_result(evidence,"d"*40),continuous=True))
+        self.assertTrue(state.active(self.wid))
+        self.assertIsNone(state.factory_recovery_snapshot())
+        restored=WorkState(self.path)
+        self.assertIsNone(restored.factory_recovery_snapshot()["continuation_base"])
+        self.assertEqual(restored.factory_recovery_snapshot(continuous=True)["continuation_base"],"d"*40)
+        self.assertTrue(restored.claim_factory_continuation(self.wid,"d"*40,0,continuous=True))
+        self.assertTrue(restored.dispatch_factory_continuation(self.wid,"Second part"))
+        self.assertTrue(restored.settle_factory_continuation(self.wid,note="Second",
+            result=self.passed_result(evidence,"e"*40),continuous=True))
+        saved=restored.factory_recovery_snapshot(continuous=True)
+        self.assertEqual(saved["continuation_base"],"e"*40)
+        self.assertEqual(saved["successors"][0]["new_sha"],"d"*40)
+        self.assertTrue(restored.claim_factory_continuation(self.wid,"e"*40,0,continuous=True))
+        self.assertTrue(restored.settle_factory_continuation(self.wid,note="Coordinator finished; review"))
+        self.assertEqual(WorkState(self.path).feedback_snapshot(self.wid)["status"],"needs_review")
+
+    def test_continuous_needs_matching_passed_ci_and_respects_stop(self):
+        state,evidence=self.continuation_fixture()
+        self.assertTrue(state.claim_factory_continuation(self.wid,"a"*40,0,continuous=True))
+        self.assertTrue(state.dispatch_factory_continuation(self.wid,"Remaining"))
+        self.assertTrue(state.settle_factory_continuation(self.wid,note="CI unavailable",
+            result={**evidence,"commit_sha":"d"*40},continuous=True))
+        self.assertEqual(state.feedback_snapshot(self.wid)["status"],"needs_review")
+        self.assertIsNone(state.factory_recovery_snapshot(continuous=True))
+        self.assertFalse(state.claim_factory_continuation(self.wid,"d"*40,0,continuous=True))
+
+    def test_continuous_clean_boundary_can_stop_without_replay(self):
+        state,evidence=self.continuation_fixture()
+        state.claim_factory_continuation(self.wid,"a"*40,0,continuous=True)
+        state.dispatch_factory_continuation(self.wid,"Remaining")
+        state.settle_factory_continuation(self.wid,note="Passed",result=self.passed_result(evidence,"d"*40),
+            continuous=True)
+        self.assertTrue(state.stop(expected_id=self.wid))
+        restored=WorkState(self.path)
+        self.assertIsNone(restored.factory_recovery_snapshot(continuous=True))
+        self.assertFalse(restored.claim_factory_continuation(self.wid,"d"*40,0,continuous=True))
