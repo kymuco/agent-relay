@@ -550,13 +550,14 @@ class NaturalStore:
                 VALUES (?,?,?,?)""",(repo,a["repository_id"],a["surface_id"],encode(item))).rowcount
             return item if count==1 else None
 
-    def _result_candidates(self,db,repo,peer,repository_id,grant_sha256,now):
+    def _result_candidates(self,db,repo,peer,repository_id,grant_sha256,now,*,surface_id=None):
         from factory_result_exchange import agreement_url,result_links
         rows=db.execute("""SELECT body FROM factory_result_exchange x
-            WHERE repo=? AND repository_id=? AND NOT EXISTS
+            WHERE repo=? AND repository_id=? AND
+            ((? IS NOT NULL AND x.surface_id=?) OR (? IS NULL AND NOT EXISTS
             (SELECT 1 FROM factory_result_reviews r WHERE r.repo=x.repo
-                AND r.repository_id=x.repository_id AND r.surface_id=x.surface_id)
-            ORDER BY rowid DESC LIMIT 32""",(repo,repository_id)).fetchall()
+                AND r.repository_id=x.repository_id AND r.surface_id=x.surface_id)))
+            ORDER BY rowid DESC LIMIT 32""",(repo,repository_id,surface_id,surface_id,surface_id)).fetchall()
         result=[]
         for (raw,) in rows:
             local=decode(raw)
@@ -644,21 +645,8 @@ class NaturalStore:
                 (repo,a["repository_id"],a["surface_id"])).fetchone()
             if row is None or decode(row[0])!=evidence:
                 return False
-            if not self._result_context_current(db,pair["local"]["reservation"],now):
-                return False
-            claim=pair["peer_claim"]
-            current=db.execute("""SELECT r.revision,r.body FROM natural_scan_members m
-                JOIN natural_objects o ON o.repo=m.repo AND o.kind=m.kind AND o.remote_id=m.remote_id
-                JOIN natural_revisions r ON r.repo=m.repo AND r.kind=m.kind
-                    AND r.remote_id=m.remote_id AND r.revision=m.revision
-                WHERE m.repo=? AND m.kind='surface' AND m.remote_id=? AND o.author_id=?
-                AND m.observed_at=(SELECT last_success FROM natural_scans WHERE repo=?)
-                AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
-                    WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
-                AND 1=(SELECT count(*) FROM natural_revisions x WHERE x.repo=o.repo
-                    AND x.kind=o.kind AND x.remote_id=o.remote_id AND x.updated_at=r.updated_at)""",
-                (repo,claim["remote_id"],claim["author_account_id"],repo)).fetchone()
-            return bool(current and current[0]==claim["revision"] and decode(current[1])["state"]=="open")
+            return pair in self._result_candidates(db,repo,a["peer"],a["repository_id"],
+                pair["local"]["grant_sha256"],now,surface_id=a["surface_id"])
 
     def settle_result_review(self,evidence,summary):
         """Store an interpretation, not a merge verdict or execution grant."""
