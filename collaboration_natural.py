@@ -191,6 +191,11 @@ class NaturalStore:
                 repo TEXT,repository_id INTEGER,surface_id INTEGER,peer TEXT,
                 context_sha256 TEXT,recorded_at INTEGER,body BLOB NOT NULL,
                 PRIMARY KEY(repo,repository_id,surface_id,peer,context_sha256))""")
+            # One contribution per local agent and observed surface. A later
+            # interpretation or uncertain launch cannot silently reset the claim.
+            db.execute("""CREATE TABLE IF NOT EXISTS factory_contributions (
+                repo TEXT,repository_id INTEGER,surface_id INTEGER,body BLOB NOT NULL,
+                PRIMARY KEY(repo,repository_id,surface_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS factory_idle_attention (
                 repo TEXT,repository_id INTEGER,kind TEXT,remote_id INTEGER,revision TEXT,
                 claimed_at INTEGER,state TEXT NOT NULL,
@@ -425,6 +430,64 @@ class NaturalStore:
                 if len(result)==limit:
                     break
             return result
+
+    def reserve_factory_contribution(self,repo,kind,number,binding,*,now):
+        """Bind current assessed responsibility to already owner-admitted work.
+
+        Called by the trusted Native route only; this ledger never grants work.
+        Claims are not reusable even when an observed agreement changes.
+        """
+        repo=self.allowed(repo)
+        from collaboration_protocol import DIGEST_RE
+        from capability_gateway import BRANCH
+        require(kind in ("issue","pr") and positive(number)
+                and type(binding) is dict and set(binding)=={
+                    "work_id","branch","proposal_id","request_sha256","generation"}
+                and positive(binding["work_id"])
+                and matches(binding["branch"],BRANCH)
+                and matches(binding["proposal_id"],DIGEST_RE)
+                and matches(binding["request_sha256"],DIGEST_RE)
+                and type(binding["generation"]) is int and binding["generation"]>=0,
+                "factory_contribution_binding")
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            candidates=[]
+            for peer in sorted(set(self.accounts)-{self.agent}):
+                context=self._agreement_context(db,repo,number,peer,now)
+                if context is None or context["surface_kind"]!=kind:
+                    continue
+                digest=hashlib.sha256(encode(context)).hexdigest()
+                row=db.execute("""SELECT body FROM factory_agreement_assessments
+                    WHERE repo=? AND repository_id=? AND surface_id=? AND peer=?
+                    AND context_sha256=?""",(repo,context["repository_id"],
+                        context["surface_id"],peer,digest)).fetchone()
+                if row is not None:
+                    assessment=decode(row[0])
+                    candidates.append(dict(assessment=assessment,binding=dict(binding),
+                        kind=kind,authority="none",dispatch_allowed=False))
+            if len(candidates)!=1:
+                return None
+            item=candidates[0]
+            assessment=item["assessment"]
+            inserted=db.execute("""INSERT OR IGNORE INTO factory_contributions
+                VALUES (?,?,?,?)""",(repo,assessment["repository_id"],
+                    assessment["surface_id"],encode(item))).rowcount
+            return item if inserted==1 else None
+
+    def factory_contribution_current(self,item,*,now):
+        """Revalidate exact durable reservation and current observed context."""
+        assessment=item["assessment"]
+        repo=self.allowed(assessment["repository"])
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            row=db.execute("""SELECT body FROM factory_contributions
+                WHERE repo=? AND repository_id=? AND surface_id=?""",
+                (repo,assessment["repository_id"],assessment["surface_id"])).fetchone()
+            if row is None or decode(row[0])!=item:
+                return False
+            current=self._agreement_context(db,repo,assessment["number"],assessment["peer"],now)
+            return bool(current is not None and current["surface_kind"]==item["kind"]
+                and hashlib.sha256(encode(current)).hexdigest()==assessment["context_sha256"])
 
     def factory_peer_activity(self,repo,*,now,limit=6):
         """Peer-authored observed artifacts, not a remote worker-state monitor."""
