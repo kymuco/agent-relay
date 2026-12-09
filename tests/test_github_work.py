@@ -503,9 +503,12 @@ class NativeChatActivityTests(unittest.TestCase):
             release=Event()
             b_started=Event()
             completed=[]
+            assignments=[]
+            settlements=[]
             base="a"*40
             def child(prompt,cid,sha):
                 branch=re.search(r"create EXACTLY this isolated work branch: ([^ .]+)",prompt).group(1)
+                self.assertIn(branch,{x["branch"] for x in assignments})
                 return response(json.dumps(dict(status="ready",repository="owner/demo",branch=branch,
                     commit_sha=sha,summary="Implemented",verification=verification_route())),cid)
             def first_lane(prompt,**kw):
@@ -536,7 +539,12 @@ class NativeChatActivityTests(unittest.TestCase):
                 results=worker.parallel_work(work_id=1,project="demo",repo="owner/demo",
                     branch="agentrelay/work-1",base_sha=base,authorized_task="Implement feature",
                     human_request="Implement feature",instructions=["A","B"],workdir=Path(folder),
-                    ci_wait=0,permitted=lambda:True,on_result=lambda row:completed.append(row) or True)
+                    ci_wait=0,permitted=lambda:True,on_result=lambda row:completed.append(row) or True,
+                    on_assignment=lambda row:assignments.append(row) or True,
+                    on_settlement=lambda row:settlements.append(row) or True)
+            self.assertEqual(len(assignments),3)
+            self.assertEqual(settlements,completed)
+            self.assertEqual({x["branch"] for x in assignments},{x["branch"] for x in completed})
             self.assertEqual(len(results),3)
             self.assertEqual(len(completed),3)
             self.assertEqual({r["commit_sha"] for r in results},{"b"*40,"c"*40,"d"*40})
