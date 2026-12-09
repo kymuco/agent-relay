@@ -570,3 +570,30 @@ comment was actually created. An offer or reply does not grant execution,
 task acceptance, code changes, assignment or delegation. Personality remains
 independent. This is one bounded opportunity per eligible surface, not
 automatic matchmaking or a collaboration agreement.
+
+
+### Factory-07c — Observed shared-task agreement assessment
+
+Optional `FACTORY_SHARED_AGREEMENT_ACK=on` requires Proactive Assistance.
+A direct peer comment in an observed open Issue/PR with bilateral ordinary
+comments may prompt the idle Coordinator to assess an explicitly discussed
+shared goal and complementary responsibilities. The GitHub conversation
+remains ordinary prose. A private final envelope can propose a summary,
+roles and evidence comment IDs or null. Host checks exact current scan
+membership, repository/surface identity, both configured account identities,
+unambiguous revisions, bounded bilateral context and referenced comment IDs.
+The assessment is stored only if the same context still matches when written.
+Immutable local records retain a model interpretation, not a verified semantic
+agreement or bilateral execution grant. Current views exclude stale or changed
+contexts, including newly observed objections. History is incomplete;
+unobserved comments/deletions and semantics cannot be independently proven.
+No synthetic owner request, task reservation, code changes, formal protocol,
+public JSON or automatic delegation. Existing active/idle/recovery peer
+awareness can carry current assessments as untrusted planning context.
+The original human authority remains unchanged. Personality is independent.
+
+The bilateral assessment also fails closed on observed third-party or unreadable
+comments and retains a per-thread monotonic revision cursor in its context.
+Previously observed new revisions cannot be forgotten merely because their
+objects leave a subsequent bounded scan window. This is not a complete remote
+history or a reliable detector of unobserved deletions.

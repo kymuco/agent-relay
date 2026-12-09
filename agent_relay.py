@@ -230,6 +230,7 @@ class Config:
     factory_idle_native_response: bool = False
     factory_project_awareness: bool = False
     factory_proactive_assistance: bool = False
+    factory_shared_agreement: bool = False
     factory_recovery: bool = False
     factory_continuation: bool = False
     factory_continuous: bool = False
@@ -282,6 +283,9 @@ class Config:
         if os.getenv('AGENTRELAY_ENV_FILE') and not env_file.is_file():
             raise ValueError('Selected AGENTRELAY_ENV_FILE does not exist')
         load_dotenv(env_file)
+        shared_agreement=os.getenv('FACTORY_SHARED_AGREEMENT_ACK','off').strip().lower()
+        if shared_agreement not in ('on','off'):
+            raise ValueError('FACTORY_SHARED_AGREEMENT_ACK must be on or off')
         proactive_assistance=os.getenv('FACTORY_PROACTIVE_ASSISTANCE_ACK','off').strip().lower()
         if proactive_assistance not in ('on','off'):
             raise ValueError('FACTORY_PROACTIVE_ASSISTANCE_ACK must be on or off')
@@ -313,6 +317,8 @@ class Config:
             raise ValueError('Project awareness requires idle attention')
         if proactive_assistance=='on' and (project_awareness!='on' or idle_response!='on'):
             raise ValueError('Proactive assistance requires project awareness and native response')
+        if shared_agreement=='on' and proactive_assistance!='on':
+            raise ValueError('Shared agreement requires proactive assistance')
         native_activity=os.getenv('FACTORY_NATIVE_CHAT_ACTIVITY_ACK','off').strip().lower()
         if native_activity not in ('on','off'):
             raise ValueError('FACTORY_NATIVE_CHAT_ACTIVITY_ACK must be on or off')
@@ -514,6 +520,7 @@ class Config:
             factory_idle_native_response=idle_response=='on',
             factory_project_awareness=project_awareness=='on',
             factory_proactive_assistance=proactive_assistance=='on',
+            factory_shared_agreement=shared_agreement=='on',
             factory_recovery=recovery=='on',
             factory_continuation=continuation=='on',
             factory_continuous=continuous=='on',
@@ -836,6 +843,8 @@ class AgentRelay:
                         or not workers.factory_enabled or not config.work_github_login
                         or not any(workers.allowed(self,alias,repo) for alias,repo in workers.projects.items())):
                     raise ValueError("Factory recovery requires admitted Native Factory and explicit GitHub login")
+            if getattr(config,"factory_shared_agreement",False) and not getattr(config,"factory_proactive_assistance",False):
+                raise ValueError("Shared agreement requires proactive assistance")
             if getattr(config,"factory_proactive_assistance",False) and (
                     not getattr(config,"factory_project_awareness",False)
                     or not getattr(config,"factory_idle_native_response",False)):
