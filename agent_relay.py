@@ -229,6 +229,7 @@ class Config:
     factory_idle_attention: bool = False
     factory_idle_native_response: bool = False
     factory_project_awareness: bool = False
+    factory_proactive_assistance: bool = False
     factory_recovery: bool = False
     factory_continuation: bool = False
     factory_continuous: bool = False
@@ -281,6 +282,9 @@ class Config:
         if os.getenv('AGENTRELAY_ENV_FILE') and not env_file.is_file():
             raise ValueError('Selected AGENTRELAY_ENV_FILE does not exist')
         load_dotenv(env_file)
+        proactive_assistance=os.getenv('FACTORY_PROACTIVE_ASSISTANCE_ACK','off').strip().lower()
+        if proactive_assistance not in ('on','off'):
+            raise ValueError('FACTORY_PROACTIVE_ASSISTANCE_ACK must be on or off')
         project_awareness=os.getenv('FACTORY_PROJECT_AWARENESS_ACK','off').strip().lower()
         if project_awareness not in ('on','off'):
             raise ValueError('FACTORY_PROJECT_AWARENESS_ACK must be on or off')
@@ -307,6 +311,8 @@ class Config:
             raise ValueError('Idle native response requires idle attention')
         if project_awareness=='on' and idle_attention!='on':
             raise ValueError('Project awareness requires idle attention')
+        if proactive_assistance=='on' and (project_awareness!='on' or idle_response!='on'):
+            raise ValueError('Proactive assistance requires project awareness and native response')
         native_activity=os.getenv('FACTORY_NATIVE_CHAT_ACTIVITY_ACK','off').strip().lower()
         if native_activity not in ('on','off'):
             raise ValueError('FACTORY_NATIVE_CHAT_ACTIVITY_ACK must be on or off')
@@ -507,6 +513,7 @@ class Config:
             factory_idle_attention=idle_attention=='on',
             factory_idle_native_response=idle_response=='on',
             factory_project_awareness=project_awareness=='on',
+            factory_proactive_assistance=proactive_assistance=='on',
             factory_recovery=recovery=='on',
             factory_continuation=continuation=='on',
             factory_continuous=continuous=='on',
@@ -829,6 +836,10 @@ class AgentRelay:
                         or not workers.factory_enabled or not config.work_github_login
                         or not any(workers.allowed(self,alias,repo) for alias,repo in workers.projects.items())):
                     raise ValueError("Factory recovery requires admitted Native Factory and explicit GitHub login")
+            if getattr(config,"factory_proactive_assistance",False) and (
+                    not getattr(config,"factory_project_awareness",False)
+                    or not getattr(config,"factory_idle_native_response",False)):
+                raise ValueError("Proactive assistance requires project awareness and native response")
             if getattr(config,"factory_project_awareness",False) and not getattr(config,"factory_idle_attention",False):
                 raise ValueError("Project awareness requires idle attention")
             if getattr(config,"factory_idle_attention",False):
@@ -3128,6 +3139,12 @@ class AgentRelay:
                 for event in store.pending_idle_attention(repo,now=int(time.time()),**scope):
                     if not permitted():
                         return
+                    from collaboration_natural import is_proactive_surface
+                    offer=(getattr(self.config,"factory_proactive_assistance",False) is True
+                           and getattr(self.config,"factory_project_awareness",False) is True
+                           and getattr(self.config,"factory_idle_native_response",False) is True
+                           and is_proactive_surface(event))
+                    offer_scope={"proactive_offer":True} if offer else {}
                     claimed=False
                     returned=False
                     def claim():
@@ -3135,13 +3152,18 @@ class AgentRelay:
                         if not permitted() or not workers.allowed(self,alias,repo):
                             return False
                         claimed=self.control.admit(generation,lambda:
-                            idle() and store.claim_idle_attention(event,now=int(time.time()),**scope)) is True
+                            idle() and (not offer or (
+                                getattr(self.config,"factory_proactive_assistance",False) is True
+                                and getattr(self.config,"factory_project_awareness",False) is True
+                                and getattr(self.config,"factory_idle_native_response",False) is True))
+                            and store.claim_idle_attention(event,now=int(time.time()),
+                                **scope,**offer_scope)) is True
                         return claimed
                     try:
                         # Reuse the Coordinator lock and identity checks only.
                         # The owner's Personality remains independently available.
                         result=workers.attend(self,event,generation,project=alias,repo=repo,
-                            claim=claim,idle=permitted)
+                            claim=claim,idle=permitted,**offer_scope)
                         returned=result is not None
                     finally:
                         if claimed:
