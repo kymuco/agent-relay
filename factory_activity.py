@@ -132,7 +132,9 @@ def validate_recovery(item,record):
     check(type(item) is dict and set(item)=={
         "schema","sequence","generation","phase","assessment"}
         and item["schema"]=="agentrelay.factory-recovery.v1"
-        and "factory_activity" in record and record["status"]=="interrupted"
+        and "factory_activity" in record and (record["status"]=="interrupted"
+            or ("factory_continuation" in record and record["status"] in
+                ("running","stopped","needs_review")))
         and type(item["sequence"]) is int
         and item["sequence"]==record["factory_activity"]["sequence"]
         and type(item["generation"]) is int
@@ -220,3 +222,54 @@ def interrupt_children(children,record):
             row["phase"]="unknown"
     validate_children(item,record)
     return item
+
+
+def continuation_base(record):
+    """First executable recovery slice: known main head, no uncertain child work."""
+    activity=record.get("factory_activity")
+    recovery=record.get("factory_recovery")
+    result=record.get("result")
+    if (record.get("status")!="interrupted" or not activity or not recovery
+            or recovery["phase"]!="returned" or "factory_continuation" in record
+            or record.get("pending_amendments") or record.get("factory_children")
+            or not result or result.get("parallel_results")
+            or result.get("remote_verified") is not True
+            or result.get("developer_status")!="ready"
+            or result.get("repository")!=record["repository"]
+            or result.get("branch")!=record["branch"]
+            or not re.fullmatch(r"[0-9a-f]{40}",result.get("commit_sha",""))):
+        return None
+    lanes=activity["lanes"]
+    if not {"coordinator","developer"}<=set(lanes) or set(lanes)-{"coordinator","developer"}:
+        return None
+    if any(row["phase"]!="returned" for row in lanes.values()):
+        return None
+    return result["commit_sha"]
+
+
+def validate_continuation(item,record):
+    check(type(item) is dict and set(item)=={"schema","sequence","generation","base_sha",
+        "phase","instruction","new_sha","note"}
+        and item["schema"]=="agentrelay.factory-continuation.v1"
+        and record["status"] in ("running","interrupted","stopped","needs_review")
+        and "factory_recovery" in record and record["factory_recovery"]["phase"]=="returned"
+        and item["sequence"]==record["factory_activity"]["sequence"]
+        and item["generation"]==record["factory_activity"]["source"]["generation"]
+        and type(item["base_sha"]) is str and re.fullmatch(r"[0-9a-f]{40}",item["base_sha"])
+        and item["phase"] in ("reserved","dispatched","settled","unknown")
+        and type(item["instruction"]) is str and len(item["instruction"])<=4000
+        and type(item["note"]) is str and len(item["note"])<=1000
+        and type(item["new_sha"]) is str
+        and (not item["new_sha"] or re.fullmatch(r"[0-9a-f]{40}",item["new_sha"]))
+        and (not item["new_sha"] or (item["phase"]=="settled" and bool(item["instruction"])
+             and item["new_sha"]!=item["base_sha"]))
+        and (item["phase"]!="dispatched" or bool(item["instruction"]))
+        and (item["phase"]!="reserved" or not item["instruction"]))
+
+
+def new_continuation(record,base,generation):
+    check(continuation_base(record)==base and base is not None
+          and generation==record["factory_activity"]["source"]["generation"])
+    return dict(schema="agentrelay.factory-continuation.v1",
+        sequence=record["factory_activity"]["sequence"],generation=generation,
+        base_sha=base,phase="reserved",instruction="",new_sha="",note="")
