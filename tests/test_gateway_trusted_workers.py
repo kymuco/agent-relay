@@ -494,6 +494,11 @@ class MixedWorkersTests(TestCase):
         self.host.work.claim_factory_recovery(wid,2,0)
         self.host.work.settle_factory_recovery(wid,2,"Remaining source task")
         with patch.object(self.workers,"_send_locked") as send, \
+             patch("github_work.verify_remote_branch",return_value=False):
+            self.assertIsNone(self.workers.continue_recovered_activity(self.host,0))
+            send.assert_not_called()
+        self.assertEqual(self.host.work.feedback_snapshot(wid)["status"],"interrupted")
+        with patch.object(self.workers,"_send_locked") as send, \
              patch("github_work.verify_remote_branch",return_value=True), \
              patch("feedback_loop.read_commit_identity",side_effect=lambda repo,sha,**kw:
                  dict(sha=sha,tree=sha,parents=["a"*40])):
