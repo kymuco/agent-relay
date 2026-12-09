@@ -389,6 +389,17 @@ class MixedWorkersTests(TestCase):
             task=request,generation=self.source.generation,branch=self.work.record["branch"],
             delegation="coordinated",human_request=request,permitted=lambda:True)
         self.assertIsNotNone(worker)
+        saved=self.work.factory_activity_snapshot(1)
+        self.assertEqual(saved["objective"],request)
+        self.assertEqual(saved["source"]["request_sha256"],request_digest(request))
+        self.assertEqual(saved["binding"]["branch"],self.work.record["branch"])
+        self.assertNotIn("factory_activity",self.work.feedback_snapshot(1))
+        with self.fake_send():
+            worker._turn("coordinator",self.coordinator,"test activity",work_id=1)
+        row=self.work.factory_activity_snapshot(1)["lanes"]["coordinator"]
+        self.assertEqual(row["phase"],"returned")
+        self.assertEqual(row["dispatch"]["user_message_id"],"user")
+        self.assertEqual(row["response"]["message_id"],"assistant")
         self.workers.factory_enabled=False
         with self.assertRaises(ValueError):
             self.workers.background(h,admitted,work_id=1,project="native",repo="owner/native",
