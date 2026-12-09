@@ -708,3 +708,47 @@ this route. A newer duplicate announcement makes the candidate ambiguous.
 Actual isolated integration, lineage verification, combined CI and collective
 acceptance remain separate milestones. No public structured protocol or
 central multi-agent orchestrator is introduced.
+
+
+### Factory-07d3b — Isolated integration candidate
+
+Optional `FACTORY_RESULT_INTEGRATION_ACK=on` (default off) requires result
+exchange and its standing operator scope. Only the participant with the
+smaller pinned GitHub account ID is elected to integrate the pair. This is
+a deterministic tie-break, not a distributed lock; it assumes matching
+identity configurations and one active Host per profile. The other peer
+remains free to review. An exact still-current stored compatibility review
+and fresh observed passing CI for both input heads are required.
+
+Host derives a deterministic new isolated branch from repository/surface
+identity, account IDs and both ordered commit SHAs. It checks both input
+heads and absence of the target, then consumes a durable one-shot
+integration reservation. The persistent main Developer may create a
+combined tree and a new commit with exactly two direct parents (local
+then peer), publishing only the reserved new branch. Never update an
+existing ref or merge to default. If the connector cannot construct the
+two-parent commit safely, report blocked. Native connector permissions are
+not a Host-enforced sandbox.
+
+Host independently checks commit metadata, exact ordered parents, tree SHA,
+and current remote branch head; it does not infer content preservation
+from ancestry. Only then does the ledger enter submitted. Subsequent
+ticks may reobserve the exact output head, lineage and CI without
+redispatching Developer. Pending/missing CI is not success; confirmed
+failure/incomplete CI is terminal for this automatic attempt. A changed
+agreement, ambiguous result announcement, moved head, revoked grant or
+generation change prevents further advancement. Uncertain write claims
+are not retried or adopted. Restart can resume only exact submitted or
+verified observations under the same binding; no model retry.
+
+After visible combined CI passes, a separate one-shot native Coordinator
+turn may publish a new natural Issue referencing the integrated candidate,
+both parent commits and the peer's result announcement, with a verified
+peer mention. It requests peer review, never acceptance or a merge.
+Publication and peer receipt are not independently confirmed by the
+Coordinator response. The existing idle attention route can observe the
+mention. Explicit bilateral acceptance, verification of the combined
+tree's semantic correctness, durable notification reconciliation and any
+eventual target-branch merge remain outside this step. No synthetic
+human message or WorkState is created; this is a distinct integration
+ledger under the same Native execution lock.
