@@ -150,3 +150,73 @@ def new_recovery(record):
         generation=activity["source"]["generation"],phase="reserved",assessment=None)
     validate_recovery(item,record)
     return item
+
+
+# Child assignments are local observations, not branch creation authority.
+def validate_children(children,record):
+    check(type(children) is dict and "factory_activity" in record)
+    prefix=record["branch"]+"-p-"
+    active=set()
+    for branch,row in children.items():
+        check(type(branch) is str and branch.startswith(prefix)
+            and re.fullmatch(r"[0-9a-f]{12}",branch[len(prefix):]) is not None
+            and len(branch)<=180 and type(row) is dict and set(row)=={
+                "lane","task","base_sha","phase","outcome"}
+            and type(row["lane"]) is str and re.fullmatch(r"developer-0[1-8]",row["lane"]) is not None
+            and type(row["task"]) is str and 1<=len(row["task"].strip())<=4000
+            and len(row["task"])<=4000
+            and type(row["base_sha"]) is str and re.fullmatch(r"[0-9a-f]{40}",row["base_sha"]) is not None
+            and row["phase"] in ("assigned","settled","unknown"))
+        outcome=row["outcome"]
+        if row["phase"]=="assigned":
+            check(row["lane"] not in active)
+            active.add(row["lane"])
+        if outcome is None:
+            check(row["phase"] in ("assigned","unknown"))
+        else:
+            check(type(outcome) is dict and set(outcome)=={
+                "status","commit_sha","remote_verified","ci_status"}
+                and row["phase"]=="settled"
+                and outcome["status"] in ("blocked","unknown","needs_review","verified")
+                and type(outcome["remote_verified"]) is bool
+                and type(outcome["commit_sha"]) is str
+                and (bool(re.fullmatch(r"[0-9a-f]{40}",outcome["commit_sha"]))
+                     if outcome["remote_verified"] else outcome["commit_sha"]=="")
+                and type(outcome["ci_status"]) is str and len(outcome["ci_status"])<=32
+                and (outcome["status"]!="verified" or
+                     (outcome["remote_verified"] and outcome["ci_status"]=="passed")))
+
+
+def assign_child(children,record,plan):
+    check(type(plan) is dict and set(plan)=={"lane","task","branch","base_sha"}
+          and type(plan["branch"]) is str and plan["branch"] not in children)
+    item=deepcopy(children)
+    item[plan["branch"]]=dict(lane=plan["lane"],task=plan["task"],
+        base_sha=plan["base_sha"],phase="assigned",outcome=None)
+    validate_children(item,record)
+    return item
+
+
+def settle_child(children,record,result):
+    check(type(result) is dict and type(result.get("branch")) is str)
+    item=deepcopy(children)
+    row=item.get(result["branch"])
+    check(row is not None and row["phase"]=="assigned"
+          and all(row[k]==result.get(k) for k in ("lane","task","base_sha")))
+    verified=result.get("remote_verified") is True
+    ci=result.get("ci")
+    status=ci.get("status","") if isinstance(ci,dict) else ""
+    row.update(phase="settled",outcome=dict(status=result.get("status"),
+        commit_sha=result.get("commit_sha") if verified else "",
+        remote_verified=verified,ci_status=status))
+    validate_children(item,record)
+    return item
+
+
+def interrupt_children(children,record):
+    item=deepcopy(children)
+    for row in item.values():
+        if row["phase"]=="assigned":
+            row["phase"]="unknown"
+    validate_children(item,record)
+    return item
