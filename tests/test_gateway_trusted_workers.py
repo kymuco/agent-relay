@@ -711,6 +711,39 @@ class MixedWorkersTests(TestCase):
         with self.assertRaises(ValueError):
             parse_grants('[{"project":"native","project":"other"}]')
 
+    def test_completed_autonomous_result_publication_is_one_shot_and_uses_exact_links(self):
+        h=self.host
+        grant,_=self.autonomous_fixture()
+        self.config.factory_result_exchange=True
+        self.config.work_ci_verify=True
+        sha="c"*40
+        def ci(repo,branch,commit,**kw):
+            return dict(commit_sha=commit,status="passed",run_count=1,run_ids=[42],
+                observed_at="2026-12-04T00:01:00+00:00")
+        def runner(payload,generation,**kw):
+            wid,project,task=payload
+            self.assertEqual(self.work.finalize(wid,"completed",1,"verified",
+                result=dict(repository=grant.repository,branch=kw["branch"],
+                    commit_sha=sha,developer_status="ready",remote_verified=True,
+                    ci=ci(grant.repository,kw["branch"],sha))),"completed")
+        h._run_github_work=Mock(side_effect=runner)
+        natural=h.natural_collaboration
+        natural.reserve_result_publication=Mock(side_effect=lambda *args,**kw:
+            {} if natural.reserve_result_publication.call_count==1 else None)
+        # The reservation must be non-null; a returned native report is not
+        # interpreted as independently verified publication.
+        with self.fake_send(),patch("github_work.verify_remote_branch",return_value=True), \
+                patch("github_ci.observe_ci",side_effect=ci):
+            self.assertTrue(self.workers.try_autonomous_contribution(h,0))
+            admitted=h._run_github_work.call_args.kwargs["native_admission"]
+            self.assertIsNone(self.workers.publish_contribution_result(h,admitted,0))
+        self.assertEqual(len(self.calls),1)
+        self.assertIn("https://github.com/owner/native/issues/3",self.calls[0][1])
+        self.assertIn("https://github.com/owner/native/commit/"+sha,self.calls[0][1])
+        self.assertIn("Do not edit or comment",self.calls[0][1])
+        self.assertEqual(self.work.admission_snapshot()["status"],"completed")
+        self.assertFalse(h._native_worker_lock.locked())
+
     def test_result_review_rechecks_heads_ci_and_uses_coordinator_only(self):
         h=self.host
         grant,_=self.autonomous_fixture()
