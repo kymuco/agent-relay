@@ -534,6 +534,64 @@ class MixedWorkersTests(TestCase):
                 task=request,generation=self.source.generation,branch=self.work.record["branch"],
                 delegation="coordinated",human_request=request,permitted=lambda:True)
 
+    def test_owner_bound_contribution_reuses_native_route_and_fences_stale_turns(self):
+        from action_bridge import Observation
+        h=self.host
+        h.control=self.control
+        self.workers.factory_enabled=True
+        self.config.factory_native_chat_activity=True
+        self.config.factory_shared_agreement=True
+        self.config.factory_distributed_development=True
+        self.config.work_github_login="kymuco"
+        request="@ragna implement our part https://github.com/owner/native/issues/3"
+        msg={**self.message,"text":request}
+        source=replace(self.source,request_sha256=request_digest(request))
+        obs=Observation("", "proposed", True, "start_work",
+                        dict(project="native",task=request,delegation="coordinated"))
+        decision=evaluate(obs,source=source,authorized=True,generation_current=True,
+            projects=h.work_repos,auto_projects=self.config.action_auto_projects,
+            executor="github",work=self.work.admission_snapshot(),bound_card=None)
+        admission=self.workers.authorize(h,obs,decision,source,msg,factory=True)
+        self.assertIsNotNone(admission)
+        self.assertIsNone(self.workers.authorize(h,obs,decision,source,
+            {**msg,"from":{"id":10,"is_bot":True}},factory=True))
+        self.assertTrue(self.claims.claim(source,decision.proposal_id))
+        wid=self.work.start("native",branch=self.branch,proposal_id=decision.proposal_id,
+            repository="owner/native",task=request,delegation="coordinated")
+        assessment=dict(agent="ragna",peer="silverwolf",goal="Recovery",
+                        responsibilities={"ragna":"Regression tests","silverwolf":"Implementation"},
+                        number=3,context_sha256="a"*64)
+        item=dict(assessment=assessment,authority="none",dispatch_allowed=False)
+        natural=SimpleNamespace(repositories=("owner/native",),
+            reserve_factory_contribution=Mock(return_value=item),
+            factory_contribution_current=Mock(return_value=True))
+        h.natural_collaboration=natural
+        kwargs=dict(work_id=wid,project="native",repo="owner/native",task=request,
+            generation=source.generation,branch=self.branch,delegation="coordinated",
+            human_request=request,permitted=lambda:True)
+        worker=self.workers.background(h,admission,**kwargs)
+        self.assertEqual(self.work.record["factory_contribution"],"a"*64)
+        natural.reserve_factory_contribution.assert_called_once()
+        self.assertEqual(natural.reserve_factory_contribution.call_args.args[:3],
+                         ("owner/native","issue",3))
+        self.assertEqual(natural.reserve_factory_contribution.call_args.args[3]["request_sha256"],
+                         request_digest(request))
+        with self.fake_send():
+            worker._turn("coordinator",self.coordinator,"test",work_id=wid)
+        self.assertIn("Regression tests",self.calls[-1][1])
+        self.assertIn("only authority",self.calls[-1][1])
+        natural.factory_contribution_current.return_value=False
+        with patch.object(BrowserlessHTTPClient,"send") as send:
+            with self.assertRaises(ValueError):
+                worker._turn("developer",self.developer,"test",work_id=wid)
+            send.assert_not_called()
+        self.config.factory_distributed_development=False
+        with self.assertRaises(ValueError):
+            self.workers.background(h,admission,**kwargs)
+        restored=WorkState(str(self.root/"work.json"))
+        self.assertEqual(restored.record["factory_contribution"],"a"*64)
+        self.assertIsNone(restored.factory_recovery_snapshot()["continuation_base"])
+
     def recovery_fixture(self):
         from dataclasses import asdict
         from action_policy import request_digest
