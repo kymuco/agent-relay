@@ -25,15 +25,24 @@ def validate(activity,record):
     """Reject corrupted scope or turn history; never infer a grant from it."""
     check(type(activity) is dict and set(activity)=={
         "schema","objective","source","binding","sequence","lanes"}
-        and activity["schema"]=="agentrelay.factory-activity.v1")
+        and activity["schema"] in ("agentrelay.factory-activity.v1",
+            "agentrelay.factory-contribution-activity.v1"))
     objective,source,binding=activity["objective"],activity["source"],activity["binding"]
     check(type(objective) is str and 0<len(objective.strip())<=12000 and len(objective)<=12000
-        and type(source) is dict and set(source)=={
+        and type(source) is dict)
+    if activity["schema"]=="agentrelay.factory-activity.v1":
+        check(set(source)=={
             "bot_id","chat_id","update_id","message_id","user_id","generation","request_sha256"}
-        and all(type(source[k]) is int for k in
-            ("bot_id","chat_id","update_id","message_id","user_id","generation"))
-        and source["bot_id"]>0 and source["chat_id"]<0 and source["message_id"]>0
-        and source["user_id"]>0 and source["update_id"]>=0 and source["generation"]>=0
+            and all(type(source[k]) is int for k in
+                ("bot_id","chat_id","update_id","message_id","user_id","generation"))
+            and source["chat_id"]<0 and source["message_id"]>0
+            and source["user_id"]>0 and source["update_id"]>=0)
+    else:
+        check(set(source)=={"bot_id","generation","request_sha256","grant_sha256","context_sha256"}
+            and type(source["bot_id"]) is int and type(source["generation"]) is int
+            and digest(source["grant_sha256"]) and digest(source["context_sha256"])
+            and record.get("factory_contribution")==source["context_sha256"])
+    check(source["bot_id"]>0 and source["generation"]>=0
         and text_digest(objective)==source["request_sha256"])
     check(type(binding) is dict and set(binding)=={
         "id","project","repository","branch","proposal_id","delegation"}
@@ -78,8 +87,9 @@ def validate(activity,record):
     check((seq==0 and not lanes) or (bool(seen) and max(seen)==seq))
 
 
-def new_activity(record,objective,source):
-    item=dict(schema="agentrelay.factory-activity.v1",objective=objective,
+def new_activity(record,objective,source,*,autonomous=False):
+    item=dict(schema=("agentrelay.factory-contribution-activity.v1" if autonomous
+        else "agentrelay.factory-activity.v1"),objective=objective,
         source=deepcopy(source),binding={k:record.get(k) for k in
             ("id","project","repository","branch","proposal_id","delegation")},
         sequence=0,lanes={})
@@ -132,7 +142,9 @@ def validate_recovery(item,record):
     check(type(item) is dict and set(item)=={
         "schema","sequence","generation","phase","assessment"}
         and item["schema"]=="agentrelay.factory-recovery.v1"
-        and "factory_activity" in record and (record["status"]=="interrupted"
+        and "factory_activity" in record
+        and record["factory_activity"]["schema"]=="agentrelay.factory-activity.v1"
+        and (record["status"]=="interrupted"
             or ("factory_continuation" in record and record["status"] in
                 ("running","stopped","needs_review")))
         and type(item["sequence"]) is int

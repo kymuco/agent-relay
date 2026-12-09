@@ -691,7 +691,14 @@ class NaturalTests(unittest.TestCase):
         self.assertIsNone(self.store.reserve_factory_contribution(REPO,"issue",1,binding,now=now))
         self.assertTrue(self.store.record_agreement_assessment(context,proposal,now=now))
         self.assertIsNone(self.store.reserve_factory_contribution(REPO,"pr",1,binding,now=now))
-        item=self.store.reserve_factory_contribution(REPO,"issue",1,binding,now=now)
+        candidates=self.store.unclaimed_factory_contributions(REPO,"silverwolf",99,now=now)
+        self.assertEqual(len(candidates),1)
+        self.assertEqual(candidates[0]["kind"],"issue")
+        self.assertEqual(self.store.unclaimed_factory_contributions(REPO,"silverwolf",100,now=now),[])
+        self.assertIsNone(self.store.reserve_factory_contribution(REPO,"issue",1,binding,
+            now=now,expected_context="0"*64))
+        item=self.store.reserve_factory_contribution(REPO,"issue",1,binding,
+            now=now,expected_context=candidates[0]["assessment"]["context_sha256"])
         self.assertIsNotNone(item)
         self.assertFalse(item["dispatch_allowed"])
         self.assertEqual(item["authority"],"none")
@@ -702,6 +709,7 @@ class NaturalTests(unittest.TestCase):
         self.assertIsNone(restored.reserve_factory_contribution(REPO,"issue",1,
             {**binding,"work_id":2},now=now))
         self.assertTrue(restored.factory_contribution_current(item,now=now))
+        self.assertEqual(restored.unclaimed_factory_contributions(REPO,"silverwolf",99,now=now),[])
         self.assertFalse(restored.factory_contribution_current(item,now=now+901))
         self.git.comments.append(message(1,12,"Actually wait",updated=LATER))
         self.scan(now+1)
