@@ -311,8 +311,6 @@ class Config:
             int(os.getenv('FACTORY_GLOBAL_TURNS','48')),
             int(os.getenv('FACTORY_REPOSITORY_TURNS','16')),
             int(os.getenv('FACTORY_PARALLEL_CHILDREN','2')))
-        if resource_management=='on' and idle_attention!='on':
-            raise ValueError('Factory resource management requires idle attention')
         if project_initiatives not in ('on','off'):
             raise ValueError('FACTORY_PROJECT_INITIATIVES_ACK must be on or off')
         if project_initiatives=='on' and project_ownership!='on':
@@ -368,6 +366,8 @@ class Config:
         if idle_response not in ('on','off'):
             raise ValueError('FACTORY_IDLE_NATIVE_RESPONSE_ACK must be on or off')
         idle_attention=os.getenv('FACTORY_IDLE_ATTENTION_ACK','off').strip().lower()
+        if resource_management=='on' and idle_attention!='on':
+            raise ValueError('Factory resource management requires idle attention')
         if idle_attention not in ('on','off'):
             raise ValueError('FACTORY_IDLE_ATTENTION_ACK must be on or off')
         if idle_response=='on' and idle_attention!='on':
