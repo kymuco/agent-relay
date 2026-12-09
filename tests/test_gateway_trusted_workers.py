@@ -784,6 +784,76 @@ class MixedWorkersTests(TestCase):
         h._gateway_runtime.personality.reply.assert_not_called()
         self.assertFalse(h._native_worker_lock.locked())
 
+    def test_isolated_integration_pending_ci_resumes_read_only_and_notifies_once(self):
+        import json
+        from factory_result_integration import integration_plan
+        h=self.host
+        grant,_=self.autonomous_fixture()
+        self.config.factory_result_exchange=True
+        self.config.factory_result_integration=True
+        self.config.work_ci_verify=True
+        a=dict(repository=grant.repository,repository_id=99,surface_id=103,
+               agent=grant.agent,peer=grant.peer)
+        review=dict(status="review_reported",summary="Combine the changes",
+            pair=dict(local=dict(grant_sha256=grant.digest,reservation=dict(assessment=a)),
+                      peer_claim=dict(number=4)),
+            local=dict(branch="agentrelay/bot-5/"+"a"*32,commit_sha="c"*40),
+            peer=dict(branch="agentrelay/bot-6/"+"b"*32,commit_sha="d"*40))
+        plan=integration_plan(review,grant,5,0)
+        self.assertIsNotNone(plan)
+        natural=h.natural_collaboration
+        records=[]
+        def candidates(*args,**kw):
+            if records and records[-1]["phase"] not in ("submitted","verified"):
+                return []
+            return [dict(review=review,integration=records[-1] if records else None)]
+        def reserve(*args,**kw):
+            self.assertFalse(records)
+            item=dict(plan=plan,review=review,phase="reserved_unknown")
+            records.append(item)
+            return item
+        def advance(item,phase,*,now,**kw):
+            self.assertEqual(records[-1],item)
+            result=dict(item,phase=phase,**kw)
+            records.append(result)
+            return result
+        natural.integration_candidates=Mock(side_effect=candidates)
+        natural.reserve_integration=Mock(side_effect=reserve)
+        natural.integration_current=Mock(side_effect=lambda item,**kw:records[-1]==item)
+        natural.advance_integration=Mock(side_effect=advance)
+        sha="e"*40
+        ready=False
+        def ci(repo,branch,commit,**kw):
+            return dict(commit_sha=commit,status="pending" if commit==sha and not ready else "passed",
+                run_count=1,run_ids=[42],observed_at="2026-12-04T00:01:00+00:00")
+        def send(lane,prompt,client,params,*,live,state):
+            self.assertTrue(live())
+            self.calls.append((client,prompt))
+            if lane=="developer":
+                return SimpleNamespace(text=json.dumps(dict(status="ready",repository=grant.repository,
+                    branch=plan["branch"],commit_sha=sha,summary="Integrated")))
+            return SimpleNamespace(text="Announced")
+        with patch.object(self.workers,"_send_locked",side_effect=send), \
+                patch("github_work.verify_remote_branch",return_value=True), \
+                patch("github_work.remote_branch_absent",return_value=True), \
+                patch("feedback_loop.read_commit_identity",return_value=dict(
+                    sha=sha,tree="f"*40,parents=plan["parents"])), \
+                patch("github_ci.observe_ci",side_effect=ci):
+            self.workers.try_integrate_contribution_results(h,0)
+            self.assertEqual(records[-1]["phase"],"submitted")
+            self.assertEqual(len(self.calls),1)
+            self.assertIs(self.calls[0][0],self.developer)
+            ready=True
+            self.assertTrue(self.workers.try_integrate_contribution_results(h,0))
+            self.assertEqual(records[-1]["phase"],"notification_reserved_unknown")
+            self.assertEqual(len(self.calls),2)
+            self.assertIs(self.calls[1][0],self.coordinator)
+            self.assertIn(sha,self.calls[1][1])
+            self.assertFalse(self.workers.try_integrate_contribution_results(h,0))
+            self.assertEqual(len(self.calls),2)
+        self.assertFalse(h._native_worker_lock.locked())
+        self.assertEqual(self.work.admission_snapshot()["status"],"idle")
+
     def recovery_fixture(self):
         from dataclasses import asdict
         from action_policy import request_digest
