@@ -79,3 +79,30 @@ class FactoryActivityTests(TestCase):
         self.work.start("native",repository="owner/native")
         self.assertIsNone(self.work.factory_activity_snapshot(self.wid))
         self.assertNotIn("factory_activity",json.dumps(self.work.recent_feedback()))
+
+
+    def test_recovery_is_one_shot_and_never_reactivates_work(self):
+        state=WorkState(self.path)
+        self.assertIsNone(state.factory_recovery_snapshot()["recovery"])
+        self.assertFalse(state.claim_factory_recovery(self.wid,1,0))
+        self.assertFalse(state.claim_factory_recovery(self.wid,0,1))
+        self.assertTrue(state.claim_factory_recovery(self.wid,0,0))
+        self.assertFalse(state.claim_factory_recovery(self.wid,0,0))
+        self.assertTrue(state.settle_factory_recovery(self.wid,0,"Inspect the branch first."))
+        saved=WorkState(self.path)
+        self.assertEqual(saved.factory_recovery_snapshot()["recovery"]["phase"],"returned")
+        self.assertEqual(saved.factory_recovery_snapshot()["recovery"]["assessment"],
+                         "Inspect the branch first.")
+        self.assertEqual(saved.feedback_snapshot(self.wid)["status"],"interrupted")
+        self.assertFalse(saved.active(self.wid))
+        self.assertNotIn("factory_recovery",saved.feedback_snapshot(self.wid))
+
+    def test_recovery_crash_is_unknown_and_not_replayed(self):
+        state=WorkState(self.path)
+        self.assertTrue(state.claim_factory_recovery(self.wid,0,0))
+        restored=WorkState(self.path)
+        self.assertEqual(restored.factory_recovery_snapshot()["recovery"]["phase"],"unknown")
+        self.assertFalse(restored.claim_factory_recovery(self.wid,0,0))
+        self.assertFalse(restored.settle_factory_recovery(self.wid,0,"late"))
+        restored.start("native",repository="owner/native")
+        self.assertIsNone(restored.factory_recovery_snapshot())
