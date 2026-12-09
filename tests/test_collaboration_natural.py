@@ -558,3 +558,52 @@ class NaturalTests(unittest.TestCase):
         self.scan(now+2)
         peer,=self.store.factory_peer_activity(REPO,now=now+2)["peers"]
         self.assertNotIn(1,[x["number"] for x in peer["open_surfaces"]])
+
+
+    def test_proactive_offer_claim_requires_current_open_surface_and_never_replays(self):
+        from datetime import datetime,timezone
+        now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.store.mention_login="kymuco"
+        self.git.comments=[message(1,10,"Ordinary discussion",updated=LATER)]
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(now)
+        events=self.store.pending_idle_attention(REPO,now=now,project_events=True)
+        issue_event=next(x for x in events if x["remote_id"]==101)
+        pr_event=next(x for x in events if x["remote_id"]==102)
+        comment_event=next(x for x in events if x["remote_id"]==10)
+        self.assertFalse(self.store.claim_idle_attention(comment_event,now=now,
+            project_events=True,proactive_offer=True))
+        self.assertFalse(self.store.claim_idle_attention(issue_event,now=now,proactive_offer=True))
+        self.assertTrue(self.store.claim_idle_attention(issue_event,now=now,
+            project_events=True,proactive_offer=True))
+        self.store.settle_idle_attention(issue_event,returned=False)
+        restored=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+        restored.mention_login="kymuco"
+        self.assertFalse(restored.claim_idle_attention(issue_event,now=now,
+            project_events=True,proactive_offer=True))
+        self.git.issues=[self.git.issues[0]]
+        self.scan(now+1)
+        self.assertFalse(self.store.claim_idle_attention(pr_event,now=now+1,
+            project_events=True,proactive_offer=True))
+
+    def test_proactive_offer_rejects_closed_or_changed_surface(self):
+        from datetime import datetime,timezone
+        now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.store.mention_login="kymuco"
+        self.git.comments=[]
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(now)
+        event=next(x for x in self.store.pending_idle_attention(REPO,now=now,project_events=True)
+                   if x["remote_id"]==101)
+        self.git.issues[0].update(state="closed",updated_at=LATER)
+        self.scan(now+1)
+        self.assertFalse(self.store.claim_idle_attention(event,now=now+1,
+            project_events=True,proactive_offer=True))
