@@ -436,23 +436,33 @@ class WorkState:
     def start(self, project: str, *, branch: str | None = None,
               proposal_id: str | None = None, repository: str = "",
               task: str = "", delegation: str = "coordinated",
-              mission_id: str | None = None) -> int | None:
+              mission_id: str | None = None,
+              contribution_source: dict | None = None,
+              expected_previous_id: int | None = None) -> int | None:
         with self._lock:
-            if self.record["status"] in self.ACTIVE:
+            if (self.record["status"] in self.ACTIVE
+                    or (expected_previous_id is not None and self.record["id"]!=expected_previous_id)):
                 return None
             self._cancel.clear()
             self.runner = CodexRunner()
             history = list(self.record.get("history", []))
             if self.record["id"] and self.record["status"] in TERMINAL:
                 history.append(snapshot(self.record))
-            self.record = {"id": self.record["id"] + 1, "status": "queued",
-                           "project": project, "stage": 0,
-                           "repository": repository, "task": task[:500],
-                           "history": history[-HISTORY_LIMIT:]}
+            record = {"id": self.record["id"] + 1, "status": "queued",
+                      "project": project, "stage": 0,
+                      "repository": repository, "task": task[:500],
+                      "history": history[-HISTORY_LIMIT:]}
             if branch is not None:
-                self.record.update(branch=branch, proposal_id=proposal_id, delegation=delegation)
+                record.update(branch=branch, proposal_id=proposal_id, delegation=delegation)
             if mission_id is not None:
-                self.record["mission_id"] = mission_id
+                record["mission_id"] = mission_id
+            if contribution_source is not None:
+                factory_activity.check(type(contribution_source) is dict and branch is not None
+                    and expected_previous_id is not None and mission_id is None)
+                record["factory_contribution"]=contribution_source.get("context_sha256")
+                record["factory_activity"]=factory_activity.new_activity(
+                    record,task,contribution_source,autonomous=True)
+            self.record = record
             self._write()
             return self.record["id"]
 
@@ -610,7 +620,8 @@ class WorkState:
             ready=bool(continuous and current and current["phase"]=="ready"
                        and self.record["status"]=="running")
             if (self.record["status"]!="interrupted" and not ready
-                    or "factory_activity" not in self.record):
+                    or "factory_activity" not in self.record
+                    or self.record["factory_activity"]["schema"]!="agentrelay.factory-activity.v1"):
                 return None
             return deepcopy(dict(activity=self.record["factory_activity"],
                 feedback=snapshot(self.record),recovery=self.record.get("factory_recovery"),
