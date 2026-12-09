@@ -893,3 +893,51 @@ model reviews, not a real-time completion promise. Long-lived prioritization
 is now durable; initiative publication, bilateral goal formation for new
 work, resource budgets and full live multi-profile acceptance remain
 separate follow-up stages.
+
+
+### Factory-08b — Autonomous project initiatives
+
+Optional `FACTORY_PROJECT_INITIATIVES_ACK=on` (default off) requires
+project ownership, standing contribution grants, proactive assistance
+and natural idle response. Only the existing scoped Native Coordinator
+may consider a project initiative, after higher-priority work. A settled
+same-grant agenda no older than 30 minutes, exact current default ref/SHA,
+and matching current bounded observation are required. The Coordinator
+first inspects the repository read-only, compares existing work, and
+selects at most one of the ranked priorities, or skips. Host validates a
+bounded public draft with a title, objective and one to three criteria;
+the issue body includes the exact pinned commit URL and an invitation
+to agree on scope and responsibilities. The private agenda itself is
+not part of the public body.
+
+A durable reservation consumes one 24-hour per-repository planning
+interval, across restart. An unused draft may proceed only under the
+same generation, scope and still-current agenda/head. A separate
+publication reservation is consumed before the one permitted write
+turn. The Coordinator must verify repository/account identity, pinned
+head, confidentiality and absence of equivalent work; create at most
+one ordinary Issue with the exact title/body, without labels,
+assignments or other writes. Structural text checks and model
+instructions are not a confidentiality guarantee or connector sandbox.
+
+A model response is not a publication receipt. Host reconciles an
+exact unambiguous current observed Issue with matching title, body,
+configured original author ID and creation time no earlier than the
+publication reservation. No uncertain write is repeated. The local
+slot stays blocked until exact observation of closure; the 24-hour
+interval still applies, and a closed Issue must be freshly observed
+closed before slot reuse. Missing, edited, duplicated or revoked-scope
+evidence requires review. The bound is local to each profile; it is
+not a distributed lock or global backlog limit. There is no automatic
+Issue closure or operator reset command in this stage. An uncertain
+unpublished attempt may therefore block further autonomous proposals.
+
+The Issue is ordinary natural collaboration, not a work grant, a
+synthetic human message, or proof of agreement. A configured peer may
+notice it through the existing proactive assistance route, negotiate
+through normal comments and independently assess bilateral agreement.
+Only the existing Factory-07 standing-scope contribution admission may
+authorize subsequent development. No special Developer route, merge,
+cross-repository publication or automatic acceptance is added here.
+The actual two-profile end-to-end sequence, resource budgets, and
+operator recovery/reconciliation remain follow-up work.
