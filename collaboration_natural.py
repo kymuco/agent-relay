@@ -325,7 +325,8 @@ class NaturalStore:
                     context_limited=len(rows)>limit,history_complete=False,
                     authority="none",publication_allowed=False)
 
-    def factory_mentions(self,repo,*,limit=4,attention_now=None):
+    def factory_mentions(self,repo,*,limit=4,attention_now=None,
+                         project_events=False,pending_only=False):
         """Latest direct textual address observations, not GitHub notifications.
 
         Reuse durable natural identities/revisions. No event dispatch or work
@@ -335,6 +336,8 @@ class NaturalStore:
         from collaboration_github import LOGIN_RE
         repo=self.allowed(repo)
         require(type(limit) is int and 1<=limit<=8,"natural_mention_limit")
+        require(not (project_events or pending_only) or type(attention_now) is int,
+                "natural_attention_time_required")
         login=self.mention_login
         empty=None if attention_now is not None else []
         if not matches(login,LOGIN_RE):
@@ -354,9 +357,13 @@ class NaturalStore:
                     or type(scan[2]) is not int or not 0<=attention_now-scan[2]<=900):
                 return None
             cursor=db.execute("SELECT coalesce(max(rowid),0) FROM natural_revisions WHERE repo=?",(repo,)).fetchone()[0]
+            claimed=set(db.execute("""SELECT kind,remote_id,revision FROM factory_idle_attention
+                WHERE repo=? AND repository_id=?""",(repo,identity_row[0]))) if pending_only else set()
             placeholders=",".join("?" for _ in peer_ids)
             rows=db.execute("""SELECT o.kind,o.remote_id,o.number,o.surface_kind,o.author_id,
-                    r.updated_at,count(*),min(r.revision),min(r.body),max(r.rowid)
+                    r.updated_at,count(*),min(r.revision),min(r.body),max(r.rowid),
+                    (SELECT min(x.rowid) FROM natural_revisions x
+                     WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
                 FROM natural_objects o JOIN natural_revisions r
                 ON r.repo=o.repo AND r.kind=o.kind AND r.remote_id=o.remote_id
                 WHERE o.repo=? AND o.author_id IN ("""+placeholders+""")
@@ -368,8 +375,8 @@ class NaturalStore:
                 (repo,*peer_ids,repo in self.review_repositories and decode(scan[1]).get("review_observed",False))).fetchall()
         pattern=re.compile(r"^ {0,3}@"+re.escape(login)+r"(?=$|[ \t\r\n:,.!?])",re.IGNORECASE)
         results=[]
-        for kind,rid,number,skind,aid,updated,count,revision,raw,seq in rows:
-            if count!=1:
+        for kind,rid,number,skind,aid,updated,count,revision,raw,seq,first_seq in rows:
+            if count!=1 or (kind,rid,revision) in claimed:
                 continue
             if attention_now is not None:
                 updated_seconds=int(datetime.strptime(updated,"%Y-%m-%dT%H:%M:%SZ")
@@ -378,21 +385,47 @@ class NaturalStore:
                     continue
             row=decode(raw)
             body=row.get("text")
-            if row.get("body_state")!="natural" or not isinstance(body,str) or not pattern.match(body):
-                continue
+            direct=(row.get("body_state")=="natural" and isinstance(body,str)
+                    and bool(pattern.match(body)))
+            if not direct:
+                if not project_events:
+                    continue
+                # Surface authorship is creation provenance, not proof of who
+                # edited a surface. Do not wake on later surface revisions or
+                # incidental updated_at churn caused by our own replies.
+                if kind=="surface":
+                    created=int(datetime.strptime(row["created_at"],"%Y-%m-%dT%H:%M:%SZ")
+                                .replace(tzinfo=timezone.utc).timestamp())
+                    if seq!=first_seq or not 0<=attention_now-created<=900:
+                        continue
+                    if row.get("body_state") not in ("natural","absent"):
+                        continue
+                elif row.get("body_state")!="natural" or not isinstance(body,str) or not body.strip():
+                    continue
+                if isinstance(body,str) and re.match(r"^ {0,3}@[A-Za-z0-9]",body):
+                    continue  # addressed to somebody else, not general activity
+            event_kind=("direct_text_mention" if direct else
+                {"surface":"project_surface","comment":"project_discussion",
+                 "review_comment":"project_review"}[kind])
             results.append(dict(repository=repo,repository_id=identity_row[0],
                 object_kind=kind,remote_id=rid,number=number,surface_kind=skind,
                 sender=peer_ids[aid],sender_account_id=aid,recipient=self.agent,
-                revision_sha256=revision,updated_at=updated,text_excerpt=body[:512],
-                kind="direct_text_mention",authority="none",dispatch_allowed=False))
+                revision_sha256=revision,updated_at=updated,text_excerpt=(body or "")[:512],
+                kind=event_kind,authority="none",dispatch_allowed=False))
+            if not direct and kind=="surface":
+                results[-1].update(title_excerpt=row["title"][:160],state=row["state"])
             if attention_now is not None:
                 results[-1]["observation_seq"]=seq
             if kind=="review_comment":
                 results[-1].update(path=row["path"],commit_sha=row["commit_sha"],
                     original_commit_sha=row["original_commit_sha"],line=row["line"],
                     original_line=row["original_line"],side=row["side"])
-            if len(results)==limit:
+            if not project_events and len(results)==limit:
                 break
+        if project_events:
+            # Prefer direct addresses; preserve relative recency within each kind.
+            results.sort(key=lambda item:item["kind"]!="direct_text_mention")
+            results=results[:limit]
         if attention_now is not None:
             return dict(repository=repo,repository_id=identity_row[0],cursor=cursor,
                         mentions=results,authority="none",dispatch_allowed=False)
@@ -403,20 +436,20 @@ class NaturalStore:
         return (event["repository"],event["repository_id"],event["object_kind"],
                 event["remote_id"],event["revision_sha256"])
 
-    def pending_idle_attention(self,repo,*,now):
-        view=self.factory_mentions(repo,limit=8,attention_now=now)
+    def pending_idle_attention(self,repo,*,now,project_events=False):
+        view=self.factory_mentions(repo,limit=8,attention_now=now,
+            project_events=project_events,pending_only=True)
         if view is None:
             return []
-        with closing(self.connect()) as db:
-            return [event for event in reversed(view["mentions"]) if not db.execute(
-                """SELECT 1 FROM factory_idle_attention WHERE repo=? AND repository_id=?
-                   AND kind=? AND remote_id=? AND revision=?""",
-                self.idle_attention_key(event)).fetchone()]
+        # Oldest within each priority; a direct address wins over general activity.
+        return sorted(view["mentions"],key=lambda event:(
+            event["kind"]!="direct_text_mention",event["updated_at"],event["remote_id"]))
 
-    def claim_idle_attention(self,event,*,now):
+    def claim_idle_attention(self,event,*,now,project_events=False):
         """Reserve one observed revision before dispatch; never replay after uncertainty."""
         repo=self.allowed(event["repository"])
-        view=self.factory_mentions(repo,limit=8,attention_now=now)
+        view=self.factory_mentions(repo,limit=8,attention_now=now,
+            project_events=project_events,pending_only=True)
         if view is None or event not in view["mentions"]:
             return False
         with closing(self.connect()) as db,db:
@@ -427,7 +460,9 @@ class NaturalStore:
             if (not scan or scan[0] not in ("partial","observed_window")
                     or type(scan[1]) is not int or not 0<=now-scan[1]<=900
                     or not scan[2] or decode(scan[2]).get("mention_login")!=self.mention_login
-                    or identity!=(view["repository_id"],) or cursor!=view["cursor"]):
+                    or identity!=(view["repository_id"],) or cursor!=view["cursor"]
+                    or (event["object_kind"]=="review_comment" and
+                        (repo not in self.review_repositories or not decode(scan[2]).get("review_observed")))):
                 return False
             return db.execute("""INSERT OR IGNORE INTO factory_idle_attention
                 VALUES (?,?,?,?,?,?,'claimed')""",(*self.idle_attention_key(event),now)).rowcount==1
