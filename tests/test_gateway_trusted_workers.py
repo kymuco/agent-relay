@@ -632,6 +632,48 @@ class MixedWorkersTests(TestCase):
             factory_contribution_current=Mock(return_value=True))
         return grant,reservations
 
+    def test_project_ownership_reviews_without_event_and_never_dispatches(self):
+        import json
+        h=self.host
+        grant,_=self.autonomous_fixture()
+        self.config.factory_project_ownership=True
+        natural=h.natural_collaboration
+        head=("refs/heads/main","a"*40)
+        snapshot=dict(default_ref=head[0],default_sha=head[1],surfaces=[],
+                      collective_observations=[],authority="none")
+        records=[]
+        natural.project_agenda_record=Mock(side_effect=lambda g:records[-1] if records else None)
+        natural.project_agenda_snapshot=Mock(return_value=snapshot)
+        def reserve(g,s,gen,*,now):
+            self.assertEqual((g,s,gen),(grant,snapshot,0))
+            record=dict(reserved_at=now,snapshot=s,last_agenda=None,phase="reserved_unknown")
+            records.append(record)
+            return record
+        natural.reserve_project_agenda=Mock(side_effect=reserve)
+        natural.project_agenda_current=Mock(side_effect=lambda g,i,**kw:records[-1]==i)
+        natural.settle_project_agenda=Mock(return_value=True)
+        value=dict(summary="Inspect current recovery coverage",priorities=[])
+        def send(lane,prompt,client,params,*,live,state):
+            self.assertTrue(live())
+            self.assertEqual(lane,"coordinator")
+            self.assertIn("Never write",prompt)
+            self.assertIn(grant.goal,prompt)
+            self.calls.append((client,prompt))
+            return SimpleNamespace(text=json.dumps(value))
+        with patch.object(self.workers,"_send_locked",side_effect=send), \
+                patch("github_work.remote_default_base",return_value=head) as remote:
+            self.assertTrue(self.workers.try_project_ownership(h,0))
+            self.assertEqual(len(self.calls),1)
+            self.assertIs(self.calls[0][0],self.coordinator)
+            natural.settle_project_agenda.assert_called_once()
+            self.assertFalse(self.workers.try_project_ownership(h,0))
+            self.assertEqual(remote.call_count,2)
+            self.config.factory_project_ownership=False
+            self.assertFalse(self.workers.try_project_ownership(h,0))
+            self.assertEqual(len(self.calls),1)
+        self.assertFalse(h._native_worker_lock.locked())
+        self.assertEqual(self.work.admission_snapshot()["status"],"idle")
+
     def test_autonomous_contribution_admits_without_human_source_and_fences_revocation(self):
         import sqlite3
         from contextlib import closing

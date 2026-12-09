@@ -719,6 +719,63 @@ class NaturalTests(unittest.TestCase):
         self.assertIsNone(restored.reserve_factory_contribution(REPO,"issue",1,binding,now=now+1))
 
 
+    def test_project_agenda_persists_cooldown_evidence_and_last_success(self):
+        from dataclasses import replace
+        from factory_contribution import ContributionGrant
+        from factory_project_ownership import INTERVAL,agenda
+        grant=ContributionGrant("native",REPO,99,"ragna",1,"silverwolf",2,
+                                "kymuco","Improve recovery")
+        self.store.mention_login="kymuco"
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(100)
+        head=("refs/heads/main","a"*40)
+        snapshot=self.store.project_agenda_snapshot(grant,*head,now=100)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(snapshot["default_sha"],head[1])
+        self.assertFalse(snapshot["dispatch_allowed"])
+        self.assertFalse(snapshot["history_complete"])
+        self.assertIsNone(self.store.project_agenda_snapshot(replace(grant,repository_id=98),
+            *head,now=100))
+        self.assertIsNone(self.store.project_agenda_snapshot(grant,*head,now=1001))
+        priority=dict(category="verification",objective="Check recovery tests",
+                      reason="Potential gap",evidence=["default_head"],next_check="Inspect tests")
+        value=dict(summary="Proposed verification",priorities=[priority])
+        self.assertIsNone(agenda(dict(value,priorities=[dict(priority,evidence=["invented"])]),snapshot))
+        self.assertIsNone(agenda(dict(value,priorities=[priority,priority]),snapshot))
+        item=self.store.reserve_project_agenda(grant,snapshot,0,now=100)
+        self.assertIsNotNone(item)
+        self.assertIsNone(self.store.reserve_project_agenda(grant,snapshot,0,now=100))
+        restored=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+        restored.mention_login="kymuco"
+        self.assertEqual(restored.project_agenda_record(grant),item)
+        self.scan(101)
+        self.assertTrue(restored.project_agenda_current(grant,item,now=101))
+        self.assertTrue(restored.settle_project_agenda(grant,item,value,now=101))
+        self.assertFalse(restored.settle_project_agenda(grant,item,value,now=101))
+        history=restored.project_agenda_history(grant)
+        self.assertEqual(history["agenda"],value)
+        self.assertFalse(history["current"])
+        changed=replace(grant,goal="New scope")
+        self.assertIsNone(restored.project_agenda_history(changed))
+        changed_snapshot=restored.project_agenda_snapshot(changed,*head,now=101)
+        self.assertIsNone(restored.reserve_project_agenda(changed,changed_snapshot,1,now=101))
+        now=100+INTERVAL
+        self.scan(now)
+        snapshot=restored.project_agenda_snapshot(grant,*head,now=now)
+        next_item=restored.reserve_project_agenda(grant,snapshot,1,now=now)
+        self.assertEqual(next_item["last_agenda"],history)
+        self.git.issues[0].update(title="Changed issue",updated_at=LATER)
+        self.scan(now+1)
+        self.assertFalse(restored.project_agenda_current(grant,next_item,now=now+1))
+        self.assertFalse(restored.settle_project_agenda(grant,next_item,value,now=now+1))
+        self.assertEqual(restored.project_agenda_history(grant),history)
+        current=restored.project_agenda_snapshot(grant,*head,now=now+1)
+        self.assertIsNone(restored.reserve_project_agenda(grant,current,1,now=now+1))
+
     def test_result_exchange_keeps_original_agreement_and_fences_changed_peer_evidence(self):
         self._collective_round_fixture(repair=False)
 

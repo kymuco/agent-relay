@@ -237,6 +237,7 @@ class Config:
     factory_result_integration: bool = False
     factory_collective_decisions: bool = False
     factory_collective_revision: bool = False
+    factory_project_ownership: bool = False
     factory_recovery: bool = False
     factory_continuation: bool = False
     factory_continuous: bool = False
@@ -295,6 +296,11 @@ class Config:
         result_integration=os.getenv('FACTORY_RESULT_INTEGRATION_ACK','off').strip().lower()
         collective_decisions=os.getenv('FACTORY_COLLECTIVE_DECISIONS_ACK','off').strip().lower()
         collective_revision=os.getenv('FACTORY_COLLECTIVE_REVISION_ACK','off').strip().lower()
+        project_ownership=os.getenv('FACTORY_PROJECT_OWNERSHIP_ACK','off').strip().lower()
+        if project_ownership not in ('on','off'):
+            raise ValueError('FACTORY_PROJECT_OWNERSHIP_ACK must be on or off')
+        if project_ownership=='on' and not autonomous_contributions:
+            raise ValueError('Project ownership requires standing contribution grants')
         if collective_revision not in ('on','off'):
             raise ValueError('FACTORY_COLLECTIVE_REVISION_ACK must be on or off')
         if collective_revision=='on' and collective_decisions!='on':
@@ -562,6 +568,7 @@ class Config:
             factory_result_integration=result_integration=='on',
             factory_collective_decisions=collective_decisions=='on',
             factory_collective_revision=collective_revision=='on',
+            factory_project_ownership=project_ownership=='on',
             factory_recovery=recovery=='on',
             factory_continuation=continuation=='on',
             factory_continuous=continuous=='on',
@@ -884,6 +891,8 @@ class AgentRelay:
                         or not workers.factory_enabled or not config.work_github_login
                         or not any(workers.allowed(self,alias,repo) for alias,repo in workers.projects.items())):
                     raise ValueError("Factory recovery requires admitted Native Factory and explicit GitHub login")
+            if getattr(config,"factory_project_ownership",False) and not getattr(config,"factory_autonomous_contributions",()):
+                raise ValueError("Project ownership requires standing contribution grants")
             if getattr(config,"factory_collective_revision",False) and not getattr(config,"factory_collective_decisions",False):
                 raise ValueError("Collective revision requires collective decisions")
             if getattr(config,"factory_collective_decisions",False) and not getattr(config,"factory_result_integration",False):
@@ -3256,7 +3265,10 @@ class AgentRelay:
                 if (getattr(self.config,"factory_result_exchange",False)
                         and workers.try_review_contribution_results(self,generation)):
                     return
-                workers.try_autonomous_contribution(self,generation)
+                if workers.try_autonomous_contribution(self,generation):
+                    return
+                if permitted() and getattr(self.config,"factory_project_ownership",False):
+                    workers.try_project_ownership(self,generation)
         except Exception as exc:
             LOG.warning("Idle attention deferred (%s)",type(exc).__name__)
 
