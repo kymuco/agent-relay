@@ -13,6 +13,7 @@ from types import MappingProxyType
 from contextlib import closing
 import sqlite3
 import json
+from subprocess import TimeoutExpired
 from threading import Lock
 from time import time
 
@@ -446,7 +447,7 @@ class TrustedNativeWorkers:
                 else:
                     observed["status"]=("absent_at_check" if remote_branch_absent(
                         host.work_projects[project],repo,branch) else "present_head_unverified")
-            except (ValueError,OSError,RuntimeError):
+            except (ValueError,OSError,RuntimeError,TimeoutExpired):
                 pass
             if not live():
                 return None
