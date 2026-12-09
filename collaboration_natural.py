@@ -187,6 +187,10 @@ class NaturalStore:
             db.execute("""CREATE TABLE IF NOT EXISTS natural_scan_members (
                 repo TEXT,kind TEXT,remote_id INTEGER,revision TEXT,observed_at INTEGER,
                 PRIMARY KEY(repo,kind,remote_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS factory_agreement_assessments (
+                repo TEXT,repository_id INTEGER,surface_id INTEGER,peer TEXT,
+                context_sha256 TEXT,recorded_at INTEGER,body BLOB NOT NULL,
+                PRIMARY KEY(repo,repository_id,surface_id,peer,context_sha256))""")
             db.execute("""CREATE TABLE IF NOT EXISTS factory_idle_attention (
                 repo TEXT,repository_id INTEGER,kind TEXT,remote_id INTEGER,revision TEXT,
                 claimed_at INTEGER,state TEXT NOT NULL,
@@ -294,6 +298,126 @@ class NaturalStore:
                     scan_status=scan[0] if scan else "not_observed",last_success=scan[1] if scan else None,
                     context_limited=len(rows)>limit or any(x["body_state"]=="context_budget" for x in observations),
                     history_complete=False,authority="none")
+
+    def _agreement_context(self,db,repo,number,peer,now):
+        """Exact bilateral, bounded current observation; no semantic authority."""
+        if (peer==self.agent or peer not in self.accounts or not positive(number)
+                or type(now) is not int):
+            return None
+        scan=db.execute("SELECT status,last_success,detail FROM natural_scans WHERE repo=?",
+                        (repo,)).fetchone()
+        identity=db.execute("SELECT remote_id FROM natural_repos WHERE repo=?",(repo,)).fetchone()
+        if (not scan or not identity or scan[0] not in ("partial","observed_window")
+                or type(scan[1]) is not int or not 0<=now-scan[1]<=900
+                or not scan[2] or not self.mention_login
+                or decode(scan[2]).get("mention_login")!=self.mention_login):
+            return None
+        rows=db.execute("""SELECT o.kind,o.remote_id,o.author_id,r.revision,r.body
+            FROM natural_scan_members m JOIN natural_objects o
+                ON o.repo=m.repo AND o.kind=m.kind AND o.remote_id=m.remote_id
+            JOIN natural_revisions r ON r.repo=m.repo AND r.kind=m.kind
+                AND r.remote_id=m.remote_id AND r.revision=m.revision
+            WHERE m.repo=? AND m.observed_at=? AND o.number=?
+                AND o.kind IN ('surface','comment')
+                AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
+                    WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+                AND 1=(SELECT count(*) FROM natural_revisions x
+                    WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id
+                    AND x.updated_at=r.updated_at)
+            ORDER BY CASE o.kind WHEN 'surface' THEN 0 ELSE 1 END,
+                o.created_at,o.remote_id""",(repo,scan[1],number)).fetchall()
+        # Do not infer agreement across a missing or ambiguous observed member.
+        total=db.execute("""SELECT count(*) FROM natural_scan_members m JOIN natural_objects o
+            ON o.repo=m.repo AND o.kind=m.kind AND o.remote_id=m.remote_id
+            WHERE m.repo=? AND m.observed_at=? AND o.number=?
+                AND o.kind IN ('surface','comment')""",(repo,scan[1],number)).fetchone()[0]
+        if total!=len(rows) or not rows or rows[0][0]!="surface":
+            return None
+        _,surface_id,author_id,surface_rev,raw=rows[0]
+        surface_row=decode(raw)
+        if (surface_row["state"]!="open" or author_id not in
+                (self.accounts[self.agent],self.accounts[peer])):
+            return None
+        if len(rows)>13:  # no silently truncated bilateral dialogue
+            return None
+        parties={self.accounts[self.agent]:self.agent,self.accounts[peer]:peer}
+        comments=[]
+        for kind,rid,aid,rev,raw in rows[1:]:
+            row=decode(raw)
+            if aid not in parties:
+                continue
+            if row.get("body_state")!="natural" or not row.get("text","").strip():
+                continue
+            if len(row["text"])>2000:
+                return None
+            comments.append(dict(remote_id=rid,revision=rev,actor=parties[aid],
+                                 account_id=aid,text=row["text"],updated_at=row["updated_at"]))
+        if {x["actor"] for x in comments}!={self.agent,peer}:
+            return None
+        return dict(repository=repo,repository_id=identity[0],number=number,
+            surface_id=surface_id,surface_revision=surface_rev,
+            surface_kind=surface_row["surface_kind"],agent=self.agent,peer=peer,
+            members=[dict(kind=k,remote_id=rid,revision=rev) for k,rid,_,rev,_ in rows],
+            comments=comments,history_complete=False,authority="none",dispatch_allowed=False)
+
+    def agreement_context(self,repo,number,peer,*,now):
+        repo=self.allowed(repo)
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            return self._agreement_context(db,repo,number,peer,now)
+
+    def record_agreement_assessment(self,context,proposal,*,now):
+        """Persist a model interpretation, not acceptance or execution authority."""
+        repo=self.allowed(context["repository"])
+        if type(proposal) is not dict or set(proposal)!={"goal","responsibilities","evidence"}:
+            return False
+        from collaboration_protocol import bounded
+        roles=proposal["responsibilities"]
+        evidence=proposal["evidence"]
+        if (not bounded(proposal["goal"],1200) or type(roles) is not dict
+                or set(roles)!={context["agent"],context["peer"]}
+                or not all(bounded(x,1200) for x in roles.values())
+                or type(evidence) is not list or not 2<=len(evidence)<=12
+                or not all(positive(x) for x in evidence) or len(set(evidence))!=len(evidence)):
+            return False
+        refs={x["remote_id"]:x for x in context["comments"]}
+        if not set(evidence)<=set(refs) or {refs[x]["actor"] for x in evidence}!=set(roles):
+            return False
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            current=self._agreement_context(db,repo,context["number"],context["peer"],now)
+            if current is None or current!=context:
+                return False
+            digest=hashlib.sha256(encode(context)).hexdigest()
+            body=dict(repository=repo,repository_id=context["repository_id"],
+                number=context["number"],surface_id=context["surface_id"],peer=context["peer"],
+                agent=self.agent,goal=proposal["goal"],responsibilities=roles,
+                evidence=[{k:refs[x][k] for k in ("remote_id","revision","actor","account_id")}
+                          for x in evidence],
+                context_sha256=digest,recorded_at=now,status="model_assessment",
+                authority="none",dispatch_allowed=False,history_complete=False)
+            return db.execute("""INSERT OR IGNORE INTO factory_agreement_assessments
+                VALUES (?,?,?,?,?,?,?)""",(repo,context["repository_id"],context["surface_id"],
+                    context["peer"],digest,now,encode(body))).rowcount==1
+
+    def factory_agreement_assessments(self,repo,*,now,limit=6):
+        """Only still-current interpretations; prior versions remain private history."""
+        repo=self.allowed(repo)
+        require(type(limit) is int and 1<=limit<=8,"natural_agreement_limit")
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            rows=db.execute("""SELECT body FROM factory_agreement_assessments WHERE repo=?
+                ORDER BY recorded_at DESC,rowid DESC LIMIT 64""",(repo,)).fetchall()
+            result=[]
+            for (raw,) in rows:
+                item=decode(raw)
+                current=self._agreement_context(db,repo,item["number"],item["peer"],now)
+                if current is None or hashlib.sha256(encode(current)).hexdigest()!=item["context_sha256"]:
+                    continue
+                result.append(item)
+                if len(result)==limit:
+                    break
+            return result
 
     def factory_peer_activity(self,repo,*,now,limit=6):
         """Peer-authored observed artifacts, not a remote worker-state monitor."""
@@ -738,7 +862,11 @@ def factory_peer_awareness(host,repository,*,now=None):
     if store is None or repository.casefold() not in store.repositories:
         return None
     try:
-        return store.factory_peer_activity(repository,now=int(time()) if now is None else now)
+        instant=int(time()) if now is None else now
+        view=store.factory_peer_activity(repository,now=instant)
+        if getattr(host.config,"factory_shared_agreement",False) is True:
+            view["agreement_assessments"]=store.factory_agreement_assessments(repository,now=instant)
+        return view
     except (OSError,sqlite3.Error,ProtocolError,ValueError,AttributeError):
         return dict(repository=repository,scan_status="unavailable",peers=[],
                     authority="none",dispatch_allowed=False,history_complete=False)
