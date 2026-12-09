@@ -717,3 +717,67 @@ class NaturalTests(unittest.TestCase):
         changed=self.store.agreement_context(REPO,1,"silverwolf",now=now+1)
         self.assertTrue(self.store.record_agreement_assessment(changed,proposal,now=now+1))
         self.assertIsNone(restored.reserve_factory_contribution(REPO,"issue",1,binding,now=now+1))
+
+
+    def test_result_exchange_keeps_original_agreement_and_fences_changed_peer_evidence(self):
+        from datetime import datetime,timezone
+        from factory_result_exchange import agreement_url,verified_result,result_links
+        now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.store.mention_login="kymuco"
+        self.git.comments=[message(1,10,"I can write tests",user=1,updated=LATER),
+                           message(1,11,"@kymuco agreed; I implement",updated=LATER)]
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(now)
+        context=self.store.agreement_context(REPO,1,"silverwolf",now=now)
+        self.assertTrue(self.store.record_agreement_assessment(context,
+            dict(goal="Recovery",responsibilities={"ragna":"Tests","silverwolf":"Code"},
+                 evidence=[10,11]),now=now))
+        left="agentrelay/bot-5/"+"a"*32
+        right="agentrelay/bot-6/"+"b"*32
+        sha_left,sha_right="c"*40,"d"*40
+        def ci(sha,status="passed"):
+            return dict(commit_sha=sha,status=status,run_count=1,run_ids=[42],
+                        observed_at="2026-12-04T00:01:00+00:00")
+        binding=dict(work_id=1,branch=left,proposal_id="b"*64,
+                     request_sha256="c"*64,generation=0)
+        reservation=self.store.reserve_factory_contribution(REPO,"issue",1,binding,now=now)
+        local=verified_result(REPO,left,sha_left,ci(sha_left))
+        grant="e"*64
+        self.assertIsNotNone(self.store.reserve_result_publication(reservation,local,grant,now=now))
+        self.assertIsNone(self.store.reserve_result_publication(reservation,local,grant,now=now))
+        self.assertEqual(self.store.result_candidates(REPO,"silverwolf",99,grant,now=now),[])
+        url=agreement_url(REPO,"issue",1)
+        body=f"Implementation is ready.\n{url}\nhttps://github.com/{REPO}/tree/{right}\nhttps://github.com/{REPO}/commit/{sha_right}"
+        self.assertIsNone(result_links(REPO,body+" https://github.com/"+REPO+"/commit/"+"f"*40,url))
+        announcement=issue(3)
+        announcement.update(body=body,updated_at=LATER)
+        self.git.issues.append(announcement)
+        self.scan(now+1)
+        self.assertTrue(self.store.factory_contribution_current(reservation,now=now+1))
+        self.assertEqual(self.store.result_candidates(REPO,"silverwolf",99,"f"*64,now=now+1),[])
+        pair,=self.store.result_candidates(REPO,"silverwolf",99,grant,now=now+1)
+        self.assertEqual(pair["peer_claim"]["commit_sha"],sha_right)
+        self.assertIsNone(self.store.reserve_result_review(pair,ci(sha_left),ci(sha_right,"failed"),now=now+1))
+        self.assertIsNone(self.store.reserve_result_review(pair,ci(sha_right),ci(sha_right),now=now+1))
+        duplicate=issue(4)
+        duplicate.update(body=body,updated_at=LATER)
+        self.git.issues.append(duplicate)
+        self.scan(now+2)
+        self.assertEqual(self.store.result_candidates(REPO,"silverwolf",99,grant,now=now+2),[])
+        self.git.issues.pop()
+        self.scan(now+3)
+        evidence=self.store.reserve_result_review(pair,ci(sha_left),ci(sha_right),now=now+3)
+        self.assertIsNotNone(evidence)
+        self.assertFalse(evidence["dispatch_allowed"])
+        restored=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+        restored.mention_login="kymuco"
+        self.assertTrue(restored.result_review_current(evidence,now=now+3))
+        self.assertEqual(restored.result_candidates(REPO,"silverwolf",99,grant,now=now+3),[])
+        self.assertIsNone(restored.reserve_result_review(pair,ci(sha_left),ci(sha_right),now=now+3))
+        self.git.issues[-1]["body"]=body+" Changed"
+        self.scan(now+4)
+        self.assertFalse(restored.result_review_current(evidence,now=now+4))
