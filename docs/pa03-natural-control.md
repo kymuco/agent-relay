@@ -752,3 +752,44 @@ tree's semantic correctness, durable notification reconciliation and any
 eventual target-branch merge remain outside this step. No synthetic
 human message or WorkState is created; this is a distinct integration
 ledger under the same Native execution lock.
+
+
+### Factory-07e1 — Independent collective decisions
+
+Optional `FACTORY_COLLECTIVE_DECISIONS_ACK=on` (default off) requires
+isolated result integration and its prerequisites. The integration handoff
+includes the original agreement URL, candidate branch/commit and both
+input commit URLs, each on its own line. Each participant must have its
+own current result reservation and reported compatibility review of the
+same two inputs. The elected participant additionally requires its exact
+durable integration record; the other does not adopt that local ledger.
+The deterministic branch suffix, configured repository/account IDs,
+open immutable observed handoff content and exact parent identities bind
+both participants to the same candidate. Comments may change the issue's
+updated timestamp but not its title/body/state.
+
+Each Host independently rechecks the three remote heads, candidate Git
+commit metadata and visible CI. It reserves one private read-only
+Coordinator assessment. The peer's vote is not supplied as advice; the
+model may nevertheless see it while inspecting GitHub. This is not blind
+or cryptographically independent voting. The assessment is accept,
+revise, or abstain, with a bounded public-safe reason. A second separately
+reserved turn may publish one ordinary three-line comment on the exact
+handoff Issue, containing the natural verdict, exact candidate commit
+URL and reason. No vote on behalf of the other identity. Return text is
+not proof of posting. Neither reserved assessment nor publication is
+automatically replayed after uncertainty.
+
+Only current observed, unambiguous comments from the two configured
+account IDs count, with the locally observed own vote matching the
+durable private assessment. Missing votes are not acceptance. Two
+accept votes produce accepted_observed, a revision request produces
+changes_requested, abstention is assessment_incomplete; edited,
+duplicate, unknown-author, unrecognized or missing previously observed
+comments block consensus as discussion_unresolved. Dedicated handoff
+threads are excluded from generic idle responses when the feature is
+enabled. Observations are historical snapshots (current=false on
+retrieval); bounded scans cannot prove complete dialogue, and visible CI
+cannot prove all required checks ran. No collective decision grants a
+merge, automatic repair, new task or expanded scope. The actual repair
+cycle and collective settlement after revisions remain future work.

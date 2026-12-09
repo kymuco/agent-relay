@@ -202,6 +202,9 @@ class NaturalStore:
             db.execute("""CREATE TABLE IF NOT EXISTS factory_result_integrations (
                 repo TEXT,repository_id INTEGER,surface_id INTEGER,body BLOB NOT NULL,
                 PRIMARY KEY(repo,repository_id,surface_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS factory_collective_decisions (
+                repo TEXT,repository_id INTEGER,surface_id INTEGER,body BLOB NOT NULL,
+                PRIMARY KEY(repo,repository_id,surface_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS factory_result_reviews (
                 repo TEXT,repository_id INTEGER,surface_id INTEGER,pair_sha256 TEXT,
                 body BLOB NOT NULL,PRIMARY KEY(repo,repository_id,surface_id))""")
@@ -772,6 +775,244 @@ class NaturalStore:
                 (encode(next_item),repo,p["repository_id"],p["surface_id"]))
             return next_item
 
+    def _collective_candidates(self,db,grant,now):
+        from factory_collective_decisions import candidate_links,parse_ballot
+        repo=self.allowed(grant.repository)
+        rows=db.execute("""SELECT body FROM factory_result_reviews
+            WHERE repo=? AND repository_id=? ORDER BY rowid DESC LIMIT 32""",
+            (repo,grant.repository_id)).fetchall()
+        result=[]
+        low=min(grant.account_id,grant.peer_account_id)
+        for (raw,) in rows:
+            review=decode(raw)
+            pair=review["pair"]
+            a=pair["local"]["reservation"]["assessment"]
+            if (a["agent"]!=grant.agent or a["peer"]!=grant.peer
+                    or pair["local"]["grant_sha256"]!=grant.digest
+                    or not self._integration_review_current(db,review,now)):
+                continue
+            observed=db.execute("""SELECT o.remote_id,o.number,r.body FROM natural_scan_members m
+                JOIN natural_objects o ON o.repo=m.repo AND o.kind=m.kind AND o.remote_id=m.remote_id
+                JOIN natural_revisions r ON r.repo=m.repo AND r.kind=m.kind AND r.remote_id=m.remote_id
+                    AND r.revision=m.revision
+                WHERE m.repo=? AND m.observed_at=(SELECT last_success FROM natural_scans WHERE repo=?)
+                AND o.kind='surface' AND o.surface_kind='issue' AND o.author_id=?
+                AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
+                    WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+                AND 1=(SELECT count(*) FROM natural_revisions x WHERE x.repo=o.repo AND x.kind=o.kind
+                    AND x.remote_id=o.remote_id AND x.updated_at=r.updated_at)""",(repo,repo,low)).fetchall()
+            candidates=[]
+            for rid,number,body in observed:
+                surface=decode(body)
+                if surface["state"]!="open" or surface["body_state"]!="natural":
+                    continue
+                links=candidate_links(grant,review,surface["text"])
+                if links is None or number in (a["number"],pair["peer_claim"]["number"]):
+                    continue
+                # Comments update the issue timestamp, not its intended content.
+                # Reject observed changes to body/title/state, even if reverted.
+                versions=db.execute("""SELECT body FROM natural_revisions
+                    WHERE repo=? AND kind='surface' AND remote_id=?""",(repo,rid)).fetchall()
+                if any(any(decode(v[0]).get(k)!=surface[k] for k in
+                    ("title","body_sha256","state")) for v in versions):
+                    continue
+                candidates.append(dict(number=number,remote_id=rid,author_account_id=low,
+                    body_sha256=surface["body_sha256"],title=surface["title"],**links))
+            if len(candidates)!=1:
+                continue
+            candidate=candidates[0]
+            if grant.account_id==low:
+                saved=db.execute("""SELECT body FROM factory_result_integrations
+                    WHERE repo=? AND repository_id=? AND surface_id=?""",
+                    (repo,grant.repository_id,a["surface_id"])).fetchone()
+                if saved is None:
+                    continue
+                integration=decode(saved[0])
+                if (integration["phase"]!="notification_reserved_unknown"
+                        or integration["review"]!=review
+                        or integration["plan"]["branch"]!=candidate["branch"]
+                        or integration["identity"]["sha"]!=candidate["commit_sha"]
+                        or integration["identity"]["parents"]!=candidate["parents"]):
+                    continue
+            # All previously observed comments on this announcement must still
+            # be present and current. Missing or ambiguous rows are not assent.
+            all_ids=db.execute("""SELECT remote_id FROM natural_objects
+                WHERE repo=? AND kind='comment' AND number=?""",(repo,candidate["number"])).fetchall()
+            current=db.execute("""SELECT o.remote_id,o.author_id,r.revision,r.body
+                FROM natural_scan_members m JOIN natural_objects o ON o.repo=m.repo
+                    AND o.kind=m.kind AND o.remote_id=m.remote_id
+                JOIN natural_revisions r ON r.repo=m.repo AND r.kind=m.kind
+                    AND r.remote_id=m.remote_id AND r.revision=m.revision
+                WHERE m.repo=? AND m.observed_at=(SELECT last_success FROM natural_scans WHERE repo=?)
+                AND o.kind='comment' AND o.number=?
+                AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
+                    WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+                AND 1=(SELECT count(*) FROM natural_revisions x WHERE x.repo=o.repo
+                    AND x.kind=o.kind AND x.remote_id=o.remote_id AND x.updated_at=r.updated_at)
+                ORDER BY o.remote_id""",(repo,repo,candidate["number"])).fetchall()
+            ballots={}
+            objections=False
+            blocked=len(all_ids)!=len(current) or len(current)>12
+            for rid,aid,revision,body in current[:12]:
+                row=decode(body)
+                value=parse_ballot(repo,candidate["commit_sha"],row.get("text"))
+                versions=db.execute("""SELECT body FROM natural_revisions
+                    WHERE repo=? AND kind='comment' AND remote_id=?""",(repo,rid)).fetchall()
+                if (aid not in (grant.account_id,grant.peer_account_id) or aid in ballots
+                        or value is None or row["body_state"]!="natural"
+                        or any(decode(v[0]).get("body_sha256")!=row["body_sha256"] for v in versions)):
+                    blocked=True
+                    continue
+                ballots[aid]=dict(assessment=value,remote_id=rid,revision=revision)
+                objections=objections or value["verdict"]=="revise"
+            result.append(dict(review=review,candidate=candidate,
+                ballots={str(k):v for k,v in ballots.items()},discussion_blocked=blocked,
+                objections=objections,authority="none",history_complete=False))
+            if len(result)==4:
+                break
+        return result
+
+    def collective_thread(self,repo,number,grants,*,now):
+        """Keep generic idle replies out of a configured candidate discussion.
+
+        This routing hint alone never admits a ballot or a work task.
+        """
+        from factory_collective_decisions import looks_like_candidate
+        repo=self.allowed(repo)
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            identity=db.execute("SELECT remote_id FROM natural_repos WHERE repo=?",(repo,)).fetchone()
+            scan=db.execute("SELECT status,last_success FROM natural_scans WHERE repo=?",(repo,)).fetchone()
+            if (identity is None or scan is None or scan[0] not in ("partial","observed_window")
+                    or type(scan[1]) is not int or not 0<=now-scan[1]<=900):
+                return False
+            row=db.execute("""SELECT o.author_id,r.body FROM natural_scan_members m
+                JOIN natural_objects o ON o.repo=m.repo AND o.kind=m.kind AND o.remote_id=m.remote_id
+                JOIN natural_revisions r ON r.repo=m.repo AND r.kind=m.kind
+                    AND r.remote_id=m.remote_id AND r.revision=m.revision
+                WHERE m.repo=? AND m.observed_at=? AND o.kind='surface' AND o.surface_kind='issue'
+                    AND o.number=? AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
+                        WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+                    AND 1=(SELECT count(*) FROM natural_revisions x WHERE x.repo=o.repo AND x.kind=o.kind
+                        AND x.remote_id=o.remote_id AND x.updated_at=r.updated_at)""",
+                (repo,scan[1],number)).fetchone()
+            if row is None:
+                return False
+            author,raw=row
+            surface=decode(raw)
+            return bool(surface["state"]=="open" and looks_like_candidate(repo,surface.get("text"))
+                and any(g.repository.casefold()==repo and g.repository_id==identity[0]
+                    and g.agent==self.agent and self.accounts.get(g.agent)==g.account_id
+                    and self.accounts.get(g.peer)==g.peer_account_id
+                    and author==min(g.account_id,g.peer_account_id) for g in grants))
+
+    def collective_candidates(self,grant,*,now):
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            return self._collective_candidates(db,grant,now)
+
+    def _collective_key(self,grant,context):
+        a=context["review"]["pair"]["local"]["reservation"]["assessment"]
+        return self.allowed(grant.repository),grant.repository_id,a["surface_id"]
+
+    def collective_record(self,grant,context):
+        with closing(self.connect()) as db:
+            row=db.execute("""SELECT body FROM factory_collective_decisions
+                WHERE repo=? AND repository_id=? AND surface_id=?""",
+                self._collective_key(grant,context)).fetchone()
+            return decode(row[0]) if row else None
+
+    def reserve_collective_assessment(self,grant,context,identity,ci,generation,*,now):
+        from factory_result_integration import lineage,integrated_ci
+        c=context["candidate"]
+        if (context["discussion_blocked"] or str(grant.account_id) in context["ballots"]
+                or lineage(c,c["commit_sha"],identity) is None or integrated_ci(c["commit_sha"],ci) is None):
+            return None
+        item=dict(candidate=c,review=context["review"],grant_sha256=grant.digest,
+            generation=generation,identity=identity,ci=ci,phase="assessment_reserved_unknown",
+            authority="none",created_at=now)
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            if context not in self._collective_candidates(db,grant,now):
+                return None
+            count=db.execute("""INSERT OR IGNORE INTO factory_collective_decisions
+                VALUES (?,?,?,?)""",(*self._collective_key(grant,context),encode(item))).rowcount
+            return item if count==1 else None
+
+    def collective_current(self,grant,context,item,*,now):
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            row=db.execute("""SELECT body FROM factory_collective_decisions
+                WHERE repo=? AND repository_id=? AND surface_id=?""",
+                self._collective_key(grant,context)).fetchone()
+            return bool(row and decode(row[0])==item and item["grant_sha256"]==grant.digest
+                and item["candidate"]==context["candidate"] and item["review"]==context["review"]
+                and context in self._collective_candidates(db,grant,now))
+
+    def advance_collective(self,grant,context,item,phase,*,now,value=None):
+        from factory_collective_decisions import assessment
+        if (item["phase"],phase) not in {
+                ("assessment_reserved_unknown","assessed"),("assessed","publication_reserved_unknown")}:
+            return None
+        next_item=dict(item,phase=phase,updated_at=now)
+        if phase=="assessed":
+            checked=assessment(value)
+            if checked is None:
+                return None
+            next_item["assessment"]=checked
+        if context["discussion_blocked"] or str(grant.account_id) in context["ballots"]:
+            return None
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            key=self._collective_key(grant,context)
+            row=db.execute("""SELECT body FROM factory_collective_decisions
+                WHERE repo=? AND repository_id=? AND surface_id=?""",key).fetchone()
+            if (row is None or decode(row[0])!=item or item["grant_sha256"]!=grant.digest
+                    or item["candidate"]!=context["candidate"] or item["review"]!=context["review"]
+                    or context not in self._collective_candidates(db,grant,now)):
+                return None
+            db.execute("""UPDATE factory_collective_decisions SET body=?
+                WHERE repo=? AND repository_id=? AND surface_id=?""",(encode(next_item),*key))
+            return next_item
+
+    def observe_collective_decision(self,grant,context,item,identity,ci,*,now):
+        from factory_collective_decisions import decision
+        from factory_result_integration import lineage,integrated_ci
+        c=context["candidate"]
+        checked=lineage(c,c["commit_sha"],identity)
+        ci=integrated_ci(c["commit_sha"],ci)
+        if checked is None or checked!=item["identity"] or ci is None:
+            return None
+        ballots={int(k):v["assessment"] for k,v in context["ballots"].items()}
+        status=decision(grant.account_id,grant.peer_account_id,ballots,item.get("assessment"))
+        if context["discussion_blocked"]:
+            status="discussion_unresolved"
+        value=dict(status=status,candidate=c,identity=checked,ci=ci,
+            ballots=context["ballots"],observed_at=now,authority="none",
+            merge_allowed=False,history_complete=False)
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            key=self._collective_key(grant,context)
+            row=db.execute("""SELECT body FROM factory_collective_decisions
+                WHERE repo=? AND repository_id=? AND surface_id=?""",key).fetchone()
+            if (row is None or decode(row[0])!=item or item["grant_sha256"]!=grant.digest
+                    or item["candidate"]!=c or item["review"]!=context["review"]
+                    or context not in self._collective_candidates(db,grant,now)):
+                return None
+            next_item=dict(item,last_observation=value)
+            db.execute("""UPDATE factory_collective_decisions SET body=?
+                WHERE repo=? AND repository_id=? AND surface_id=?""",(encode(next_item),*key))
+            return value
+
+    def collective_history(self,repo,*,limit=4):
+        repo=self.allowed(repo)
+        require(type(limit) is int and 1<=limit<=8,"collective_history_limit")
+        with closing(self.connect()) as db:
+            rows=db.execute("""SELECT body FROM factory_collective_decisions
+                WHERE repo=? ORDER BY rowid DESC LIMIT ?""",(repo,limit)).fetchall()
+        return [dict(decode(raw)["last_observation"],current=False)
+                for (raw,) in rows if "last_observation" in decode(raw)]
+
     def factory_peer_activity(self,repo,*,now,limit=6):
         """Peer-authored observed artifacts, not a remote worker-state monitor."""
         repo=self.allowed(repo)
@@ -1219,6 +1460,8 @@ def factory_peer_awareness(host,repository,*,now=None):
         view=store.factory_peer_activity(repository,now=instant)
         if getattr(host.config,"factory_shared_agreement",False) is True:
             view["agreement_assessments"]=store.factory_agreement_assessments(repository,now=instant)
+        if getattr(host.config,"factory_collective_decisions",False) is True:
+            view["collective_decision_history"]=store.collective_history(repository)
         return view
     except (OSError,sqlite3.Error,ProtocolError,ValueError,AttributeError):
         return dict(repository=repository,scan_status="unavailable",peers=[],

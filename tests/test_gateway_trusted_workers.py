@@ -792,10 +792,10 @@ class MixedWorkersTests(TestCase):
         self.config.factory_result_exchange=True
         self.config.factory_result_integration=True
         self.config.work_ci_verify=True
-        a=dict(repository=grant.repository,repository_id=99,surface_id=103,
+        a=dict(repository=grant.repository,repository_id=99,surface_id=103,number=3,
                agent=grant.agent,peer=grant.peer)
         review=dict(status="review_reported",summary="Combine the changes",
-            pair=dict(local=dict(grant_sha256=grant.digest,reservation=dict(assessment=a)),
+            pair=dict(local=dict(grant_sha256=grant.digest,reservation=dict(assessment=a,kind="issue")),
                       peer_claim=dict(number=4)),
             local=dict(branch="agentrelay/bot-5/"+"a"*32,commit_sha="c"*40),
             peer=dict(branch="agentrelay/bot-6/"+"b"*32,commit_sha="d"*40))
@@ -853,6 +853,65 @@ class MixedWorkersTests(TestCase):
             self.assertEqual(len(self.calls),2)
         self.assertFalse(h._native_worker_lock.locked())
         self.assertEqual(self.work.admission_snapshot()["status"],"idle")
+
+    def test_collective_decision_uses_two_coordinator_turns_and_never_replays_ballot(self):
+        import json
+        h=self.host
+        grant,_=self.autonomous_fixture()
+        self.config.factory_result_exchange=True
+        self.config.factory_result_integration=True
+        self.config.factory_collective_decisions=True
+        self.config.work_ci_verify=True
+        sha="e"*40
+        identity=dict(sha=sha,tree="f"*40,parents=["c"*40,"d"*40])
+        candidate=dict(branch="agentrelay/bot-5/"+"e"*32,commit_sha=sha,
+            parents=identity["parents"],number=7,remote_id=107,author_account_id=1)
+        review=dict(local=dict(branch="agentrelay/bot-5/"+"a"*32,commit_sha="c"*40),
+            peer=dict(branch="agentrelay/bot-6/"+"b"*32,commit_sha="d"*40),
+            pair=dict(local=dict(reservation=dict(assessment=dict(goal="Recovery",
+                responsibilities={"ragna":"Tests","silverwolf":"Code"})))))
+        context=dict(candidate=candidate,review=review,discussion_blocked=False,ballots={})
+        natural=h.natural_collaboration
+        records=[]
+        natural.collective_candidates=Mock(side_effect=lambda *a,**kw:[context])
+        natural.collective_record=Mock(side_effect=lambda *a,**kw:records[-1] if records else None)
+        def reserve(g,c,i,ci,gen,**kw):
+            item=dict(candidate=candidate,review=review,grant_sha256=grant.digest,
+                generation=gen,phase="assessment_reserved_unknown",identity=i)
+            records.append(item)
+            return item
+        def advance(g,c,item,phase,**kw):
+            self.assertEqual(records[-1],item)
+            item=dict(item,phase=phase)
+            if phase=="assessed":
+                item["assessment"]=kw["value"]
+            records.append(item)
+            return item
+        natural.reserve_collective_assessment=Mock(side_effect=reserve)
+        natural.advance_collective=Mock(side_effect=advance)
+        natural.collective_current=Mock(side_effect=lambda g,c,item,**kw:records[-1]==item)
+        natural.observe_collective_decision=Mock(return_value={"status":"awaiting_votes"})
+        value=dict(verdict="accept",reason="Both contributions preserved.")
+        def send(lane,prompt,client,params,*,live,state):
+            self.assertTrue(live())
+            self.assertEqual(lane,"coordinator")
+            self.calls.append((client,prompt))
+            return SimpleNamespace(text=json.dumps(value) if len(self.calls)==1 else "Published")
+        ci=dict(commit_sha=sha,status="passed",run_count=1,run_ids=[42],
+                observed_at="2026-12-04T00:01:00+00:00")
+        with patch.object(self.workers,"_send_locked",side_effect=send), \
+                patch("github_work.verify_remote_branch",return_value=True), \
+                patch("feedback_loop.read_commit_identity",return_value=identity), \
+                patch("github_ci.observe_ci",return_value=ci):
+            self.assertTrue(self.workers.try_collective_decision(h,0))
+            self.assertEqual(records[-1]["phase"],"publication_reserved_unknown")
+            self.assertEqual(len(self.calls),2)
+            self.assertIn("No writes",self.calls[0][1])
+            self.assertIn("I accept this integration candidate.",self.calls[1][1])
+            self.assertTrue(self.workers.try_collective_decision(h,0))
+            natural.observe_collective_decision.assert_called_once()
+            self.assertEqual(len(self.calls),2)
+        self.assertFalse(h._native_worker_lock.locked())
 
     def recovery_fixture(self):
         from dataclasses import asdict

@@ -235,6 +235,7 @@ class Config:
     factory_autonomous_contributions: tuple = ()
     factory_result_exchange: bool = False
     factory_result_integration: bool = False
+    factory_collective_decisions: bool = False
     factory_recovery: bool = False
     factory_continuation: bool = False
     factory_continuous: bool = False
@@ -291,6 +292,11 @@ class Config:
         autonomous_contributions=parse_grants(os.getenv('FACTORY_AUTONOMOUS_CONTRIBUTIONS','[]'))
         result_exchange=os.getenv('FACTORY_RESULT_EXCHANGE_ACK','off').strip().lower()
         result_integration=os.getenv('FACTORY_RESULT_INTEGRATION_ACK','off').strip().lower()
+        collective_decisions=os.getenv('FACTORY_COLLECTIVE_DECISIONS_ACK','off').strip().lower()
+        if collective_decisions not in ('on','off'):
+            raise ValueError('FACTORY_COLLECTIVE_DECISIONS_ACK must be on or off')
+        if collective_decisions=='on' and result_integration!='on':
+            raise ValueError('Collective decisions require result integration')
         if result_integration not in ('on','off'):
             raise ValueError('FACTORY_RESULT_INTEGRATION_ACK must be on or off')
         if result_integration=='on' and result_exchange!='on':
@@ -548,6 +554,7 @@ class Config:
             factory_autonomous_contributions=autonomous_contributions,
             factory_result_exchange=result_exchange=='on',
             factory_result_integration=result_integration=='on',
+            factory_collective_decisions=collective_decisions=='on',
             factory_recovery=recovery=='on',
             factory_continuation=continuation=='on',
             factory_continuous=continuous=='on',
@@ -870,6 +877,8 @@ class AgentRelay:
                         or not workers.factory_enabled or not config.work_github_login
                         or not any(workers.allowed(self,alias,repo) for alias,repo in workers.projects.items())):
                     raise ValueError("Factory recovery requires admitted Native Factory and explicit GitHub login")
+            if getattr(config,"factory_collective_decisions",False) and not getattr(config,"factory_result_integration",False):
+                raise ValueError("Collective decisions require result integration")
             if getattr(config,"factory_result_integration",False) and not getattr(config,"factory_result_exchange",False):
                 raise ValueError("Result integration requires result exchange")
             if getattr(config,"factory_result_exchange",False) and (
@@ -3178,6 +3187,9 @@ class AgentRelay:
         if not permitted():
             return
         try:
+            if (getattr(self.config,"factory_collective_decisions",False)
+                    and workers.try_collective_decision(self,generation)):
+                return
             for alias,repo in sorted(workers.projects.items()):
                 if not permitted():
                     return
@@ -3187,6 +3199,11 @@ class AgentRelay:
                 for event in store.pending_idle_attention(repo,now=int(time.time()),**scope):
                     if not permitted():
                         return
+                    # Dedicated collective ballots are not ordinary idle replies.
+                    if (getattr(self.config,"factory_collective_decisions",False)
+                            and store.collective_thread(repo,event["number"],
+                                getattr(self.config,"factory_autonomous_contributions",()),now=int(time.time()))):
+                        continue
                     from collaboration_natural import is_proactive_surface
                     offer=(getattr(self.config,"factory_proactive_assistance",False) is True
                            and getattr(self.config,"factory_project_awareness",False) is True
