@@ -353,6 +353,7 @@ class WorkState:
                     factory_activity.validate_children(saved["factory_children"],saved)
                 if "factory_continuation" in saved:
                     factory_activity.validate_continuation(saved["factory_continuation"],saved)
+                factory_activity.validate_successor_history(saved)
                 self._event_outbox = pending_events
                 self.record = saved
             except (OSError, ValueError, UnicodeError) as exc:
@@ -581,17 +582,22 @@ class WorkState:
             self._write()
             return True
 
-    def factory_recovery_snapshot(self):
-        """Exact current interrupted activity, never a resumed execution grant."""
+    def factory_recovery_snapshot(self,*,continuous=False):
+        """Private recovery or between-successor checkpoint; not a grant."""
         from copy import deepcopy
         with self._lock:
-            if self.record["status"]!="interrupted" or "factory_activity" not in self.record:
+            current=self.record.get("factory_continuation")
+            ready=bool(continuous and current and current["phase"]=="ready"
+                       and self.record["status"]=="running")
+            if (self.record["status"]!="interrupted" and not ready
+                    or "factory_activity" not in self.record):
                 return None
             return deepcopy(dict(activity=self.record["factory_activity"],
                 feedback=snapshot(self.record),recovery=self.record.get("factory_recovery"),
                 children=self.record.get("factory_children",{}),
                 continuation=self.record.get("factory_continuation"),
-                continuation_base=factory_activity.continuation_base(self.record)))
+                successors=self.record.get("factory_successors",[]),
+                continuation_base=factory_activity.continuation_base(self.record,continuous=continuous)))
 
     def claim_factory_recovery(self,work_id,sequence,generation):
         with self._lock:
@@ -617,17 +623,24 @@ class WorkState:
             self._write()
             return True
 
-    def claim_factory_continuation(self,work_id,base,generation):
+    def claim_factory_continuation(self,work_id,base,generation,*,continuous=False):
         """Reopen only the exact interrupted work; no new task or implicit grant."""
         with self._lock:
             if self.record["id"]!=work_id or self._cancel.is_set():
                 return False
-            if factory_activity.continuation_base(self.record)!=base or base is None:
+            if factory_activity.continuation_base(self.record,continuous=continuous)!=base or base is None:
                 return False
-            item=factory_activity.new_continuation(self.record,base,generation)
+            item=factory_activity.new_continuation(self.record,base,generation,continuous=continuous)
+            old=self.record.get("factory_continuation")
+            if old is not None:
+                history=list(self.record.get("factory_successors",[]))
+                history.append(dict(base_sha=old["base_sha"],new_sha=old["new_sha"],
+                    instruction=old["instruction"],ci=self.record["result"]["ci"]))
+                self.record["factory_successors"]=history
             self.record.update(status="running",note="Recovery continuation: Coordinator",
                                factory_continuation=item)
             factory_activity.validate_continuation(item,self.record)
+            factory_activity.validate_successor_history(self.record)
             self._write()
             return True
 
@@ -656,7 +669,7 @@ class WorkState:
             self._write()
             return True
 
-    def settle_factory_continuation(self,work_id,*,note,result=None,unknown=False):
+    def settle_factory_continuation(self,work_id,*,note,result=None,unknown=False,continuous=False):
         with self._lock:
             item=self.record.get("factory_continuation")
             if (self.record["id"]!=work_id or self._cancel.is_set()
@@ -672,12 +685,33 @@ class WorkState:
                         or result["branch"]!=self.record["branch"] or result["commit_sha"]==item["base_sha"]):
                     raise ValueError("unverified continuation result")
                 new_sha=result["commit_sha"]
-            item={**item,"phase":"unknown" if unknown else "settled","new_sha":new_sha,
-                  "note":note[:1000]}
-            self.record.update(status="needs_review",note=note[:350],factory_continuation=item)
-            factory_activity.validate_continuation(item,self.record)
+            ready=bool(continuous and result is not None and not unknown
+                       and not self.record.get("pending_amendments") and factory_activity.passed_ci(result))
+            if ready:
+                note="Verified successor with passing CI; next Coordinator decision pending."
+            item={**item,"phase":"ready" if ready else "unknown" if unknown else "settled",
+                  "new_sha":new_sha,"note":note[:1000]}
             if result is not None:
                 self.record["result"]=result
+            self.record.update(status="running" if ready else "needs_review",
+                               note=note[:350],factory_continuation=item)
+            factory_activity.validate_continuation(item,self.record)
+            factory_activity.validate_successor_history(self.record)
+            self._write()
+            return True
+
+    def pause_factory_successors(self,work_id,base,note):
+        """End a clean between-step checkpoint without dispatching a worker."""
+        with self._lock:
+            item=self.record.get("factory_continuation")
+            if (self.record["id"]!=work_id or self._cancel.is_set()
+                    or self.record["status"] not in ("running","interrupted")
+                    or not item or item["phase"]!="ready" or item["new_sha"]!=base):
+                return False
+            item={**item,"phase":"settled","note":note[:1000]}
+            self.record.update(status="needs_review",note=note[:350],factory_continuation=item)
+            factory_activity.validate_continuation(item,self.record)
+            factory_activity.validate_successor_history(self.record)
             self._write()
             return True
 
