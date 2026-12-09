@@ -131,3 +131,43 @@ class FactoryActivityTests(TestCase):
         self.assertEqual(rows[c["branch"]]["phase"],"unknown")
         self.assertFalse(restored.assign_factory_child(self.wid,a))
         self.assertNotIn("factory_children",restored.feedback_snapshot(self.wid))
+
+
+    def continuation_fixture(self):
+        for lane in ("coordinator","developer"):
+            cid=lane+"-chat"
+            seq=self.work.reserve_factory_turn(self.wid,lane,"b"*64,cid)
+            self.work.checkpoint_factory_turn(self.wid,lane,seq,"acknowledged",
+                dict(conversation_id=cid,parent_message_id="p",user_message_id="u",temporary=False))
+            self.work.checkpoint_factory_turn(self.wid,lane,seq,"returned",
+                dict(conversation_id=cid,message_id="answer",text_sha256="c"*64))
+        evidence=dict(delegation="coordinated",developer_status="ready",repository="owner/native",
+            branch="agentrelay/bot-5/isolated",commit_sha="a"*40,remote_verified=True)
+        self.work.checkpoint_result(self.wid,evidence)
+        state=WorkState(self.path)
+        self.assertTrue(state.claim_factory_recovery(self.wid,2,0))
+        self.assertTrue(state.settle_factory_recovery(self.wid,2,"One task remains."))
+        return state,evidence
+
+    def test_continuation_reopens_exact_work_and_checkpoints_successor(self):
+        state,evidence=self.continuation_fixture()
+        self.assertEqual(state.factory_recovery_snapshot()["continuation_base"],"a"*40)
+        self.assertTrue(state.claim_factory_continuation(self.wid,"a"*40,0))
+        self.assertIsNone(state.start("other"))
+        self.assertTrue(state.dispatch_factory_continuation(self.wid,"Remaining task"))
+        self.assertTrue(state.settle_factory_continuation(self.wid,note="Verified successor",
+            result={**evidence,"commit_sha":"d"*40}))
+        restored=WorkState(self.path)
+        self.assertEqual(restored.feedback_snapshot(self.wid)["status"],"needs_review")
+        self.assertEqual(restored.feedback_snapshot(self.wid)["result"]["commit_sha"],"d"*40)
+        self.assertIsNone(restored.factory_recovery_snapshot())
+
+    def test_continuation_crash_never_replays(self):
+        state,_=self.continuation_fixture()
+        self.assertTrue(state.claim_factory_continuation(self.wid,"a"*40,0))
+        self.assertTrue(state.dispatch_factory_continuation(self.wid,"Remaining task"))
+        restored=WorkState(self.path)
+        saved=restored.factory_recovery_snapshot()
+        self.assertEqual(saved["continuation"]["phase"],"unknown")
+        self.assertIsNone(saved["continuation_base"])
+        self.assertFalse(restored.claim_factory_continuation(self.wid,"a"*40,0))
