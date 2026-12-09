@@ -442,3 +442,26 @@ parallel evidence checkpoints remain separate. Legacy work and idle attention
 retain existing paths. This slice does not recover an objective interrupted
 before binding or persist all in-flight child branch plans; those are later
 recovery work. No automatic resumption or task admission is introduced.
+
+
+### Factory-06b — Interrupted activity recovery assessment
+
+Explicit `FACTORY_RECOVERY_ACK=on` requires Native Chat Activity and admitted
+Factory scope. The Host detects a current interrupted task with 06a activity,
+checks the exact original dispatch claim, current owner/repository scope and
+unchanged emergency generation, and uses the same existing Coordinator chat.
+Before dispatch, it checks the known main branch against its verified SHA (or
+observes branch absence/presence without asserting a head). These are point-in-time
+observations, not proof of earlier effects. The Coordinator receives the exact
+goal, lane phases, previous result evidence and current observation, and may
+inspect the repository read-only to propose a recovery step in natural language.
+A one-shot assessment reservation is persisted in WorkState; a crash leaves
+it unknown and never automatically replays it. The private assessment is stored
+locally; no public Telegram dispatch, no Personality lock, no task reactivation,
+no new grant, no repository mutation. Native connector instructions are not an
+ACL. An unknown fresh Coordinator identity, changed generation, revoked scope,
+or missing claim prevents the assessment. This does not yet reconcile every
+child branch, recover an unbound objective, or execute the proposed continuation.
+Recovery assessment and idle attention share the Coordinator lane lock; active
+owner work remains authoritative. Starting new work removes the private current
+recovery state under the existing history policy.
