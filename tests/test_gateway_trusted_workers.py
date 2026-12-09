@@ -148,6 +148,28 @@ class MixedWorkersTests(TestCase):
         self.assertIn("Do not start work",prompt)
         self.assertIn("Do not publish on another thread",prompt)
 
+    def test_project_awareness_is_read_only_even_with_native_response_enabled(self):
+        event=self.idle_fixture()
+        event["kind"]="project_discussion"
+        claim=Mock(return_value=True)
+        self.config.factory_idle_native_response=True
+        with patch.object(BrowserlessHTTPClient,"send") as send:
+            with self.assertRaises(ValueError):
+                self.workers.attend(self.host,event,0,project="native",repo="owner/native",
+                    claim=claim,idle=lambda:True)
+            claim.assert_not_called()
+            send.assert_not_called()
+        self.config.factory_project_awareness=True
+        with self.fake_send():
+            self.workers.attend(self.host,event,0,project="native",repo="owner/native",
+                claim=claim,idle=lambda:True)
+        prompt=self.calls[0][1]
+        self.assertIn("without a direct address",prompt)
+        self.assertIn("read-only inspection",prompt)
+        self.assertIn("Do not publish anything",prompt)
+        self.assertNotIn("leave one ordinary reply/comment",prompt)
+        claim.assert_called_once()
+
     def test_idle_attention_rejects_busy_lane_stale_generation_and_wrong_repository(self):
         event=self.idle_fixture()
         claim=Mock(return_value=True)

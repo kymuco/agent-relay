@@ -228,6 +228,7 @@ class Config:
     factory_native_chat_activity: bool = False
     factory_idle_attention: bool = False
     factory_idle_native_response: bool = False
+    factory_project_awareness: bool = False
     collaboration_natural_dialogue: bool = False
     collaboration_project_initiative: bool = False
     collaboration_dynamic_negotiation: bool = False
@@ -277,6 +278,9 @@ class Config:
         if os.getenv('AGENTRELAY_ENV_FILE') and not env_file.is_file():
             raise ValueError('Selected AGENTRELAY_ENV_FILE does not exist')
         load_dotenv(env_file)
+        project_awareness=os.getenv('FACTORY_PROJECT_AWARENESS_ACK','off').strip().lower()
+        if project_awareness not in ('on','off'):
+            raise ValueError('FACTORY_PROJECT_AWARENESS_ACK must be on or off')
         idle_response=os.getenv('FACTORY_IDLE_NATIVE_RESPONSE_ACK','off').strip().lower()
         if idle_response not in ('on','off'):
             raise ValueError('FACTORY_IDLE_NATIVE_RESPONSE_ACK must be on or off')
@@ -285,6 +289,8 @@ class Config:
             raise ValueError('FACTORY_IDLE_ATTENTION_ACK must be on or off')
         if idle_response=='on' and idle_attention!='on':
             raise ValueError('Idle native response requires idle attention')
+        if project_awareness=='on' and idle_attention!='on':
+            raise ValueError('Project awareness requires idle attention')
         native_activity=os.getenv('FACTORY_NATIVE_CHAT_ACTIVITY_ACK','off').strip().lower()
         if native_activity not in ('on','off'):
             raise ValueError('FACTORY_NATIVE_CHAT_ACTIVITY_ACK must be on or off')
@@ -482,6 +488,7 @@ class Config:
             factory_native_chat_activity=native_activity=='on',
             factory_idle_attention=idle_attention=='on',
             factory_idle_native_response=idle_response=='on',
+            factory_project_awareness=project_awareness=='on',
             collaboration_natural_dialogue=os.getenv('COLLABORATION_NATURAL_DIALOGUE','off').strip().lower()=='on',
             collaboration_project_initiative=os.getenv('COLLABORATION_PROJECT_INITIATIVE','off').strip().lower()=='on',
             collaboration_dynamic_negotiation=os.getenv('COLLABORATION_DYNAMIC_NEGOTIATION','off').strip().lower()=='on',
@@ -789,6 +796,8 @@ class AgentRelay:
                     raise ValueError("Native chat activity requires admitted Factory scope and explicit GitHub login")
             if getattr(config,"factory_idle_native_response",False) and not getattr(config,"factory_idle_attention",False):
                 raise ValueError("Idle native response requires idle attention")
+            if getattr(config,"factory_project_awareness",False) and not getattr(config,"factory_idle_attention",False):
+                raise ValueError("Project awareness requires idle attention")
             if getattr(config,"factory_idle_attention",False):
                 from gateway_trusted_workers import TrustedNativeWorkers
                 workers=getattr(self._gateway_runtime,"native_workers",None)
@@ -3037,7 +3046,8 @@ class AgentRelay:
                     return
                 if not workers.allowed(self,alias,repo) or repo.casefold() not in store.repositories:
                     continue
-                for event in store.pending_idle_attention(repo,now=int(time.time())):
+                scope={"project_events":True} if getattr(self.config,"factory_project_awareness",False) else {}
+                for event in store.pending_idle_attention(repo,now=int(time.time()),**scope):
                     if not permitted():
                         return
                     claimed=False
@@ -3047,7 +3057,7 @@ class AgentRelay:
                         if not permitted() or not workers.allowed(self,alias,repo):
                             return False
                         claimed=self.control.admit(generation,lambda:
-                            idle() and store.claim_idle_attention(event,now=int(time.time()))) is True
+                            idle() and store.claim_idle_attention(event,now=int(time.time()),**scope)) is True
                         return claimed
                     try:
                         # Reuse the Coordinator lock and identity checks only.
