@@ -171,3 +171,27 @@ class FactoryActivityTests(TestCase):
         self.assertEqual(saved["continuation"]["phase"],"unknown")
         self.assertIsNone(saved["continuation_base"])
         self.assertFalse(restored.claim_factory_continuation(self.wid,"a"*40,0))
+
+
+    def test_continuation_refuses_uncertain_lane_children_and_amendments(self):
+        from copy import deepcopy
+        from factory_activity import continuation_base
+        state,_=self.continuation_fixture()
+        original=state.record
+        for change in ("unknown_lane","child","amendment","parallel","wrong_branch","unverified"):
+            record=deepcopy(original)
+            if change=="unknown_lane":
+                row=record["factory_activity"]["lanes"]["developer"]
+                row.update(phase="unknown",response=None)
+            elif change=="child":
+                record["factory_children"]={"child":{}}
+            elif change=="amendment":
+                record["pending_amendments"]=["Human change"]
+            elif change=="parallel":
+                record["result"]["parallel_results"]=[{"branch":"child"}]
+            elif change=="wrong_branch":
+                record["result"]["branch"]="main"
+            else:
+                record["result"]["remote_verified"]=False
+            with self.subTest(change=change):
+                self.assertIsNone(continuation_base(record))
