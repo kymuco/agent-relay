@@ -211,6 +211,9 @@ class NaturalStore:
             db.execute("""CREATE TABLE IF NOT EXISTS factory_revised_decisions (
                 repo TEXT,repository_id INTEGER,surface_id INTEGER,body BLOB NOT NULL,
                 PRIMARY KEY(repo,repository_id,surface_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS factory_project_agenda (
+                repo TEXT,repository_id INTEGER,body BLOB NOT NULL,
+                PRIMARY KEY(repo,repository_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS factory_result_reviews (
                 repo TEXT,repository_id INTEGER,surface_id INTEGER,pair_sha256 TEXT,
                 body BLOB NOT NULL,PRIMARY KEY(repo,repository_id,surface_id))""")
@@ -1179,6 +1182,145 @@ class NaturalStore:
         return [dict(decode(raw)["last_observation"],current=False)
                 for (raw,) in rows if "last_observation" in decode(raw)]
 
+    def _project_agenda_snapshot(self,db,grant,default_ref,default_sha,now):
+        from factory_project_ownership import valid_default
+        repo=self.allowed(grant.repository)
+        if (not grant.valid() or self.agent!=grant.agent
+                or self.accounts.get(grant.agent)!=grant.account_id
+                or self.accounts.get(grant.peer)!=grant.peer_account_id
+                or self.mention_login!=grant.github_login
+                or not valid_default(default_ref,default_sha)):
+            return None
+        scan=db.execute("SELECT status,last_success,detail FROM natural_scans WHERE repo=?",
+                        (repo,)).fetchone()
+        identity=db.execute("SELECT remote_id FROM natural_repos WHERE repo=?",(repo,)).fetchone()
+        if (identity!=(grant.repository_id,) or scan is None
+                or scan[0] not in ("partial","observed_window")
+                or type(scan[1]) is not int or not 0<=now-scan[1]<=900
+                or not scan[2] or decode(scan[2]).get("mention_login")!=self.mention_login):
+            return None
+        rows=db.execute("""SELECT o.remote_id,o.number,o.author_id,r.revision,r.body
+            FROM natural_scan_members m JOIN natural_objects o
+                ON o.repo=m.repo AND o.kind=m.kind AND o.remote_id=m.remote_id
+            JOIN natural_revisions r ON r.repo=m.repo AND r.kind=m.kind
+                AND r.remote_id=m.remote_id AND r.revision=m.revision
+            WHERE m.repo=? AND m.observed_at=? AND o.kind='surface'
+                AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
+                    WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+                AND 1=(SELECT count(*) FROM natural_revisions x WHERE x.repo=o.repo
+                    AND x.kind=o.kind AND x.remote_id=o.remote_id AND x.updated_at=r.updated_at)
+            ORDER BY r.updated_at DESC,o.remote_id DESC LIMIT 13""",
+            (repo,scan[1])).fetchall()
+        surfaces=[]
+        for rid,number,aid,revision,raw in rows[:12]:
+            row=decode(raw)
+            surfaces.append(dict(ref=f"surface:{rid}:{revision}",number=number,
+                remote_id=rid,revision=revision,author_account_id=aid,
+                kind=row["surface_kind"],state=row["state"],title=row["title"][:160]))
+        historical=[]
+        for table in ("factory_revised_decisions","factory_collective_decisions"):
+            for (raw,) in db.execute(f"""SELECT body FROM {table}
+                WHERE repo=? AND repository_id=? ORDER BY rowid DESC LIMIT 4""",
+                (repo,grant.repository_id)).fetchall():
+                record=decode(raw)
+                if record.get("grant_sha256")!=grant.digest:
+                    continue
+                obs=record.get("last_observation")
+                if obs is not None:
+                    c=obs["candidate"]
+                    historical.append(dict(ref=f"decision:{c['remote_id']}:{c['commit_sha']}",
+                        status=obs["status"],commit_sha=c["commit_sha"],
+                        observed_at=obs["observed_at"],current=False))
+        return dict(repository=repo,repository_id=grant.repository_id,
+            grant_sha256=grant.digest,default_ref=default_ref,default_sha=default_sha,
+            scan_status=scan[0],scan_at=scan[1],surfaces=surfaces,
+            collective_observations=historical[:6],context_limited=len(rows)>12,
+            history_complete=False,authority="none",dispatch_allowed=False)
+
+    def project_agenda_snapshot(self,grant,default_ref,default_sha,*,now):
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            return self._project_agenda_snapshot(db,grant,default_ref,default_sha,now)
+
+    def project_agenda_record(self,grant):
+        repo=self.allowed(grant.repository)
+        with closing(self.connect()) as db:
+            row=db.execute("""SELECT body FROM factory_project_agenda
+                WHERE repo=? AND repository_id=?""",(repo,grant.repository_id)).fetchone()
+            return decode(row[0]) if row else None
+
+    def reserve_project_agenda(self,grant,snapshot,generation,*,now):
+        from factory_project_ownership import due,digest
+        repo=self.allowed(grant.repository)
+        if type(generation) is not int or generation<0:
+            return None
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            current=self._project_agenda_snapshot(db,grant,snapshot["default_ref"],
+                snapshot["default_sha"],now)
+            if current!=snapshot:
+                return None
+            row=db.execute("""SELECT body FROM factory_project_agenda
+                WHERE repo=? AND repository_id=?""",(repo,grant.repository_id)).fetchone()
+            previous=decode(row[0]) if row else None
+            if not due(previous,now):
+                return None
+            last=(previous.get("last_agenda") if previous
+                  and previous["grant_sha256"]==grant.digest else None)
+            item=dict(grant_sha256=grant.digest,generation=generation,reserved_at=now,
+                snapshot=snapshot,snapshot_sha256=digest(snapshot),
+                phase="reserved_unknown",last_agenda=last,authority="none")
+            db.execute("""INSERT OR REPLACE INTO factory_project_agenda
+                VALUES (?,?,?)""",(repo,grant.repository_id,encode(item)))
+            return item
+
+    def _project_agenda_current(self,db,grant,item,now):
+        repo=self.allowed(grant.repository)
+        row=db.execute("""SELECT body FROM factory_project_agenda
+            WHERE repo=? AND repository_id=?""",(repo,grant.repository_id)).fetchone()
+        if (row is None or decode(row[0])!=item or item["grant_sha256"]!=grant.digest
+                or item["phase"]!="reserved_unknown"):
+            return False
+        previous=item["snapshot"]
+        current=self._project_agenda_snapshot(db,grant,previous["default_ref"],
+            previous["default_sha"],now)
+        if current is None:
+            return False
+        # A new successful poll alone is not a semantic context change.
+        # Recheck bounded surface revisions, historical evidence, scope and head.
+        return ({k:v for k,v in current.items() if k!="scan_at"}==
+                {k:v for k,v in previous.items() if k!="scan_at"})
+
+    def project_agenda_current(self,grant,item,*,now):
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            return self._project_agenda_current(db,grant,item,now)
+
+    def settle_project_agenda(self,grant,item,value,*,now):
+        from factory_project_ownership import agenda
+        checked=agenda(value,item["snapshot"])
+        if checked is None:
+            return False
+        repo=self.allowed(grant.repository)
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            if not self._project_agenda_current(db,grant,item,now):
+                return False
+            result=dict(agenda=checked,snapshot=item["snapshot"],
+                snapshot_sha256=item["snapshot_sha256"],observed_at=now,
+                authority="none",dispatch_allowed=False,current=False)
+            next_item=dict(item,phase="reported",last_agenda=result)
+            db.execute("""UPDATE factory_project_agenda SET body=?
+                WHERE repo=? AND repository_id=?""",
+                (encode(next_item),repo,grant.repository_id))
+            return True
+
+    def project_agenda_history(self,grant):
+        item=self.project_agenda_record(grant)
+        if item is None or item["grant_sha256"]!=grant.digest:
+            return None
+        return item.get("last_agenda")
+
     def factory_peer_activity(self,repo,*,now,limit=6):
         """Peer-authored observed artifacts, not a remote worker-state monitor."""
         repo=self.allowed(repo)
@@ -1628,6 +1770,10 @@ def factory_peer_awareness(host,repository,*,now=None):
             view["agreement_assessments"]=store.factory_agreement_assessments(repository,now=instant)
         if getattr(host.config,"factory_collective_decisions",False) is True:
             view["collective_decision_history"]=store.collective_history(repository)
+        if getattr(host.config,"factory_project_ownership",False) is True:
+            view["project_agendas"]=[a for g in getattr(host.config,"factory_autonomous_contributions",())
+                if g.repository.casefold()==repository.casefold()
+                for a in [store.project_agenda_history(g)] if a is not None]
         return view
     except (OSError,sqlite3.Error,ProtocolError,ValueError,AttributeError):
         return dict(repository=repository,scan_status="unavailable",peers=[],
