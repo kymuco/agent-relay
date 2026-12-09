@@ -746,7 +746,10 @@ class NaturalTests(unittest.TestCase):
                      request_sha256="c"*64,generation=0)
         reservation=self.store.reserve_factory_contribution(REPO,"issue",1,binding,now=now)
         local=verified_result(REPO,left,sha_left,ci(sha_left))
-        grant="e"*64
+        from factory_contribution import ContributionGrant
+        standing=ContributionGrant("native",REPO,99,"ragna",1,"silverwolf",2,
+                                  "kymuco","Improve recovery")
+        grant=standing.digest
         self.assertIsNotNone(self.store.reserve_result_publication(reservation,local,grant,now=now))
         self.assertIsNone(self.store.reserve_result_publication(reservation,local,grant,now=now))
         self.assertEqual(self.store.result_candidates(REPO,"silverwolf",99,grant,now=now),[])
@@ -778,6 +781,37 @@ class NaturalTests(unittest.TestCase):
         self.assertTrue(restored.result_review_current(evidence,now=now+3))
         self.assertEqual(restored.result_candidates(REPO,"silverwolf",99,grant,now=now+3),[])
         self.assertIsNone(restored.reserve_result_review(pair,ci(sha_left),ci(sha_right),now=now+3))
+        self.assertEqual(restored.integration_candidates(standing,now=now+3),[])
+        self.assertTrue(restored.settle_result_review(evidence,"Compare and combine",))
+        candidate,=restored.integration_candidates(standing,now=now+3)
+        self.assertIsNone(candidate["integration"])
+        from dataclasses import replace
+        self.assertEqual(restored.integration_candidates(replace(standing,
+            agent="silverwolf",account_id=2,peer="ragna",peer_account_id=1),now=now+3),[])
+        item=restored.reserve_integration(candidate["review"],standing,5,0,now=now+3)
+        self.assertIsNotNone(item)
+        self.assertEqual(item["plan"]["parents"],[sha_left,sha_right])
+        self.assertEqual(item["phase"],"reserved_unknown")
+        self.assertIsNone(restored.reserve_integration(candidate["review"],standing,5,0,now=now+3))
+        self.assertEqual(restored.integration_candidates(standing,now=now+3),[])
+        sha="e"*40
+        wrong=dict(sha=sha,tree="f"*40,parents=[sha_left])
+        self.assertIsNone(restored.advance_integration(item,"submitted",now=now+3,identity=wrong))
+        merged=dict(wrong,parents=[sha_left,sha_right])
+        submitted=restored.advance_integration(item,"submitted",now=now+3,identity=merged)
+        self.assertIsNotNone(submitted)
+        self.assertIsNone(restored.advance_integration(submitted,"verified",now=now+3,ci=ci(sha,"pending")))
+        self.assertIsNone(restored.advance_integration(submitted,"verified",now=now+3,ci=ci(sha_left)))
+        again=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+        again.mention_login="kymuco"
+        self.assertEqual(again.integration_candidates(standing,now=now+3)[0]["integration"],submitted)
+        verified=again.advance_integration(submitted,"verified",now=now+3,ci=ci(sha))
+        self.assertIsNotNone(verified)
+        notice=again.advance_integration(verified,"notification_reserved_unknown",now=now+3)
+        self.assertIsNotNone(notice)
+        self.assertIsNone(again.advance_integration(verified,"notification_reserved_unknown",now=now+3))
+        self.assertEqual(again.integration_candidates(standing,now=now+3),[])
         self.git.issues[-1]["body"]=body+" Changed"
         self.scan(now+4)
         self.assertFalse(restored.result_review_current(evidence,now=now+4))
+        self.assertFalse(again.integration_current(notice,now=now+4))
