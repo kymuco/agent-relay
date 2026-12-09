@@ -3201,7 +3201,8 @@ class AgentRelay:
                         return
                     # Dedicated collective ballots are not ordinary idle replies.
                     if (getattr(self.config,"factory_collective_decisions",False)
-                            and store.collective_thread(repo,event["number"],now=int(time.time()))):
+                            and store.collective_thread(repo,event["number"],
+                                getattr(self.config,"factory_autonomous_contributions",()),now=int(time.time()))):
                         continue
                     from collaboration_natural import is_proactive_surface
                     offer=(getattr(self.config,"factory_proactive_assistance",False) is True
