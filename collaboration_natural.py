@@ -1020,6 +1020,12 @@ class NaturalStore:
             context=self._repair_current(db,grant,item,now)
             if context is None:
                 return None
+            if phase=="submitted":
+                old=db.execute("""SELECT body FROM factory_collective_decisions
+                    WHERE repo=? AND repository_id=? AND surface_id=?""",
+                    self._collective_key(grant,context)).fetchone()
+                if old is None or next_item["identity"]["tree"]==decode(old[0])["identity"]["tree"]:
+                    return None
             db.execute("""UPDATE factory_collective_repairs SET body=?
                 WHERE repo=? AND repository_id=? AND surface_id=?""",
                 (encode(next_item),*self._collective_key(grant,context)))
