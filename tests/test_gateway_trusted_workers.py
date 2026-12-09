@@ -592,6 +592,125 @@ class MixedWorkersTests(TestCase):
         self.assertEqual(restored.record["factory_contribution"],"a"*64)
         self.assertIsNone(restored.factory_recovery_snapshot()["continuation_base"])
 
+    def autonomous_fixture(self):
+        from factory_contribution import ContributionGrant
+        h=self.host
+        self.workers.factory_enabled=True
+        self.config.factory_idle_attention=True
+        self.config.factory_distributed_development=True
+        self.config.factory_shared_agreement=True
+        self.config.factory_native_chat_activity=True
+        self.config.work_github_login="kymuco"
+        grant=ContributionGrant("native","owner/native",99,"ragna",1,"silverwolf",2,
+                                "kymuco","Improve recovery regression coverage")
+        self.config.factory_autonomous_contributions=(grant,)
+        h.control=self.control
+        h._native_worker_lock=Lock()
+        h._shutdown=Event()
+        h._background=Mock()
+        h._gateway_runtime.personality=Mock()
+        assessment=dict(repository="owner/native",repository_id=99,number=3,surface_id=103,
+            agent="ragna",peer="silverwolf",goal="Recovery",
+            responsibilities={"ragna":"Regression tests","silverwolf":"Implementation"},
+            context_sha256="a"*64)
+        reservations=[]
+        def reserve(repo,kind,number,binding,*,now,expected_context):
+            self.assertEqual((repo,kind,number,expected_context),
+                             ("owner/native","issue",3,"a"*64))
+            if reservations:
+                return None
+            item=dict(assessment=assessment,binding=dict(binding),kind=kind,
+                      authority="none",dispatch_allowed=False)
+            reservations.append(item)
+            return item
+        h.natural_collaboration=SimpleNamespace(repositories=("owner/native",),
+            agent="ragna",accounts={"ragna":1,"silverwolf":2},mention_login="kymuco",
+            pending_idle_attention=Mock(return_value=[]),
+            unclaimed_factory_contributions=Mock(return_value=[
+                dict(assessment=assessment,kind="issue")]),
+            reserve_factory_contribution=Mock(side_effect=reserve),
+            factory_contribution_current=Mock(return_value=True))
+        return grant,reservations
+
+    def test_autonomous_contribution_admits_without_human_source_and_fences_revocation(self):
+        import sqlite3
+        from contextlib import closing
+        from factory_contribution import AutonomousContribution
+        h=self.host
+        grant,reservations=self.autonomous_fixture()
+        def runner(payload,generation,**kw):
+            wid,project,task=payload
+            admitted=kw["native_admission"]
+            self.assertIs(type(admitted),AutonomousContribution)
+            self.assertEqual(task,grant.goal)
+            self.assertEqual(kw["human_request"],grant.goal)
+            self.assertTrue(self.workers.autonomous_scope(h,admitted))
+            saved=self.work.factory_activity_snapshot(wid)
+            self.assertEqual(saved["schema"],"agentrelay.factory-contribution-activity.v1")
+            self.assertEqual(saved["source"]["grant_sha256"],grant.digest)
+            self.assertNotIn("message_id",saved["source"])
+            self.assertNotIn("user_id",saved["source"])
+            worker=self.workers.background(h,admitted,work_id=wid,project=project,
+                repo=grant.repository,task=task,generation=generation,branch=kw["branch"],
+                delegation="coordinated",human_request=task,permitted=lambda:True)
+            with self.fake_send():
+                worker._turn("coordinator",self.coordinator,"test",work_id=wid)
+            self.assertIn("standing owner objective",self.calls[-1][1])
+            self.assertIn("Regression tests",self.calls[-1][1])
+            # Revoked scope must stop the next Developer request even if
+            # the natural observation still matches.
+            self.config.factory_autonomous_contributions=()
+            with patch.object(BrowserlessHTTPClient,"send") as send:
+                with self.assertRaises(ValueError):
+                    worker._turn("developer",self.developer,"test",work_id=wid)
+                send.assert_not_called()
+        h._run_github_work=Mock(side_effect=runner)
+        AgentRelay._factory_idle_attention_once(h,0)
+        h._run_github_work.assert_called_once()
+        self.assertEqual(len(reservations),1)
+        self.assertEqual(self.work.admission_snapshot()["status"],"needs_review")
+        self.assertFalse(h._native_worker_lock.locked())
+        h._gateway_runtime.personality.reply.assert_not_called()
+        with closing(sqlite3.connect(self.claims.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM action_claims").fetchone()[0],0)
+        self.config.factory_autonomous_contributions=(grant,)
+        self.assertFalse(self.workers.try_autonomous_contribution(h,0))
+        h._run_github_work.assert_called_once()
+        restored=WorkState(str(self.root/"work.json"))
+        self.assertEqual(restored.factory_activity_snapshot(1)["source"]["grant_sha256"],grant.digest)
+        self.assertIsNone(restored.factory_recovery_snapshot())
+
+    def test_autonomous_contribution_denies_missing_wrong_or_stopped_grant(self):
+        h=self.host
+        grant,reservations=self.autonomous_fixture()
+        h._run_github_work=Mock()
+        for grants in ((),(replace(grant,peer_account_id=42),),
+                       (replace(grant,repository="owner/protected",project="protected"),)):
+            self.config.factory_autonomous_contributions=grants
+            self.assertFalse(self.workers.try_autonomous_contribution(h,0))
+        self.config.factory_autonomous_contributions=(grant,)
+        self.control.stop()
+        self.assertFalse(self.workers.try_autonomous_contribution(h,0))
+        h._run_github_work.assert_not_called()
+        self.assertEqual(reservations,[])
+        self.assertEqual(self.work.admission_snapshot()["status"],"idle")
+
+    def test_autonomous_grant_parser_rejects_duplicate_and_bad_identity(self):
+        import json
+        from dataclasses import asdict
+        from factory_contribution import parse_grants
+        grant,_=self.autonomous_fixture()
+        row=asdict(grant)
+        self.assertEqual(parse_grants(json.dumps([row])),(grant,))
+        self.assertEqual(parse_grants("[]"),())
+        for value in ([row,row],[{**row,"peer_account_id":True}],
+                      [{**row,"goal":"/execute"}],[{**row,"extra":"unknown"}],
+                      [None]):
+            with self.assertRaises(ValueError):
+                parse_grants(json.dumps(value))
+        with self.assertRaises(ValueError):
+            parse_grants('[{"project":"native","project":"other"}]')
+
     def recovery_fixture(self):
         from dataclasses import asdict
         from action_policy import request_digest
