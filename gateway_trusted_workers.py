@@ -668,8 +668,13 @@ class TrustedNativeWorkers:
                     return host._run_permitted(generation) and scope()
                 if not permitted():
                     continue
-                for context in natural.collective_candidates(grant,now=int(time())):
+                for context in natural.collective_candidates(grant,now=int(time()),
+                            **({'revisions':True} if getattr(host.config,'factory_collective_revision',False) else {})):
                     candidate,review=context["candidate"],context["review"]
+                    predecessor=context.get("predecessor")
+                    def round_permitted():
+                        return permitted() and (predecessor is None
+                            or getattr(host.config,"factory_collective_revision",False) is True)
                     item=natural.collective_record(grant,context)
                     if item is not None and (item["generation"]!=generation
                             or item["grant_sha256"]!=grant.digest
@@ -685,8 +690,11 @@ class TrustedNativeWorkers:
                     sha=candidate["commit_sha"]
                     branch=candidate["branch"]
                     def heads():
-                        return all(permitted() and verify_remote_branch(workdir,repo,r["branch"],r["commit_sha"])
-                            for r in (review["local"],review["peer"],candidate))
+                        inputs=[review["local"],review["peer"],candidate]
+                        if predecessor is not None:
+                            inputs.append(predecessor["candidate"])
+                        return all(round_permitted() and verify_remote_branch(workdir,repo,r["branch"],r["commit_sha"])
+                            for r in inputs)
                     def observe():
                         if not heads():
                             return None,None
@@ -701,13 +709,16 @@ class TrustedNativeWorkers:
                     def refresh():
                         # A partner may publish while we are assessing. Never
                         # allow it to replace our candidate or private assessment.
-                        for latest in natural.collective_candidates(grant,now=int(time())):
-                            if latest["candidate"]==candidate and latest["review"]==review:
+                        for latest in natural.collective_candidates(grant,now=int(time()),
+                            **({'revisions':True} if getattr(host.config,'factory_collective_revision',False) else {})):
+                            if (latest["candidate"]==candidate and latest["review"]==review
+                                    and latest.get("predecessor")==predecessor):
                                 return latest
                         return None
                     def current():
                         latest=refresh()
-                        return (scope() and latest is not None
+                        return (scope() and (predecessor is None or getattr(host.config,"factory_collective_revision",False) is True)
+                            and latest is not None
                             and natural.collective_current(grant,latest,item,now=int(time())))
                     def live():
                         return host._run_permitted(generation) and current()
@@ -724,7 +735,8 @@ class TrustedNativeWorkers:
                     if item is None:
                         item=host.control.admit(generation,lambda:
                             natural.reserve_collective_assessment(grant,context,identity,ci,generation,
-                                now=int(time())) if scope() else None)
+                                now=int(time())) if scope() and (predecessor is None or
+                                    getattr(host.config,"factory_collective_revision",False) is True) else None)
                         if item is None:
                             continue
                         a=review["pair"]["local"]["reservation"]["assessment"]
@@ -736,6 +748,8 @@ class TrustedNativeWorkers:
                             "Verify that the integrated tree preserves both contributions, "
                             "independent tests, shared goal and standing objective. Check conflicts "
                             "and regressions; visible CI success alone is insufficient. "
+                            "For a revised candidate, verify that each earlier concrete objection was addressed; "
+                            "earlier votes are not current votes and do not bind your new verdict. "
                             "Decide independently; do not defer to a colleague's opinion. "
                             "No writes, comments, new branches, PRs, delegation, merge or other services. "
                             "Return exactly a private JSON object with verdict accept, revise or abstain "
@@ -747,7 +761,8 @@ class TrustedNativeWorkers:
                             +json.dumps(dict(repository=repo,repository_id=grant.repository_id,
                                 goal=a["goal"],responsibilities=a["responsibilities"],
                                 standing_objective=grant.goal,identity=identity,visible_ci=ci,
-                                input_heads=[review[k]["commit_sha"] for k in ("local","peer")]),
+                                input_heads=[review[k]["commit_sha"] for k in ("local","peer")],
+                                previous_candidate_and_objections=predecessor),
                                 ensure_ascii=False))
                         value=assessment(strict_object(text))
                         context=refresh()
