@@ -431,7 +431,30 @@ class NaturalStore:
                     break
             return result
 
-    def reserve_factory_contribution(self,repo,kind,number,binding,*,now):
+    def unclaimed_factory_contributions(self,repo,peer,repository_id,*,now):
+        """Current candidates only; exclude all previously consumed surfaces."""
+        repo=self.allowed(repo)
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            rows=db.execute("""SELECT a.body FROM factory_agreement_assessments a
+                WHERE a.repo=? AND a.peer=? AND a.repository_id=?
+                AND NOT EXISTS (SELECT 1 FROM factory_contributions c
+                    WHERE c.repo=a.repo AND c.repository_id=a.repository_id
+                    AND c.surface_id=a.surface_id)
+                ORDER BY a.recorded_at DESC,a.rowid DESC LIMIT 64""",
+                (repo,peer,repository_id)).fetchall()
+            result=[]
+            for (raw,) in rows:
+                item=decode(raw)
+                current=self._agreement_context(db,repo,item["number"],peer,now)
+                if (current is not None and current["repository_id"]==repository_id
+                        and hashlib.sha256(encode(current)).hexdigest()==item["context_sha256"]):
+                    result.append(dict(assessment=item,kind=current["surface_kind"]))
+                    if len(result)==6:
+                        break
+            return result
+
+    def reserve_factory_contribution(self,repo,kind,number,binding,*,now,expected_context=None):
         """Bind current assessed responsibility to already owner-admitted work.
 
         Called by the trusted Native route only; this ledger never grants work.
@@ -469,6 +492,8 @@ class NaturalStore:
                 return None
             item=candidates[0]
             assessment=item["assessment"]
+            if expected_context is not None and assessment["context_sha256"]!=expected_context:
+                return None
             inserted=db.execute("""INSERT OR IGNORE INTO factory_contributions
                 VALUES (?,?,?,?)""",(repo,assessment["repository_id"],
                     assessment["surface_id"],encode(item))).rowcount
