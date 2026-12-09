@@ -155,7 +155,8 @@ class TrustedNativeWorkers:
             if contribution is None:
                 return True
             try:
-                return (getattr(host.config,"factory_distributed_development",False) is True
+                return (self.factory_enabled
+                    and getattr(host.config,"factory_distributed_development",False) is True
                     and getattr(host.config,"factory_shared_agreement",False) is True
                     and getattr(host.config,"factory_native_chat_activity",False) is True
                     and getattr(host,"natural_collaboration",None) is natural
@@ -189,7 +190,8 @@ class TrustedNativeWorkers:
             # Exact whitespace-delimited canonical URL in the original owner's
             # request; peer text and model output cannot select this route.
             pattern=r"(?<!\S)https://github\.com/"+re.escape(repo)+r"/(issues|pull)/([1-9][0-9]{0,18})(?!\S)"
-            refs=set(re.findall(pattern,human_request,flags=re.IGNORECASE))
+            refs={(kind.casefold(),number) for kind,number in
+                  re.findall(pattern,human_request,flags=re.IGNORECASE)}
             require(len(refs)<=1,"factory_contribution_ambiguous")
             if refs:
                 kind,number=next(iter(refs))
@@ -197,7 +199,11 @@ class TrustedNativeWorkers:
                     and getattr(host.config,"factory_native_chat_activity",False) is True
                     and repo.casefold() in natural.repositories,"factory_contribution_scope")
                 def reserve_contribution():
-                    if not binding_live():
+                    if (not binding_live() or not self.factory_enabled
+                            or getattr(host.config,"factory_distributed_development",False) is not True
+                            or getattr(host.config,"factory_shared_agreement",False) is not True
+                            or getattr(host.config,"factory_native_chat_activity",False) is not True
+                            or getattr(host,"natural_collaboration",None) is not natural):
                         return None
                     item=natural.reserve_factory_contribution(repo,
                         "issue" if kind.casefold()=="issues" else "pr",int(number),
