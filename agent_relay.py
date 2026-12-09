@@ -231,6 +231,7 @@ class Config:
     factory_project_awareness: bool = False
     factory_recovery: bool = False
     factory_continuation: bool = False
+    factory_continuous: bool = False
     collaboration_natural_dialogue: bool = False
     collaboration_project_initiative: bool = False
     collaboration_dynamic_negotiation: bool = False
@@ -283,6 +284,9 @@ class Config:
         project_awareness=os.getenv('FACTORY_PROJECT_AWARENESS_ACK','off').strip().lower()
         if project_awareness not in ('on','off'):
             raise ValueError('FACTORY_PROJECT_AWARENESS_ACK must be on or off')
+        continuous=os.getenv('FACTORY_CONTINUOUS_ACK','off').strip().lower()
+        if continuous not in ('on','off'):
+            raise ValueError('FACTORY_CONTINUOUS_ACK must be on or off')
         continuation=os.getenv('FACTORY_CONTINUATION_ACK','off').strip().lower()
         if continuation not in ('on','off'):
             raise ValueError('FACTORY_CONTINUATION_ACK must be on or off')
@@ -291,6 +295,8 @@ class Config:
             raise ValueError('FACTORY_RECOVERY_ACK must be on or off')
         if continuation=='on' and recovery!='on':
             raise ValueError('Factory continuation requires recovery')
+        if continuous=='on' and continuation!='on':
+            raise ValueError('Continuous Factory requires continuation')
         idle_response=os.getenv('FACTORY_IDLE_NATIVE_RESPONSE_ACK','off').strip().lower()
         if idle_response not in ('on','off'):
             raise ValueError('FACTORY_IDLE_NATIVE_RESPONSE_ACK must be on or off')
@@ -503,6 +509,7 @@ class Config:
             factory_project_awareness=project_awareness=='on',
             factory_recovery=recovery=='on',
             factory_continuation=continuation=='on',
+            factory_continuous=continuous=='on',
             collaboration_natural_dialogue=os.getenv('COLLABORATION_NATURAL_DIALOGUE','off').strip().lower()=='on',
             collaboration_project_initiative=os.getenv('COLLABORATION_PROJECT_INITIATIVE','off').strip().lower()=='on',
             collaboration_dynamic_negotiation=os.getenv('COLLABORATION_DYNAMIC_NEGOTIATION','off').strip().lower()=='on',
@@ -810,6 +817,9 @@ class AgentRelay:
                     raise ValueError("Native chat activity requires admitted Factory scope and explicit GitHub login")
             if getattr(config,"factory_idle_native_response",False) and not getattr(config,"factory_idle_attention",False):
                 raise ValueError("Idle native response requires idle attention")
+            if getattr(config,"factory_continuous",False) and (
+                    not getattr(config,"factory_continuation",False) or not config.work_ci_verify):
+                raise ValueError("Continuous Factory requires continuation and cloud CI verification")
             if getattr(config,"factory_continuation",False) and not getattr(config,"factory_recovery",False):
                 raise ValueError("Factory continuation requires recovery")
             if getattr(config,"factory_recovery",False):
@@ -3040,11 +3050,19 @@ class AgentRelay:
         if time.monotonic()<getattr(self,"_factory_recovery_next_poll",0):
             return
         self._factory_recovery_next_poll=time.monotonic()+10
-        saved=self.work.factory_recovery_snapshot()
+        continuous=getattr(self.config,"factory_continuous",False) is True
+        saved=self.work.factory_recovery_snapshot(continuous=continuous)
         if saved is None:
             return
         continuation=bool(getattr(self.config,"factory_continuation",False)
                           and saved["continuation_base"])
+        ready=saved["continuation"] and saved["continuation"]["phase"]=="ready"
+        if continuous and ready and not continuation:
+            wid=saved["activity"]["binding"]["id"]
+            base=saved["continuation"]["new_sha"]
+            self.control.admit(self.control.generation(),lambda:self.work.pause_factory_successors(
+                wid,base,"Continuous work requires reconciliation or human clarification."))
+            return
         if saved["recovery"] is not None and not continuation:
             return
         from gateway_trusted_workers import TrustedNativeWorkers

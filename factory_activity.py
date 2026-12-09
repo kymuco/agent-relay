@@ -224,13 +224,16 @@ def interrupt_children(children,record):
     return item
 
 
-def continuation_base(record):
-    """First executable recovery slice: known main head, no uncertain child work."""
+def continuation_base(record,*,continuous=False):
+    """Known main head, no uncertain child work; never replay a reserved step."""
     activity=record.get("factory_activity")
     recovery=record.get("factory_recovery")
     result=record.get("result")
-    if (record.get("status")!="interrupted" or not activity or not recovery
-            or recovery["phase"]!="returned" or "factory_continuation" in record
+    current=record.get("factory_continuation")
+    ready=(continuous and current is not None and current["phase"]=="ready"
+           and record.get("status") in ("running","interrupted"))
+    if (not (record.get("status")=="interrupted" or ready) or not activity or not recovery
+            or recovery["phase"]!="returned" or (current is not None and not ready)
             or record.get("pending_amendments") or record.get("factory_children")
             or not result or result.get("parallel_results")
             or result.get("remote_verified") is not True
@@ -244,7 +247,15 @@ def continuation_base(record):
         return None
     if any(row["phase"]!="returned" for row in lanes.values()):
         return None
+    if ready and (current["new_sha"]!=result["commit_sha"] or not passed_ci(result)):
+        return None
     return result["commit_sha"]
+
+
+def passed_ci(result):
+    from github_ci import ci_record
+    evidence=ci_record(result.get("ci"),result.get("commit_sha"))
+    return evidence is not None and evidence["status"]=="passed"
 
 
 def validate_continuation(item,record):
@@ -256,20 +267,47 @@ def validate_continuation(item,record):
         and item["sequence"]==record["factory_activity"]["sequence"]
         and item["generation"]==record["factory_activity"]["source"]["generation"]
         and type(item["base_sha"]) is str and re.fullmatch(r"[0-9a-f]{40}",item["base_sha"])
-        and item["phase"] in ("reserved","dispatched","settled","unknown")
+        and item["phase"] in ("reserved","dispatched","settled","unknown","ready")
         and type(item["instruction"]) is str and len(item["instruction"])<=4000
         and type(item["note"]) is str and len(item["note"])<=1000
         and type(item["new_sha"]) is str
         and (not item["new_sha"] or re.fullmatch(r"[0-9a-f]{40}",item["new_sha"]))
-        and (not item["new_sha"] or (item["phase"]=="settled" and bool(item["instruction"])
+        and (not item["new_sha"] or (item["phase"] in ("settled","ready") and bool(item["instruction"])
              and item["new_sha"]!=item["base_sha"]))
         and (item["phase"]!="dispatched" or bool(item["instruction"]))
         and (item["phase"]!="reserved" or not item["instruction"]))
+    if item["phase"]=="ready":
+        result=record.get("result",{})
+        check(record["status"] in ("running","interrupted","stopped")
+              and bool(item["new_sha"]) and result.get("commit_sha")==item["new_sha"]
+              and result.get("remote_verified") is True and passed_ci(result))
 
 
-def new_continuation(record,base,generation):
-    check(continuation_base(record)==base and base is not None
+def new_continuation(record,base,generation,*,continuous=False):
+    check(continuation_base(record,continuous=continuous)==base and base is not None
           and generation==record["factory_activity"]["source"]["generation"])
     return dict(schema="agentrelay.factory-continuation.v1",
         sequence=record["factory_activity"]["sequence"],generation=generation,
         base_sha=base,phase="reserved",instruction="",new_sha="",note="")
+
+
+def validate_successor_history(record):
+    """Validate a contiguous chain of previous independently checked successors."""
+    history=record.get("factory_successors",[])
+    current=record.get("factory_continuation")
+    check(type(history) is list and (not history or current is not None))
+    seen=set()
+    previous=None
+    for row in history:
+        check(type(row) is dict and set(row)=={"base_sha","new_sha","instruction","ci"}
+              and type(row["base_sha"]) is str and re.fullmatch(r"[0-9a-f]{40}",row["base_sha"])
+              and type(row["new_sha"]) is str and re.fullmatch(r"[0-9a-f]{40}",row["new_sha"])
+              and row["base_sha"]!=row["new_sha"] and row["new_sha"] not in seen
+              and (previous is None or row["base_sha"]==previous)
+              and type(row["instruction"]) is str and 1<=len(row["instruction"].strip())<=4000
+              and passed_ci(dict(commit_sha=row["new_sha"],ci=row["ci"])))
+        seen.update((row["base_sha"],row["new_sha"]))
+        previous=row["new_sha"]
+    if previous is not None:
+        check(current["base_sha"]==previous
+              and (not current["new_sha"] or current["new_sha"] not in seen))

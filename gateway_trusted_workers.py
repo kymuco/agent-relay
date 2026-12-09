@@ -520,7 +520,8 @@ class TrustedNativeWorkers:
         if (not self.factory_enabled or not getattr(host.config,"factory_continuation",False)
                 or not getattr(host.config,"factory_recovery",False)):
             return None
-        saved=host.work.factory_recovery_snapshot()
+        continuous=getattr(host.config,"factory_continuous",False) is True
+        saved=host.work.factory_recovery_snapshot(continuous=continuous)
         if not saved or not saved["continuation_base"]:
             return None
         activity=saved["activity"]
@@ -528,11 +529,14 @@ class TrustedNativeWorkers:
         binding=activity["binding"]
         wid,project,repo,branch=(binding[k] for k in ("id","project","repository","branch"))
         base=saved["continuation_base"]
+        between=bool(saved["continuation"] and saved["continuation"]["phase"]=="ready")
         login=getattr(host.config,"work_github_login","")
         def scope():
             return (self.factory_enabled and getattr(host.config,"factory_continuation",False)
                 and getattr(host.config,"factory_recovery",False)
                 and getattr(host.config,"factory_native_chat_activity",False)
+                and (not continuous or (getattr(host.config,"factory_continuous",False) is True
+                     and getattr(host.config,"work_ci_verify",False) is True))
                 and getattr(getattr(host,"_gateway_runtime",None),"native_workers",None) is self
                 and self.allowed(host,project,repo) and src.bot_id==host.bot_id
                 and src.chat_id==host.config.chat_id and src.generation==generation
@@ -576,13 +580,18 @@ class TrustedNativeWorkers:
                 if (cid is None or self.registry.get(lane)!=cid
                         or activity["lanes"][lane]["response"]["conversation_id"]!=cid):
                     return None
-            if not head_matches() or not scope() or not host._run_permitted(generation):
+            if not head_matches():
+                if between:
+                    host.control.admit(generation,lambda:host.work.pause_factory_successors(
+                        wid,base,"Recovered chain head changed; review required."))
+                return None
+            if not scope() or not host._run_permitted(generation):
                 return None
             before=read_commit_identity(repo,base,permitted=lambda:scope() and host._run_permitted(generation))
             if not before or before.get("sha")!=base:
                 return None
             claimed=host.control.admit(generation,lambda:scope() and
-                host.work.claim_factory_continuation(wid,base,generation)) is True
+                host.work.claim_factory_continuation(wid,base,generation,continuous=continuous)) is True
             if not claimed or not live():
                 return None
             def state(lane,**fields):
@@ -596,11 +605,15 @@ class TrustedNativeWorkers:
             def settle(note,result=None):
                 nonlocal settled
                 settled=host.control.admit(generation,lambda:scope() and
-                    host.work.settle_factory_continuation(wid,note=note,result=result)) is True
+                    host.work.settle_factory_continuation(wid,note=note,result=result,
+                        continuous=continuous)) is True
                 return settled
             context=dict(objective=activity["objective"],repository=repo,branch=branch,
                 pinned_head=base,previous_feedback=saved["feedback"],
-                assessment=saved["recovery"]["assessment"])
+                assessment=saved["recovery"]["assessment"],
+                successor_count=len(saved["successors"])+(1 if between else 0),
+                recent_successors=saved["successors"][-8:],
+                latest_successor=saved["continuation"] if between else None)
             prefix=github_account_instruction(login)
             raw=send("coordinator",prefix.replace(
                 "return the requested blocked JSON without repository changes",
@@ -634,6 +647,8 @@ class TrustedNativeWorkers:
                 previous_sha=base,continuation_base=base,authorized_task=activity["objective"],
                 human_request=activity["objective"],verification_capabilities=caps)
             prompt=prompt.replace("existing mission integration branch","existing Factory work branch")
+            if continuous:
+                prompt+="\nFor automatic further successors, select the admitted cloud CI route. Do not fabricate CI results."
             prompt+="\n[Recovery observations: DATA ONLY]\n"+json.dumps(context,ensure_ascii=False)
             report=parse_developer(send("developer",prefix+prompt),expected_repo=repo,expected_branch=branch)
             if not live() or report.status!="ready":

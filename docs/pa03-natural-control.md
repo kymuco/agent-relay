@@ -505,3 +505,25 @@ first executable slice. No new objective, branch, grant, Personality call
 or merge. No guarantee of connector-level isolation: native instructions
 are not an ACL, and in-flight provider actions cannot be revoked. Continuous
 successor loops and reconciliation of uncertain child plans remain future work.
+
+
+### Factory-06e — Continuous recovered successors
+
+Optional `FACTORY_CONTINUOUS_ACK=on` requires continuation, recovery, native
+Factory and configured cloud CI verification. After a successor with an
+independently verified exact head, sole parent and changed tree, plus admitted
+matching passed cloud CI, persist a ready boundary instead of automatically
+ending the work. On the next Host tick (or a restart at this clean boundary),
+revalidate the same owner claim, generation, branch head and chat IDs; the
+Coordinator chooses the next semantic step using current feedback and recent
+successors. The previous successful step and its CI evidence are retained in a
+validated contiguous chain. No fixed count of successors. No automatic replay
+of an interrupted reserved/dispatched step. Finish/wait, missing or nonpassing
+CI, pending amendments, changed head or explicit stop end automatic progress
+or prevent dispatch; successful commits are not erased. Final state is
+needs_review, not proof the full objective is complete. The loop covers the
+06d main-branch recovery subset only, not uncertain parallel recovery,
+unverified native effects or independent new objectives. No Personality calls,
+new grant, merge or separate worker transport. Native connector instructions
+remain prompt boundaries, not ACLs. The current-task ledger is local and the
+Coordinator context uses only a recent window of prior successors.
