@@ -16,7 +16,7 @@ import json
 import re
 from subprocess import TimeoutExpired
 from threading import Lock
-from time import time
+from time import time, monotonic
 from uuid import uuid4
 from factory_contribution import AutonomousContribution, ContributionGrant
 
@@ -69,6 +69,60 @@ class TrustedNativeWorkers:
         self._chat_locks={lane:Lock() for lane in self.clients}
         self._states={}
         self._state_lock=Lock()
+        self._owner_grace_until=0.0
+
+    def note_owner_request(self,host):
+        if getattr(host.config,"factory_resource_management",False) is True:
+            from factory_resource_management import OWNER_GRACE
+            with self._state_lock:
+                self._owner_grace_until=max(self._owner_grace_until,monotonic()+OWNER_GRACE)
+
+    def owner_grace_active(self,host):
+        if not getattr(host.config,"factory_resource_management",False):
+            return False
+        with self._state_lock:
+            return monotonic()<self._owner_grace_until
+
+    def resource_available(self,host,repo,*,needed=1):
+        if not getattr(host.config,"factory_resource_management",False):
+            return True
+        from factory_resource_management import limits_for
+        try:
+            store=host.natural_collaboration
+            return limits_for(host.config).allows(
+                store.factory_resource_usage(repo,now=int(time())),needed)
+        except (AttributeError,OSError,sqlite3.Error,ValueError):
+            return False
+
+    def resource_order(self,host,grants):
+        if not getattr(host.config,"factory_resource_management",False):
+            return grants
+        def rank(g):
+            try:
+                return (host.natural_collaboration.factory_resource_usage(
+                    g.repository,now=int(time()))["repository_used"],g.repository.casefold(),g.peer)
+            except (AttributeError,OSError,sqlite3.Error,ValueError):
+                return (float("inf"),g.repository.casefold(),g.peer)
+        return sorted(grants,key=rank)
+
+    def _budgeted_send(self,host,generation,repo,lane,prompt,client,params,*,live,state,
+                       reserve=None,advance=None):
+        """Every admitted autonomous send consumes a durable turn before transport."""
+        if getattr(host.config,"factory_resource_management",False) is True:
+            from factory_resource_management import limits_for
+            store=host.natural_collaboration
+            limits=limits_for(host.config)
+            require(live(),"factory_resource_stale")
+            allowed=host.control.admit(generation,lambda:
+                store.reserve_factory_resource(repo,lane,limits,now=int(time()))
+                if getattr(host.config,"factory_resource_management",False) is True
+                and limits_for(host.config)==limits
+                and getattr(host,"natural_collaboration",None) is store else False)
+            require(allowed is True,"factory_resource_exhausted")
+        if reserve is None and advance is None:
+            return self._send_locked(lane,prompt,client,params,live=live,state=state)
+        return self._send_locked(lane,prompt,client,params,live=live,state=state,
+                                 reserve=reserve,advance=advance)
 
     def chat_states(self, projects):
         """Bounded Host observations, not private conversation contents."""
@@ -124,6 +178,7 @@ class TrustedNativeWorkers:
                     or explicit.arguments["project"] != decision.project
                     or explicit.arguments["delegation"] != decision.delegation):
                 return None
+        self.note_owner_request(host)
         return NativeWork(source,decision,request,factory=factory)
 
     def contribution_grant_scope(self,host,grant):
@@ -197,8 +252,9 @@ class TrustedNativeWorkers:
         try:
             # Do not automatically bury an interrupted or review-required work
             # checkpoint under a new contribution.
-            for grant in grants:
-                if not self.contribution_grant_scope(host,grant):
+            for grant in self.resource_order(host,grants):
+                if (not self.resource_available(host,grant.repository,needed=3)
+                        or not self.contribution_grant_scope(host,grant)):
                     continue
                 previous=host.work.admission_snapshot()
                 if previous["status"] not in ("idle","completed","failed","stopped"):
@@ -308,6 +364,8 @@ class TrustedNativeWorkers:
             if result is None or not live() or not verify_remote_branch(
                     host.work_projects[grant.project],repo,branch,sha):
                 return None
+            if not self.resource_available(host,repo):
+                return None
             item=host.control.admit(generation,lambda:
                 natural.reserve_result_publication(reservation,result,grant.digest,now=int(time()))
                 if scope() else None)
@@ -339,7 +397,7 @@ class TrustedNativeWorkers:
             params=dict(model="gpt-6-2-thinking",reasoning_effort="high")
             if self.ids[lane] is not None:
                 params["conversation"]=self.ids[lane]
-            return self._send_locked(lane,prompt,self.coordinator,params,live=live,state=state).text
+            return self._budgeted_send(host,generation,repo,lane,prompt,self.coordinator,params,live=live,state=state).text
         finally:
             self._chat_locks[lane].release()
 
@@ -363,7 +421,7 @@ class TrustedNativeWorkers:
             if not locked:
                 return False
             natural=host.natural_collaboration
-            for grant in getattr(host.config,"factory_autonomous_contributions",()):
+            for grant in self.resource_order(host,getattr(host.config,"factory_autonomous_contributions",())):
                 if not self.result_exchange_scope(host,grant):
                     continue
                 def scope():
@@ -393,6 +451,8 @@ class TrustedNativeWorkers:
                             or not verified_result(repo,peer["branch"],peer["commit_sha"],ci_right)
                             or not heads_match()):
                         return False
+                    if not self.resource_available(host,repo):
+                        continue
                     evidence=host.control.admit(generation,lambda:
                         natural.reserve_result_review(pair,ci_left,ci_right,now=int(time()))
                         if scope() else None)
@@ -425,7 +485,7 @@ class TrustedNativeWorkers:
                     params=dict(model="gpt-6-2-thinking",reasoning_effort="high")
                     if self.ids[lane] is not None:
                         params["conversation"]=self.ids[lane]
-                    response=self._send_locked(lane,prompt,self.coordinator,params,live=live,state=state)
+                    response=self._budgeted_send(host,generation,repo,lane,prompt,self.coordinator,params,live=live,state=state)
                     if live() and heads_match() and live():
                         host.control.admit(generation,lambda:
                             natural.settle_result_review(evidence,response.text)
@@ -456,7 +516,7 @@ class TrustedNativeWorkers:
             previous=host.work.admission_snapshot()
             if previous["status"] not in ("idle","completed","failed","stopped"):
                 return False
-            for grant in getattr(host.config,"factory_autonomous_contributions",()):
+            for grant in self.resource_order(host,getattr(host.config,"factory_autonomous_contributions",())):
                 def scope():
                     return (getattr(host.config,"factory_result_integration",False) is True
                         and elected(grant) and self.result_exchange_scope(host,grant)
@@ -502,6 +562,8 @@ class TrustedNativeWorkers:
                             if (not permitted() or not input_heads()
                                     or not remote_branch_absent(workdir,repo,branch)):
                                 return False
+                            if not self.resource_available(host,repo,needed=2):
+                                return False
                             item=host.control.admit(generation,lambda:
                                 natural.reserve_integration(review,grant,host.bot_id,generation,
                                     now=int(time())) if scope() else None)
@@ -540,7 +602,7 @@ class TrustedNativeWorkers:
                             params=dict(model="gpt-6-2-thinking",reasoning_effort="high")
                             if self.ids[lane] is not None:
                                 params["conversation"]=self.ids[lane]
-                            response=self._send_locked(lane,prompt,self.developer,params,live=live,state=state)
+                            response=self._budgeted_send(host,generation,repo,lane,prompt,self.developer,params,live=live,state=state)
                             report=parse_developer(response.text,expected_repo=repo,expected_branch=branch)
                             if report.status!="ready" or not live():
                                 return True
@@ -586,6 +648,8 @@ class TrustedNativeWorkers:
                     try:
                         if not output_current():
                             return True
+                        if not self.resource_available(host,repo):
+                            return False
                         item=advance("notification_reserved_unknown")
                         if item is None:
                             return True
@@ -625,7 +689,7 @@ class TrustedNativeWorkers:
                         params=dict(model="gpt-6-2-thinking",reasoning_effort="high")
                         if self.ids[lane] is not None:
                             params["conversation"]=self.ids[lane]
-                        self._send_locked(lane,prompt,self.coordinator,params,live=live,state=state)
+                        self._budgeted_send(host,generation,repo,lane,prompt,self.coordinator,params,live=live,state=state)
                     finally:
                         self._chat_locks[lane].release()
                     return True
@@ -649,7 +713,7 @@ class TrustedNativeWorkers:
             previous=host.work.admission_snapshot()
             if previous["status"] not in ("idle","completed","failed","stopped"):
                 return False
-            for grant in getattr(host.config,"factory_autonomous_contributions",()):
+            for grant in self.resource_order(host,getattr(host.config,"factory_autonomous_contributions",())):
                 def scope():
                     return (getattr(host.config,"factory_collective_revision",False) is True
                         and getattr(host.config,"factory_collective_decisions",False) is True
@@ -703,6 +767,8 @@ class TrustedNativeWorkers:
                             if (not permitted() or not input_heads()
                                     or not remote_branch_absent(workdir,repo,branch)):
                                 return False
+                            if not self.resource_available(host,repo,needed=2):
+                                return False
                             item=host.control.admit(generation,lambda:
                                 natural.reserve_repair(grant,context,basis,host.bot_id,generation,
                                     now=int(time())) if scope() else None)
@@ -736,7 +802,7 @@ class TrustedNativeWorkers:
                             params=dict(model="gpt-6-2-thinking",reasoning_effort="high")
                             if self.ids[lane] is not None:
                                 params["conversation"]=self.ids[lane]
-                            response=self._send_locked(lane,prompt,self.developer,params,live=live,state=state)
+                            response=self._budgeted_send(host,generation,repo,lane,prompt,self.developer,params,live=live,state=state)
                             report=parse_developer(response.text,expected_repo=repo,expected_branch=branch)
                             if report.status!="ready" or not live():
                                 return True
@@ -783,6 +849,8 @@ class TrustedNativeWorkers:
                     try:
                         if not output_current():
                             return True
+                        if not self.resource_available(host,repo):
+                            return False
                         item=advance("notification_reserved_unknown")
                         if item is None:
                             return True
@@ -812,7 +880,7 @@ class TrustedNativeWorkers:
                         params=dict(model="gpt-6-2-thinking",reasoning_effort="high")
                         if self.ids[lane] is not None:
                             params["conversation"]=self.ids[lane]
-                        self._send_locked(lane,prompt,self.coordinator,params,live=live,state=state)
+                        self._budgeted_send(host,generation,repo,lane,prompt,self.coordinator,params,live=live,state=state)
                     finally:
                         self._chat_locks[lane].release()
                     return True
@@ -844,7 +912,7 @@ class TrustedNativeWorkers:
             locked=self._chat_locks[lane].acquire(blocking=False)
             if not locked:
                 return False
-            for grant in getattr(host.config,"factory_autonomous_contributions",()):
+            for grant in self.resource_order(host,getattr(host.config,"factory_autonomous_contributions",())):
                 def scope():
                     return (getattr(host.config,"factory_collective_decisions",False) is True
                         and getattr(host.config,"factory_result_integration",False) is True
@@ -917,9 +985,11 @@ class TrustedNativeWorkers:
                         params=dict(model="gpt-6-2-thinking",reasoning_effort="high")
                         if self.ids[lane] is not None:
                             params["conversation"]=self.ids[lane]
-                        return self._send_locked(lane,github_account_instruction(grant.github_login)+prompt,
+                        return self._budgeted_send(host,generation,repo,lane,github_account_instruction(grant.github_login)+prompt,
                             self.coordinator,params,live=live,state=state).text
                     if item is None:
+                        if not self.resource_available(host,repo,needed=2):
+                            continue
                         item=host.control.admit(generation,lambda:
                             natural.reserve_collective_assessment(grant,context,identity,ci,generation,
                                 now=int(time())) if scope() and (predecessor is None or
@@ -965,6 +1035,8 @@ class TrustedNativeWorkers:
                         if (context is None or context["discussion_blocked"]
                                 or own in context["ballots"] or not live() or not heads()):
                             return True
+                        if not self.resource_available(host,repo):
+                            continue
                         item=host.control.admit(generation,lambda:
                             natural.advance_collective(grant,context,item,"publication_reserved_unknown",
                                 now=int(time())) if current() else None)
@@ -1024,7 +1096,7 @@ class TrustedNativeWorkers:
             locked=self._chat_locks[lane].acquire(blocking=False)
             if not locked:
                 return False
-            for grant in getattr(host.config,"factory_autonomous_contributions",()):
+            for grant in self.resource_order(host,getattr(host.config,"factory_autonomous_contributions",())):
                 def scope():
                     return (getattr(host.config,"factory_project_initiatives",False) is True
                         and getattr(host.config,"factory_project_ownership",False) is True
@@ -1077,9 +1149,11 @@ class TrustedNativeWorkers:
                     params=dict(model="gpt-6-2-thinking",reasoning_effort="high")
                     if self.ids[lane] is not None:
                         params["conversation"]=self.ids[lane]
-                    return self._send_locked(lane,github_account_instruction(grant.github_login)+prompt,
+                    return self._budgeted_send(host,generation,repo,lane,github_account_instruction(grant.github_login)+prompt,
                         self.coordinator,params,live=live,state=state).text
                 if not resume:
+                    if not self.resource_available(host,repo,needed=2):
+                        continue
                     item=host.control.admit(generation,lambda:
                         natural.reserve_initiative(grant,head,generation,now=int(time()))
                         if scope() else None)
@@ -1115,6 +1189,8 @@ class TrustedNativeWorkers:
                         return True
                 if not live() or remote_default_base(workdir,repo)!=head or not live():
                     return True
+                if not self.resource_available(host,repo):
+                    continue
                 item=host.control.admit(generation,lambda:
                     natural.advance_initiative(grant,item,"publication_reserved_unknown",now=int(time()))
                     if current() else None)
@@ -1163,7 +1239,7 @@ class TrustedNativeWorkers:
             if not locked:
                 return False
             grants=[]
-            for grant in getattr(host.config,"factory_autonomous_contributions",()):
+            for grant in self.resource_order(host,getattr(host.config,"factory_autonomous_contributions",())):
                 if self.contribution_grant_scope(host,grant):
                     record=natural.project_agenda_record(grant)
                     if due(record,int(time())):
@@ -1187,6 +1263,8 @@ class TrustedNativeWorkers:
                     return False
                 snapshot=natural.project_agenda_snapshot(grant,*head,now=int(time()))
                 if snapshot is None:
+                    continue
+                if not self.resource_available(host,repo):
                     continue
                 item=host.control.admit(generation,lambda:
                     natural.reserve_project_agenda(grant,snapshot,generation,now=int(time()))
@@ -1230,7 +1308,7 @@ class TrustedNativeWorkers:
                     "This is a proposal-only private project review.\n"
                     +json.dumps(dict(standing_objective=grant.goal,project=grant.project,
                         snapshot=snapshot,previous_agenda=item["last_agenda"]),ensure_ascii=False))
-                response=self._send_locked(lane,prompt,self.coordinator,params,live=live,state=state)
+                response=self._budgeted_send(host,generation,repo,lane,prompt,self.coordinator,params,live=live,state=state)
                 value=agenda(strict_object(response.text),snapshot)
                 if value is not None and live() and remote_default_base(workdir,repo)==head and live():
                     host.control.admit(generation,lambda:
@@ -1425,12 +1503,19 @@ class TrustedNativeWorkers:
                     reserve=lambda cid:host.work.reserve_factory_turn(work_id,lane,text_digest(prompt),cid)
                     advance=lambda seq,phase,evidence=None:host.work.checkpoint_factory_turn(
                         work_id,lane,seq,phase,evidence)
+                if autonomous:
+                    return self._budgeted_send(host,generation,repo,lane,prompt,client,params,
+                        live=live,state=state,reserve=reserve,advance=advance)
                 return self._send_locked(lane,prompt,client,params,live=live,state=state,
                     reserve=reserve,advance=advance)
 
+        children=self.parallel_clients if self.factory_enabled else {}
+        if autonomous and getattr(host.config,"factory_resource_management",False):
+            from factory_resource_management import autonomous_children,limits_for
+            children=autonomous_children(children,limits_for(host.config))
         return BackgroundDeveloper(self.coordinator,self.developer,self.registry,send,
             agent_name=host.agent_name,github_login=host.config.work_github_login,
-            model="gpt-6-2-thinking",parallel_clients=self.parallel_clients if self.factory_enabled else {},
+            model="gpt-6-2-thinking",parallel_clients=children,
             on_chat_state=state,peer_context=peer_context if self.factory_enabled else None,
             peer_send=peer_send if self.factory_enabled else None,
             native_activity=bool(admission.factory and self.factory_enabled
@@ -1629,12 +1714,14 @@ class TrustedNativeWorkers:
         if not self._chat_locks[lane].acquire(blocking=False):
             return None
         try:
-            if not live() or claim() is not True:
+            if (not live() or not self.resource_available(host,repo)
+                    or self.owner_grace_active(host) or claim() is not True):
                 return None
             params=dict(model="gpt-6-2-thinking",reasoning_effort="high")
             if self.ids[lane] is not None:
                 params["conversation"]=self.ids[lane]
-            result=self._send_locked(lane,prompt,self.coordinator,params,live=live,state=state)
+            result=self._budgeted_send(host,generation,repo,lane,prompt,self.coordinator,params,
+                live=live,state=state)
             text=result.text
             require(type(text) is str and bool(text.strip()) and len(text.encode("utf-8"))<=24000,
                     "trusted_native_attention_response")

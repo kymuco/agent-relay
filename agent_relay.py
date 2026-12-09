@@ -239,6 +239,10 @@ class Config:
     factory_collective_revision: bool = False
     factory_project_ownership: bool = False
     factory_project_initiatives: bool = False
+    factory_resource_management: bool = False
+    factory_global_turns: int = 48
+    factory_repository_turns: int = 16
+    factory_parallel_children: int = 2
     factory_recovery: bool = False
     factory_continuation: bool = False
     factory_continuous: bool = False
@@ -299,6 +303,14 @@ class Config:
         collective_revision=os.getenv('FACTORY_COLLECTIVE_REVISION_ACK','off').strip().lower()
         project_ownership=os.getenv('FACTORY_PROJECT_OWNERSHIP_ACK','off').strip().lower()
         project_initiatives=os.getenv('FACTORY_PROJECT_INITIATIVES_ACK','off').strip().lower()
+        resource_management=os.getenv('FACTORY_RESOURCE_MANAGEMENT_ACK','off').strip().lower()
+        if resource_management not in ('on','off'):
+            raise ValueError('FACTORY_RESOURCE_MANAGEMENT_ACK must be on or off')
+        from factory_resource_management import ResourceLimits
+        resource_limits=ResourceLimits(
+            int(os.getenv('FACTORY_GLOBAL_TURNS','48')),
+            int(os.getenv('FACTORY_REPOSITORY_TURNS','16')),
+            int(os.getenv('FACTORY_PARALLEL_CHILDREN','2')))
         if project_initiatives not in ('on','off'):
             raise ValueError('FACTORY_PROJECT_INITIATIVES_ACK must be on or off')
         if project_initiatives=='on' and project_ownership!='on':
@@ -354,6 +366,8 @@ class Config:
         if idle_response not in ('on','off'):
             raise ValueError('FACTORY_IDLE_NATIVE_RESPONSE_ACK must be on or off')
         idle_attention=os.getenv('FACTORY_IDLE_ATTENTION_ACK','off').strip().lower()
+        if resource_management=='on' and idle_attention!='on':
+            raise ValueError('Factory resource management requires idle attention')
         if idle_attention not in ('on','off'):
             raise ValueError('FACTORY_IDLE_ATTENTION_ACK must be on or off')
         if idle_response=='on' and idle_attention!='on':
@@ -576,6 +590,10 @@ class Config:
             factory_collective_revision=collective_revision=='on',
             factory_project_ownership=project_ownership=='on',
             factory_project_initiatives=project_initiatives=='on',
+            factory_resource_management=resource_management=='on',
+            factory_global_turns=resource_limits.global_turns,
+            factory_repository_turns=resource_limits.repository_turns,
+            factory_parallel_children=resource_limits.parallel_children,
             factory_recovery=recovery=='on',
             factory_continuation=continuation=='on',
             factory_continuous=continuous=='on',
@@ -898,6 +916,11 @@ class AgentRelay:
                         or not workers.factory_enabled or not config.work_github_login
                         or not any(workers.allowed(self,alias,repo) for alias,repo in workers.projects.items())):
                     raise ValueError("Factory recovery requires admitted Native Factory and explicit GitHub login")
+            if getattr(config,"factory_resource_management",False):
+                from factory_resource_management import limits_for
+                limits_for(config)
+                if not getattr(config,"factory_idle_attention",False):
+                    raise ValueError("Factory resource management requires idle attention")
             if getattr(config,"factory_project_initiatives",False) and (
                     not getattr(config,"factory_project_ownership",False)
                     or not getattr(config,"factory_proactive_assistance",False)
@@ -3214,7 +3237,7 @@ class AgentRelay:
             return self.work.admission_snapshot()["status"] not in self.work.ACTIVE
         def permitted():
             return self._run_permitted(generation) and idle()
-        if not permitted():
+        if not permitted() or workers.owner_grace_active(self):
             return
         try:
             if (getattr(self.config,"factory_collective_decisions",False)

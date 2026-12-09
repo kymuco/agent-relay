@@ -632,6 +632,43 @@ class MixedWorkersTests(TestCase):
             factory_contribution_current=Mock(return_value=True))
         return grant,reservations
 
+    def test_resource_budget_fences_autonomous_transport_but_not_owner_lane(self):
+        from factory_resource_management import ResourceLimits
+        h=self.host
+        grant,_=self.autonomous_fixture()
+        self.config.factory_resource_management=True
+        self.config.factory_global_turns=3
+        self.config.factory_repository_turns=2
+        self.config.factory_parallel_children=1
+        natural=h.natural_collaboration
+        natural.reserve_factory_resource=Mock(side_effect=[True,False])
+        natural.factory_resource_usage=Mock(return_value=dict(global_used=2,repository_used=1))
+        args=("coordinator","test",self.coordinator,{})
+        kw=dict(live=lambda:True,state=lambda *a,**k:None)
+        with patch.object(self.workers,"_send_locked",return_value="response") as send:
+            self.assertEqual(self.workers._budgeted_send(h,0,grant.repository,*args,**kw),"response")
+            with self.assertRaises(ValueError):
+                self.workers._budgeted_send(h,0,grant.repository,*args,**kw)
+            self.assertEqual(send.call_count,1)
+            # Existing direct owner transport remains outside this budget.
+            self.workers._send_locked(*args,**kw)
+            self.assertEqual(send.call_count,2)
+            self.config.factory_resource_management=False
+            self.assertEqual(self.workers._budgeted_send(h,0,grant.repository,*args,**kw),"response")
+            self.assertEqual(send.call_count,3)
+        self.assertEqual(natural.reserve_factory_resource.call_count,2)
+        self.assertEqual(natural.reserve_factory_resource.call_args.args,
+            (grant.repository,"coordinator",ResourceLimits(3,2,1)))
+        self.config.factory_resource_management=True
+        self.assertTrue(self.workers.resource_available(h,grant.repository))
+        self.assertFalse(self.workers.resource_available(h,grant.repository,needed=2))
+        with patch("gateway_trusted_workers.monotonic",return_value=100):
+            self.assertFalse(self.workers.owner_grace_active(h))
+            self.workers.note_owner_request(h)
+            self.assertTrue(self.workers.owner_grace_active(h))
+        with patch("gateway_trusted_workers.monotonic",return_value=160):
+            self.assertFalse(self.workers.owner_grace_active(h))
+
     def test_project_initiative_has_two_coordinator_turns_and_no_write_replay(self):
         import json
         h=self.host

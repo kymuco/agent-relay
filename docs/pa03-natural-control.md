@@ -941,3 +941,55 @@ authorize subsequent development. No special Developer route, merge,
 cross-repository publication or automatic acceptance is added here.
 The actual two-profile end-to-end sequence, resource budgets, and
 operator recovery/reconciliation remain follow-up work.
+
+
+### Factory-08c — Local resource and priority management
+
+Optional `FACTORY_RESOURCE_MANAGEMENT_ACK=on` (default off) requires idle
+attention. The operator can set `FACTORY_GLOBAL_TURNS` (48 default, 1–256),
+`FACTORY_REPOSITORY_TURNS` (16 default, 1–global), and
+`FACTORY_PARALLEL_CHILDREN` (2 default, 0–8). These are local profile
+limits, not a shared fleet budget. The same Native work slot remains
+exclusive; autonomous contributions expose at most the configured number
+of existing extra Developer lanes. The main Developer and Coordinator
+remain separate. Direct owner work retains the existing configured pool.
+
+Every autonomous model send through the covered idle attention,
+contribution, result exchange, integration, collective decision, repair,
+agenda and initiative routes reserves a unit before transport in the
+existing profile SQLite database. Reservations are atomic across threads,
+count globally and by canonical repository name over a rolling 24-hour
+window, survive restart, and are not refunded on unknown or unsuccessful
+returns. Future timestamps still count if the wall clock moves backwards.
+The counters measure reserved model sends only, not tokens, elapsed time,
+money, connector tool calls or provider-side usage. Existing direct owner
+work, Personality, owner-bound recovery/continuation and protected Gateway
+routes are not charged to this autonomous budget. A cap below the minimum
+preflight headroom can disable a multi-turn autonomous route.
+
+Preflight checks preserve one-shot claims when there is insufficient
+remaining headroom (three for contribution admission, two for initial
+integration, repair, assessment or initiative selection, one for other
+individual sends). Actual atomic reservations still gate each send. A
+later exhaustion can interrupt an already admitted contribution; existing
+fail-closed/no-replay and review-required behavior applies. No budget is
+reserved for all future turns at once. Read-only observation of submitted
+results can continue; later publication requires a fresh available turn.
+The ledger retains reservations for audit; retention/compaction is not
+implemented. No model can grant itself extra turns.
+
+Existing priority order remains: ongoing collective decisions/repair,
+peer attention, integration/review and already-agreed contributions,
+then new initiatives and periodic agenda. Within standing-grant routes,
+less-used repositories are considered first; this is usage balancing,
+not semantic optimization or starvation-free scheduling. A validated
+direct owner Native admission starts a 60-second in-process grace period
+during which new idle ticks are deferred. Direct owner work is not
+preempted or queued; if an executor is occupied the owner must retry.
+This is best-effort priority at the existing slot boundary, not an
+interrupt or guaranteed priority for requests rejected before validation.
+
+Project awareness exposes local reserved-turn counts and limits. No
+global concurrency guarantee across independently deployed profiles,
+provider quota integration or token/cost metering is claimed. Full live
+acceptance and recovery of blocked one-shot publication remain separate.
