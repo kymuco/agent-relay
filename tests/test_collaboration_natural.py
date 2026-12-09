@@ -719,6 +719,93 @@ class NaturalTests(unittest.TestCase):
         self.assertIsNone(restored.reserve_factory_contribution(REPO,"issue",1,binding,now=now+1))
 
 
+    def test_initiative_publication_reconciliation_and_existing_agreement_route(self):
+        from datetime import datetime,timezone
+        from factory_contribution import ContributionGrant
+        from factory_project_initiative import INTERVAL,eligible,proposal
+        grant=ContributionGrant("native",REPO,99,"ragna",1,"silverwolf",2,
+                                "kymuco","Improve recovery")
+        self.store.mention_login="kymuco"
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        now=int(datetime.strptime(STAMP,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.scan(now)
+        head=("refs/heads/main","a"*40)
+        value=dict(summary="Potential regression gap",priorities=[
+            dict(category="verification",objective="Check recovery tests",reason="Potential gap",
+                 evidence=["default_head"],next_check="Inspect existing tests")])
+        snap=self.store.project_agenda_snapshot(grant,*head,now=now)
+        item=self.store.reserve_project_agenda(grant,snap,0,now=now)
+        self.assertTrue(self.store.settle_project_agenda(grant,item,value,now=now))
+        self.assertIsNone(self.store.reserve_initiative(grant,(head[0],"b"*40),0,now=now))
+        plan=self.store.reserve_initiative(grant,head,0,now=now)
+        self.assertIsNotNone(plan)
+        self.assertFalse(plan["dispatch_allowed"])
+        self.assertIsNone(self.store.reserve_initiative(grant,head,0,now=now))
+        draft=dict(decision="propose",priority_index=0,title="Recovery regression coverage",
+                   objective="Investigate a missing recovery regression case.",
+                   criteria=["Identify a reproducible scenario","Add a focused regression test"])
+        self.assertIsNone(proposal(dict(draft,title="@someone"),value))
+        self.assertIsNone(proposal(dict(draft,priority_index=True),value))
+        drafted=self.store.advance_initiative(grant,plan,"drafted",now=now,value=draft)
+        self.assertIsNotNone(drafted)
+        published=self.store.advance_initiative(grant,drafted,"publication_reserved_unknown",now=now)
+        self.assertIsNotNone(published)
+        self.assertIn("/commit/"+head[1],published["body"])
+        self.assertIsNone(self.store.advance_initiative(grant,drafted,"publication_reserved_unknown",now=now))
+        self.assertFalse(eligible(published,now+2*INTERVAL))
+        restored=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+        restored.mention_login="kymuco"
+        self.assertEqual(restored.initiative_record(grant),published)
+        self.assertIsNone(restored.observe_initiative(grant,published,now=now))
+        row=issue(4)
+        row.update(title=published["title"],body=published["body"],updated_at=LATER)
+        self.git.issues.append(row)
+        self.scan(now+60)
+        # Exact text from a peer account is not our publication.
+        self.assertIsNone(restored.observe_initiative(grant,published,now=now+60))
+        self.git.issues.pop()
+        own=issue(5)
+        own.update(user={"id":1},title=published["title"],body=published["body"],updated_at=LATER)
+        self.git.issues.append(own)
+        self.scan(now+61)
+        observed=restored.observe_initiative(grant,published,now=now+61)
+        self.assertEqual(observed["phase"],"observed_open")
+        self.assertEqual(observed["issue"]["number"],5)
+        self.assertIsNone(restored.agreement_context(REPO,5,"silverwolf",now=now+61))
+        self.assertEqual(restored.unclaimed_factory_contributions(REPO,"silverwolf",99,now=now+61),[])
+        self.git.comments.extend([
+            message(5,25,"I can implement the recovery fix.",user=2,updated=LATER),
+            message(5,26,"Agreed. I will cover regression tests.",user=1,updated=LATER)])
+        self.scan(now+62)
+        context=restored.agreement_context(REPO,5,"silverwolf",now=now+62)
+        self.assertIsNotNone(context)
+        self.assertTrue(restored.record_agreement_assessment(context,
+            dict(goal="Recovery regression",responsibilities={"ragna":"Tests","silverwolf":"Fix"},
+                 evidence=[25,26]),now=now+62))
+        candidates=restored.unclaimed_factory_contributions(REPO,"silverwolf",99,now=now+62)
+        self.assertEqual(candidates[0]["assessment"]["number"],5)
+        self.assertFalse(candidates[0]["assessment"]["dispatch_allowed"])
+        self.assertFalse(eligible(observed,now+INTERVAL))
+        own.update(state="closed",updated_at="2026-12-04T00:02:00Z")
+        self.scan(now+120)
+        closed=restored.observe_initiative(grant,observed,now=now+120)
+        self.assertEqual(closed["phase"],"observed_closed")
+        self.assertFalse(eligible(closed,now+120))
+        later=now+INTERVAL
+        self.scan(later)
+        snap=restored.project_agenda_snapshot(grant,*head,now=later)
+        agenda=restored.reserve_project_agenda(grant,snap,0,now=later)
+        self.assertTrue(restored.settle_project_agenda(grant,agenda,value,now=later))
+        own.update(state="open",updated_at="2026-12-05T00:00:01Z")
+        self.scan(later+1)
+        self.assertIsNone(restored.reserve_initiative(grant,head,0,now=later+1))
+        reopened=restored.observe_initiative(grant,closed,now=later+1)
+        self.assertEqual(reopened["phase"],"observed_open")
+
     def test_project_agenda_persists_cooldown_evidence_and_last_success(self):
         from dataclasses import replace
         from factory_contribution import ContributionGrant
