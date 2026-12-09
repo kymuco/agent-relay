@@ -196,6 +196,12 @@ class NaturalStore:
             db.execute("""CREATE TABLE IF NOT EXISTS factory_contributions (
                 repo TEXT,repository_id INTEGER,surface_id INTEGER,body BLOB NOT NULL,
                 PRIMARY KEY(repo,repository_id,surface_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS factory_result_exchange (
+                repo TEXT,repository_id INTEGER,surface_id INTEGER,body BLOB NOT NULL,
+                PRIMARY KEY(repo,repository_id,surface_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS factory_result_reviews (
+                repo TEXT,repository_id INTEGER,surface_id INTEGER,pair_sha256 TEXT,
+                body BLOB NOT NULL,PRIMARY KEY(repo,repository_id,surface_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS factory_idle_attention (
                 repo TEXT,repository_id INTEGER,kind TEXT,remote_id INTEGER,revision TEXT,
                 claimed_at INTEGER,state TEXT NOT NULL,
@@ -513,6 +519,153 @@ class NaturalStore:
             current=self._agreement_context(db,repo,assessment["number"],assessment["peer"],now)
             return bool(current is not None and current["surface_kind"]==item["kind"]
                 and hashlib.sha256(encode(current)).hexdigest()==assessment["context_sha256"])
+
+    def _result_context_current(self,db,reservation,now):
+        a=reservation["assessment"]
+        row=db.execute("""SELECT body FROM factory_contributions
+            WHERE repo=? AND repository_id=? AND surface_id=?""",
+            (a["repository"],a["repository_id"],a["surface_id"])).fetchone()
+        if row is None or decode(row[0])!=reservation:
+            return False
+        current=self._agreement_context(db,a["repository"],a["number"],a["peer"],now)
+        return bool(current is not None and current["surface_kind"]==reservation["kind"]
+            and hashlib.sha256(encode(current)).hexdigest()==a["context_sha256"])
+
+    def reserve_result_publication(self,reservation,result,grant_sha256,*,now):
+        """Persist evidence and consume the single native publication opportunity."""
+        from factory_result_exchange import verified_result
+        from collaboration_protocol import DIGEST_RE
+        a,b=reservation["assessment"],reservation["binding"]
+        repo=self.allowed(a["repository"])
+        require(matches(grant_sha256,DIGEST_RE)
+            and verified_result(repo,b["branch"],result["commit_sha"],result["ci"])==result,
+            "factory_result_evidence")
+        item=dict(reservation=reservation,result=result,grant_sha256=grant_sha256,
+                  recorded_at=now,publication="reserved_unknown",authority="none")
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            if not self._result_context_current(db,reservation,now):
+                return None
+            count=db.execute("""INSERT OR IGNORE INTO factory_result_exchange
+                VALUES (?,?,?,?)""",(repo,a["repository_id"],a["surface_id"],encode(item))).rowcount
+            return item if count==1 else None
+
+    def _result_candidates(self,db,repo,peer,repository_id,grant_sha256,now,*,surface_id=None):
+        from factory_result_exchange import agreement_url,result_links
+        rows=db.execute("""SELECT body FROM factory_result_exchange x
+            WHERE repo=? AND repository_id=? AND
+            ((? IS NOT NULL AND x.surface_id=?) OR (? IS NULL AND NOT EXISTS
+            (SELECT 1 FROM factory_result_reviews r WHERE r.repo=x.repo
+                AND r.repository_id=x.repository_id AND r.surface_id=x.surface_id)))
+            ORDER BY rowid DESC LIMIT 32""",(repo,repository_id,surface_id,surface_id,surface_id)).fetchall()
+        result=[]
+        for (raw,) in rows:
+            local=decode(raw)
+            reservation=local["reservation"]
+            a=reservation["assessment"]
+            if (local["grant_sha256"]!=grant_sha256 or a["peer"]!=peer
+                    or not self._result_context_current(db,reservation,now)):
+                continue
+            url=agreement_url(repo,reservation["kind"],a["number"])
+            # A separate result issue avoids mutating the agreement thread
+            # and invalidating a peer's still-running contribution.
+            observed=db.execute("""SELECT o.remote_id,o.number,r.revision,r.body
+                FROM natural_scan_members m JOIN natural_objects o
+                ON o.repo=m.repo AND o.kind=m.kind AND o.remote_id=m.remote_id
+                JOIN natural_revisions r ON r.repo=m.repo AND r.kind=m.kind
+                    AND r.remote_id=m.remote_id AND r.revision=m.revision
+                WHERE m.repo=? AND o.author_id=? AND o.kind='surface'
+                    AND o.surface_kind='issue' AND o.number!=?
+                    AND m.observed_at=(SELECT last_success FROM natural_scans WHERE repo=?)
+                    AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
+                        WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+                    AND 1=(SELECT count(*) FROM natural_revisions x WHERE x.repo=o.repo
+                        AND x.kind=o.kind AND x.remote_id=o.remote_id AND x.updated_at=r.updated_at)
+                ORDER BY o.remote_id""",(repo,self.accounts[peer],a["number"],repo)).fetchall()
+            candidates=[]
+            for rid,number,revision,body in observed:
+                surface=decode(body)
+                if surface["state"]!="open" or surface["body_state"]!="natural":
+                    continue
+                links=result_links(repo,surface["text"],url)
+                if links is None or links["branch"]==local["result"]["branch"]:
+                    continue
+                candidates.append(dict(number=number,remote_id=rid,revision=revision,
+                    author_account_id=self.accounts[peer],actor=peer,**links))
+            # Multiple matching announcements are ambiguous, not a choice
+            # the Host should make by recency or model preference.
+            if len(candidates)==1:
+                result.append(dict(local=local,peer_claim=candidates[0],
+                    authority="none",dispatch_allowed=False))
+            if len(result)==4:
+                break
+        return result
+
+    def result_candidates(self,repo,peer,repository_id,grant_sha256,*,now):
+        repo=self.allowed(repo)
+        if peer not in self.accounts or peer==self.agent:
+            return []
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            return self._result_candidates(db,repo,peer,repository_id,grant_sha256,now)
+
+    def reserve_result_review(self,pair,local_ci,peer_ci,*,now):
+        """One review reservation only after both exact CI observations."""
+        from factory_result_exchange import verified_result
+        local=pair["local"]
+        a=local["reservation"]["assessment"]
+        repo=self.allowed(a["repository"])
+        left,right=local["result"],pair["peer_claim"]
+        own=verified_result(repo,left["branch"],left["commit_sha"],local_ci)
+        peer=verified_result(repo,right["branch"],right["commit_sha"],peer_ci)
+        if own is None or peer is None or own["commit_sha"]==peer["commit_sha"]:
+            return None
+        evidence=dict(pair=pair,local=own,peer=peer,observed_at=now,
+                      status="review_reserved_unknown",authority="none",dispatch_allowed=False)
+        digest=hashlib.sha256(encode(pair)).hexdigest()
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            if pair not in self._result_candidates(db,repo,a["peer"],a["repository_id"],
+                    local["grant_sha256"],now):
+                return None
+            count=db.execute("""INSERT OR IGNORE INTO factory_result_reviews
+                VALUES (?,?,?,?,?)""",(repo,a["repository_id"],a["surface_id"],digest,encode(evidence))).rowcount
+            return evidence if count==1 else None
+
+    def result_review_current(self,evidence,*,now):
+        # Reservation consumes the review opportunity; revalidation must still
+        # see the same source revision and exact original agreement.
+        pair=evidence["pair"]
+        a=pair["local"]["reservation"]["assessment"]
+        repo=self.allowed(a["repository"])
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            row=db.execute("""SELECT body FROM factory_result_reviews
+                WHERE repo=? AND repository_id=? AND surface_id=?""",
+                (repo,a["repository_id"],a["surface_id"])).fetchone()
+            if row is None or decode(row[0])!=evidence:
+                return False
+            return pair in self._result_candidates(db,repo,a["peer"],a["repository_id"],
+                pair["local"]["grant_sha256"],now,surface_id=a["surface_id"])
+
+    def settle_result_review(self,evidence,summary):
+        """Store an interpretation, not a merge verdict or execution grant."""
+        if type(summary) is not str or not 0<len(summary.strip())<=4000:
+            return False
+        a=evidence["pair"]["local"]["reservation"]["assessment"]
+        repo=self.allowed(a["repository"])
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("""SELECT body FROM factory_result_reviews
+                WHERE repo=? AND repository_id=? AND surface_id=?""",
+                (repo,a["repository_id"],a["surface_id"])).fetchone()
+            if row is None or decode(row[0])!=evidence:
+                return False
+            item=dict(evidence, status="review_reported",summary=summary)
+            db.execute("""UPDATE factory_result_reviews SET body=?
+                WHERE repo=? AND repository_id=? AND surface_id=?""",
+                (encode(item),repo,a["repository_id"],a["surface_id"]))
+            return True
 
     def factory_peer_activity(self,repo,*,now,limit=6):
         """Peer-authored observed artifacts, not a remote worker-state monitor."""

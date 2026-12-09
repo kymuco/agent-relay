@@ -670,3 +670,41 @@ another automatic admission until normal operator reconciliation. Native
 connector text restrictions are not a file-level sandbox; independently
 proven consent, remote locking, peer result delivery, and distributed
 settlement remain future work. Neither actor can mint a grant for the other.
+
+
+### Factory-07d3a — Evidence-linked result exchange and compatibility review
+
+Optional `FACTORY_RESULT_EXCHANGE_ACK=on` (default off) requires standing
+contribution grants and cloud CI verification. After an autonomous contribution
+finishes successfully with no pending amendments and independently observed
+passing CI, Host checks the exact isolated remote branch HEAD, re-observes CI
+and checks the HEAD again. It durably consumes one result-publication
+opportunity for the exact local reservation. The same native Coordinator may
+create at most one ordinary result Issue in the exact repository, with three
+canonical whitespace-delimited URLs: original agreement Issue/PR, completed
+branch, and exact commit. This separate issue does not mutate the original
+agreement or intentionally invalidate the peer's ongoing work. Native prompt
+restrictions are not connector ACLs. A returned response is not proof of
+publication; uncertain publication is never retried automatically.
+
+Idle review selects only a current, unambiguous peer-authored open result
+Issue linked to the still-current original agreement and to distinct isolated
+branch/commit references. The local result and standing grant must match the
+durable reservation; no use of stale or ambiguous observed membership. The
+peer Issue is an attributed claim, not proof of semantic completion or branch
+ownership. Host independently rechecks both exact remote heads and passing
+visible CI, then durably reserves one compatibility review per contribution.
+The same Coordinator receives the two pinned SHAs for read-only inspection,
+conflict assessment and a proposed integration approach. No Developer is
+invoked, no new branch is created, no merge is attempted. Recheck current
+observed identities and heads before persisting the private reported review.
+All visible CI passing does not prove complete required-check coverage.
+
+This slice supports autonomous contributions only. It does not recover a
+publication lost between work finalization and the publication claim, nor
+settle an uncertain write, nor retry an uncertain review. Bounded observations
+may miss announcements; closing or changing the original agreement blocks
+this route. A newer duplicate announcement makes the candidate ambiguous.
+Actual isolated integration, lineage verification, combined CI and collective
+acceptance remain separate milestones. No public structured protocol or
+central multi-agent orchestrator is introduced.
