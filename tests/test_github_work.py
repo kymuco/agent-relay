@@ -555,6 +555,44 @@ class NativeChatActivityTests(unittest.TestCase):
             self.assertTrue(all(r["status"]=="verified" for r in results))
             dev.send.assert_not_called()
 
+    def test_parallel_assignment_checkpoint_failure_never_dispatches_worker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker,coord,dev=self.worker(folder,['{"action":"drain"}'])
+            a,b=Mock(),Mock()
+            worker.parallel_clients={"developer-01":a,"developer-02":b}
+            assign=Mock(return_value=False)
+            settle=Mock()
+            with self.assertRaisesRegex(RuntimeError,"dynamic parallel scheduling interrupted"):
+                worker.parallel_work(work_id=1,project="demo",repo="owner/demo",
+                    branch="agentrelay/work-1",base_sha="a"*40,authorized_task="Implement feature",
+                    human_request="Implement feature",instructions=["A","B"],workdir=Path(folder),
+                    ci_wait=0,permitted=lambda:True,on_result=Mock(),
+                    on_assignment=assign,on_settlement=settle)
+            assign.assert_called_once()
+            settle.assert_not_called()
+            a.send.assert_not_called()
+            b.send.assert_not_called()
+            coord.send.assert_not_called()
+
+    def test_child_ref_observation_distinguishes_absence_from_failed_read(self):
+        from github_work import observe_child_heads
+        from subprocess import TimeoutExpired
+        repo="owner/demo"
+        names=["agentrelay/work-p-"+"1"*12,"agentrelay/work-p-"+"2"*12]
+        origin=Mock(returncode=0,stdout="https://github.com/owner/demo.git")
+        # The fixture models exact git output; no actual network commands.
+        one=Mock(returncode=0,stdout="a"*40+"\trefs/heads/"+names[0]+"\n")
+        with patch("github_work.subprocess.run",side_effect=[origin,one]) as run:
+            rows=observe_child_heads(Path("."),repo,names)
+        self.assertEqual(rows[names[0]],dict(status="present",head="a"*40))
+        self.assertEqual(rows[names[1]],dict(status="absent_at_check",head=None))
+        self.assertIn("refs/heads/"+names[1],run.call_args.args[0])
+        for bad in (TimeoutExpired("git",30),Mock(returncode=1,stdout=""),
+                    Mock(returncode=0,stdout="a"*40+"\trefs/heads/main")):
+            with patch("github_work.subprocess.run",side_effect=[origin,bad]):
+                rows=observe_child_heads(Path("."),repo,names)
+            self.assertTrue(all(row==dict(status="unavailable",head=None) for row in rows.values()))
+
     def test_parallel_history_does_not_drop_older_children(self):
         from work_feedback import result_record
         rows=[dict(lane="developer-01",branch=f"branch-{i}",status="blocked") for i in range(20)]
