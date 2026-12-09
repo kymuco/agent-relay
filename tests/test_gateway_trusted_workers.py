@@ -170,6 +170,23 @@ class MixedWorkersTests(TestCase):
         self.assertNotIn("leave one ordinary reply/comment",prompt)
         claim.assert_called_once()
 
+    def test_idle_coordinator_observes_peer_artifacts_without_runtime_claim(self):
+        event=self.idle_fixture()
+        self.config.factory_project_awareness=True
+        self.host.natural_collaboration.factory_peer_activity=Mock(return_value=dict(
+            repository="owner/native",peers=[dict(agent="silverwolf",runtime_status="unknown",
+                open_surfaces=[dict(number=7,title_excerpt="Shared component")])],
+            authority="none",dispatch_allowed=False))
+        with self.fake_send():
+            self.workers.attend(self.host,event,0,project="native",repo="owner/native",
+                claim=lambda:True,idle=lambda:True)
+        prompt=self.calls[0][1]
+        self.assertIn("observed_peer_activity",prompt)
+        self.assertIn("Shared component",prompt)
+        self.assertIn("not live worker status",prompt)
+        self.assertIn("Do not start work",prompt)
+        self.host.natural_collaboration.factory_peer_activity.assert_called_once()
+
     def test_idle_attention_rejects_busy_lane_stale_generation_and_wrong_repository(self):
         event=self.idle_fixture()
         claim=Mock(return_value=True)
