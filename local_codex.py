@@ -347,6 +347,9 @@ class WorkState:
                         self.event_journal.validate(event)
                 if "factory_activity" in saved:
                     factory_activity.validate(saved["factory_activity"],saved)
+                if "factory_contribution" in saved:
+                    factory_activity.check("factory_activity" in saved
+                        and factory_activity.digest(saved["factory_contribution"]))
                 if "factory_recovery" in saved:
                     factory_activity.validate_recovery(saved["factory_recovery"],saved)
                 if "factory_children" in saved:
@@ -524,6 +527,20 @@ class WorkState:
             if existing is not None:
                 return all(existing[k]==candidate[k] for k in ("schema","objective","source","binding"))
             self.record["factory_activity"]=candidate
+            self._write()
+            return True
+
+    def bind_factory_contribution(self,work_id,context_digest):
+        """Durable marker: this owner work must not use ordinary auto-recovery."""
+        with self._lock:
+            if (self.record["id"]!=work_id or self._cancel.is_set()
+                    or self.record["status"] not in self.ACTIVE
+                    or "factory_activity" not in self.record
+                    or self.record["factory_activity"]["sequence"]!=0
+                    or "factory_contribution" in self.record
+                    or not factory_activity.digest(context_digest)):
+                return False
+            self.record["factory_contribution"]=context_digest
             self._write()
             return True
 
