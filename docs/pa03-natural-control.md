@@ -847,3 +847,49 @@ that objections were resolved. Another rejection, missing evidence,
 abstention, ambiguous publication, revoked scope or CI failure requires
 review; no second repair is admitted automatically. No default branch
 merge or collective acceptance is inferred from successful CI.
+
+
+### Factory-08a — Persistent project ownership: private agenda
+
+Optional `FACTORY_PROJECT_OWNERSHIP_ACK=on` (default off) requires
+explicit standing contribution grants and the existing Native Factory
+scope/identity checks. This is a private stewardship lane, not a new
+execution grant. On an otherwise idle tick, after higher-priority
+collaboration and existing authorized work, the same persistent
+Coordinator may independently review a project even if no message or
+new peer event arrived. Oldest eligible reservation is considered first.
+
+Host observes the remote default ref and SHA through the configured
+local repository, pins the repository numeric identity and current
+bounded natural observation, and supplies metadata from up to twelve
+unambiguous observed issues/PRs plus up to six historical collective
+decisions under the same grant. A fresh successful scan (at most
+900 seconds old) is required. The snapshot is not a complete repository
+history. Prior accepted decisions are explicitly historical, not current
+acceptance or work authority.
+
+A durable per-repository reservation consumes a 30-minute review
+interval even if the model result is lost or invalid. Restart does not
+replay a reserved review or clear its cooldown. A changed standing grant
+does not reset the interval and does not inherit the previous grant's
+agenda. The same grant's last successful agenda is retained if a later
+review fails. The Coordinator may read the exact named repository and
+return up to four ranked private priorities, each with a category,
+objective, rationale, evidence anchor and proposed next check; an empty
+list is valid. Host validates shape and evidence anchor membership, not
+semantic truth of the reasoning. It rechecks the exact default ref/SHA,
+grant, generation and bounded observation content before settlement.
+A fresh scan with unchanged content alone does not invalidate a review.
+The last successful agenda is available as historical context in project
+awareness. It never authorizes dispatch, publication or merge.
+
+No Developer is called, no issue, branch, PR, comment or external state
+may be created by this lane. Native connector access remains a prompt
+boundary, not a technical sandbox. Work and incoming collaboration have
+priority; busy projects may defer periodic reviews. A pre-reservation
+read failure does not consume the review interval, and later idle ticks
+may attempt observation again. The 30-minute interval limits reserved
+model reviews, not a real-time completion promise. Long-lived prioritization
+is now durable; initiative publication, bilateral goal formation for new
+work, resource budgets and full live multi-profile acceptance remain
+separate follow-up stages.
