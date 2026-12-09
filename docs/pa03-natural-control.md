@@ -793,3 +793,57 @@ retrieval); bounded scans cannot prove complete dialogue, and visible CI
 cannot prove all required checks ran. No collective decision grants a
 merge, automatic repair, new task or expanded scope. The actual repair
 cycle and collective settlement after revisions remain future work.
+
+
+### Factory-07e2 — Bounded collective revision loop
+
+Optional `FACTORY_COLLECTIVE_REVISION_ACK=on` (default off) requires
+collective decisions and all earlier Native standing-scope prerequisites.
+Both participants must have cast current, unambiguous ballots on the same
+integrated candidate, neither may abstain, and at least one must request
+changes. The local ballot must match the private saved assessment, and
+the Host must already have independently observed the changes_requested
+decision with both exact ballots. A single objection does not start work.
+Votes and reasons are evidence, not authority; the separate operator flag
+and original standing grant establish the limited repair route.
+
+The same deterministic integrator (smaller configured GitHub account ID)
+can reserve exactly one correction per original agreement. The plan binds
+the original candidate, both ballot identities/revisions and reasons,
+repository/account identities, grant and generation. The target branch
+suffix derives from the prior candidate and bilateral ballots. No new
+human message or unrelated project authority is synthesized. Host rechecks
+both input heads, the prior candidate head and lineage, and fresh passing
+visible CI before the single Developer turn. Developer may correct only
+verified defects within the original scope, preserving both contributions
+and independent tests; it must block if the objections are incompatible,
+unverified or exceed the scope. Native connector permissions are not a
+Host-enforced sandbox, and the Host does not independently prove semantic
+scope or test preservation by inspecting the tree diff.
+
+Only a changed tree in a new isolated commit with the prior candidate as
+its sole direct parent can be submitted. The old branch and issues remain
+unchanged. Remote head, lineage and visible CI are independently observed;
+pending CI allows read-only polling and does not allow Developer replay.
+Failure/incomplete CI is terminal for this attempt. Unknown write outcomes
+are not retried or adopted. A separate one-shot Coordinator turn may
+announce the verified corrected candidate via a new Issue linking the
+original agreement, prior candidate Issue, new branch, and exact four
+commit URLs. An announcement return is not proof of delivery.
+
+Each profile derives the same revised candidate from current first-round
+evidence and the elected author's immutable observed handoff. The elected
+profile additionally checks its durable repair ledger. The new candidate
+uses a separate assessment/ballot ledger. Prior votes are retained, not
+transferred. Both profiles independently recheck input and prior candidate
+heads, corrected head, lineage and visible CI before another assessment.
+Only fresh votes on the corrected SHA can yield observed acceptance.
+Changing prior evidence fences the repair and revised assessment route.
+Historical records remain historical, never merge permission.
+
+This is a deliberately single-round automatic correction, not unlimited
+multi-agent debate, not a general negotiation protocol and not a guarantee
+that objections were resolved. Another rejection, missing evidence,
+abstention, ambiguous publication, revoked scope or CI failure requires
+review; no second repair is admitted automatically. No default branch
+merge or collective acceptance is inferred from successful CI.
