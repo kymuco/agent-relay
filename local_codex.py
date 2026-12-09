@@ -525,7 +525,10 @@ class WorkState:
             candidate=factory_activity.new_activity(self.record,objective,source)
             existing=self.record.get("factory_activity")
             if existing is not None:
-                return all(existing[k]==candidate[k] for k in ("schema","objective","source","binding"))
+                # Bound contributions cannot re-enter through a fresh adapter,
+                # even if the operator has since disabled the feature.
+                return ("factory_contribution" not in self.record
+                    and all(existing[k]==candidate[k] for k in ("schema","objective","source","binding")))
             self.record["factory_activity"]=candidate
             self._write()
             return True
