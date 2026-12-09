@@ -483,3 +483,25 @@ Absent means absent at observation time; present is not verified lineage, CI or
 integration. Failed reads remain unavailable. Old tasks can lack the ledger.
 No resumption, automatic branch changes, new grants or Personality calls.
 No extra configuration beyond the existing Factory and recovery opt-ins.
+
+
+### Factory-06d — Bounded semantic continuation
+
+Optional `FACTORY_CONTINUATION_ACK=on` requires Recovery and Native Chat Activity.
+A recovered owner objective with a returned assessment, exact verified main
+head, returned Coordinator/Developer turns, no child ledger or parallel
+results, and no pending amendments may reopen the same WorkState ID. The
+original durable claim, owner/repository fence, generation and persistent
+conversation IDs are checked again. Host observes the exact base/tree before
+reserving the continuation. Coordinator chooses one remaining source task,
+wait or finish; no tools in this decision turn. The chosen instruction is
+persisted before the same main Developer is allowed to write exactly one
+nonempty successor commit on the same branch. Host checks exact remote head,
+sole parent and changed tree; admitted cloud CI is observed if requested.
+Settlement is needs_review, never automatic objective completion. An unknown
+outcome or crash is not replayed. Prior evidence is historical; a missing or
+changed head, unknown lane, any parallel work or missing scope blocks this
+first executable slice. No new objective, branch, grant, Personality call
+or merge. No guarantee of connector-level isolation: native instructions
+are not an ACL, and in-flight provider actions cannot be revoked. Continuous
+successor loops and reconciliation of uncertain child plans remain future work.
