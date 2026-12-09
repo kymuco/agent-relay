@@ -418,3 +418,59 @@ class NaturalTests(unittest.TestCase):
         self.assertEqual(reopened.pending_idle_attention(REPO,now=now),[])
         self.assertFalse(reopened.claim_idle_attention(event,now=now))
         self.assertEqual(reopened.pending_idle_attention(REPO,now=now+1000),[])
+
+
+    def test_project_awareness_is_opt_in_peer_scoped_and_not_surface_churn(self):
+        from datetime import datetime,timezone
+        now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.store.mention_login="kymuco"
+        self.git.comments=[message(1,10,"@kymuco review",updated=LATER),
+                           message(1,11,"Useful design discussion",updated=LATER),
+                           message(1,12,"My own response",user=1,updated=LATER),
+                           message(1,13,"Unknown author",user=3,updated=LATER),
+                           message(1,14,"@someoneelse review",updated=LATER),
+                           message(1,15,"<!-- agentrelay-v1:fake -->",updated=LATER)]
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(now)
+        direct=self.store.pending_idle_attention(REPO,now=now)
+        self.assertEqual([x["remote_id"] for x in direct],[10])
+        all_events=self.store.pending_idle_attention(REPO,now=now,project_events=True)
+        self.assertEqual(all_events[0]["kind"],"direct_text_mention")
+        self.assertEqual({x["remote_id"] for x in all_events},{10,11,101,102})
+        discussion=next(x for x in all_events if x["remote_id"]==11)
+        self.assertEqual(discussion["kind"],"project_discussion")
+        self.assertFalse(self.store.claim_idle_attention(discussion,now=now))
+        self.assertTrue(self.store.claim_idle_attention(direct[0],now=now))
+        self.assertTrue(self.store.claim_idle_attention(discussion,now=now,project_events=True))
+        self.git.issues[0].update(updated_at=LATER,title="Updated")
+        self.scan(now+1)
+        pending=self.store.pending_idle_attention(REPO,now=now+1,project_events=True)
+        self.assertEqual([x["remote_id"] for x in pending],[102])
+        self.assertEqual(pending[0]["kind"],"project_surface")
+        self.assertEqual(pending[0]["surface_kind"],"pr")
+        self.assertTrue(self.store.claim_idle_attention(pending[0],now=now+1,project_events=True))
+        self.assertEqual(self.store.pending_idle_attention(REPO,now=now+1,project_events=True),[])
+
+    def test_project_awareness_claimed_mentions_do_not_starve_pending_window(self):
+        from datetime import datetime,timezone
+        now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.store.mention_login="kymuco"
+        self.git.comments=[message(1,n,"@kymuco review "+str(n),updated=LATER) for n in range(10,22)]
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(now)
+        seen=set()
+        for _ in range(12):
+            event=self.store.pending_idle_attention(REPO,now=now)[0]
+            self.assertNotIn(event["remote_id"],seen)
+            seen.add(event["remote_id"])
+            self.assertTrue(self.store.claim_idle_attention(event,now=now))
+        self.assertEqual(seen,set(range(10,22)))
+        self.assertEqual(self.store.pending_idle_attention(REPO,now=now),[])
