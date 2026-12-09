@@ -10,6 +10,20 @@ LABELS={"accept":"I accept this integration candidate.",
         "abstain":"I cannot assess this integration candidate."}
 
 
+def looks_like_candidate(repo,body):
+    """Reserve only the ordinary integration-announcement shape for dedicated review."""
+    if not matches(repo,REPO_RE) or type(body) is not str or len(body)>2000:
+        return False
+    prefix=f"https://github.com/{repo}/"
+    tokens=set(body.split())
+    branches={t[len(prefix+"tree/"):] for t in tokens if t.startswith(prefix+"tree/")}
+    commits={t[len(prefix+"commit/"):] for t in tokens if t.startswith(prefix+"commit/")}
+    return (len(branches)==1 and all(matches(b,BRANCH) for b in branches)
+        and len(commits)==3 and all(matches(s,SHA_RE) for s in commits)
+        and any(re.fullmatch(re.escape(prefix)+r"(?:issues|pull)/[1-9][0-9]{0,18}",t)
+                for t in tokens))
+
+
 def candidate_links(grant,review,body):
     """Natural announcement with one branch, candidate SHA and both input SHAs."""
     if type(body) is not str or len(body)>2000:
@@ -41,7 +55,8 @@ def candidate_links(grant,review,body):
 
 def assessment(value):
     if (type(value) is not dict or set(value)!={"verdict","reason"}
-            or value["verdict"] not in LABELS or type(value["reason"]) is not str):
+            or type(value["verdict"]) is not str or value["verdict"] not in LABELS
+            or type(value["reason"]) is not str):
         return None
     reason=value["reason"]
     if (not 1<=len(reason.strip())<=800 or reason!=reason.strip()
