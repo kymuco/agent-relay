@@ -187,6 +187,68 @@ class MixedWorkersTests(TestCase):
         self.assertIn("Do not start work",prompt)
         self.host.natural_collaboration.factory_peer_activity.assert_called_once()
 
+    def proactive_fixture(self):
+        event=self.idle_fixture()
+        event.update(kind="project_surface",object_kind="surface",surface_kind="pr",
+                     state="open",title_excerpt="Shared component")
+        self.config.factory_project_awareness=True
+        self.config.factory_idle_native_response=True
+        self.config.factory_proactive_assistance=True
+        return event
+
+    def test_proactive_opportunity_is_optional_native_comment_not_work(self):
+        event=self.proactive_fixture()
+        claim=Mock(return_value=True)
+        personality=Mock()
+        self.host._gateway_runtime.personality=personality
+        with self.fake_send():
+            self.workers.attend(self.host,event,0,project="native",repo="owner/native",
+                claim=claim,idle=lambda:True,proactive_offer=True)
+        prompt=self.calls[-1][1]
+        self.assertIn("single proactive assistance opportunity",prompt)
+        self.assertIn("at most one ordinary comment",prompt)
+        self.assertIn("numeric surface ID",prompt)
+        self.assertIn("not authorization to execute",prompt)
+        self.assertIn("Do not start work",prompt)
+        claim.assert_called_once()
+        personality.reply.assert_not_called()
+        self.assertEqual(self.workers.chat_states({"native":"owner/native"})[0]["activity"],
+                         "proactive_assistance")
+
+    def test_proactive_offer_rejects_wrong_kind_and_revoked_opt_in(self):
+        event=self.proactive_fixture()
+        claim=Mock(return_value=True)
+        with patch.object(BrowserlessHTTPClient,"send") as send:
+            with self.assertRaises(ValueError):
+                self.workers.attend(self.host,{**event,"kind":"project_discussion","object_kind":"comment"},
+                    0,project="native",repo="owner/native",claim=claim,idle=lambda:True,
+                    proactive_offer=True)
+            self.config.factory_proactive_assistance=False
+            self.assertIsNone(self.workers.attend(self.host,event,0,project="native",repo="owner/native",
+                claim=claim,idle=lambda:True,proactive_offer=True))
+            claim.assert_not_called()
+            send.assert_not_called()
+
+    def test_host_proactive_offer_reserves_before_coordinator_without_work_dispatch(self):
+        event=self.proactive_fixture()
+        store=self.host.natural_collaboration
+        store.pending_idle_attention=Mock(return_value=[event])
+        store.claim_idle_attention=Mock(return_value=True)
+        store.settle_idle_attention=Mock()
+        self.host.api=Mock()
+        self.host._dispatch_native_action=Mock()
+        self.host._gateway_runtime.personality=Mock()
+        with self.fake_send():
+            AgentRelay._factory_idle_attention_once(self.host,0)
+        self.assertEqual(len(self.calls),1)
+        self.assertIs(self.calls[0][0],self.coordinator)
+        self.assertIn("single proactive assistance opportunity",self.calls[0][1])
+        self.assertTrue(store.claim_idle_attention.call_args.kwargs["proactive_offer"])
+        store.settle_idle_attention.assert_called_once_with(event,returned=True)
+        self.host._dispatch_native_action.assert_not_called()
+        self.host.api.call.assert_not_called()
+        self.host._gateway_runtime.personality.reply.assert_not_called()
+
     def test_idle_attention_rejects_busy_lane_stale_generation_and_wrong_repository(self):
         event=self.idle_fixture()
         claim=Mock(return_value=True)
