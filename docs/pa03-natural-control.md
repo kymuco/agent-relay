@@ -597,3 +597,30 @@ comments and retains a per-thread monotonic revision cursor in its context.
 Previously observed new revisions cannot be forgotten merely because their
 objects leave a subsequent bounded scan window. This is not a complete remote
 history or a reliable detector of unobserved deletions.
+
+
+### Factory-07d1 — Owner-bound distributed contribution
+
+Optional `FACTORY_DISTRIBUTED_DEVELOPMENT_ACK=on` (default off) requires
+shared agreement and native chat activity. An already admitted direct owner
+Factory assignment containing exactly one whitespace-delimited canonical
+same-repository GitHub Issue/PR URL selects the local observed contribution.
+Unlinked assignments retain the previous route. A selected but unavailable,
+ambiguous, stale or already claimed agreement blocks the new work; no fallback
+or fabricated owner message. No new permissions derive from peer messages.
+
+Host reserves the exact current assessment against the existing work ID,
+proposal, original request digest, generation and isolated branch in the
+natural SQLite store. The reservation is once per local observed surface,
+including after changed assessments or restart. WorkState persists a marker
+before model dispatch. The existing Coordinator/Developer adapter receives
+only local and peer responsibility context, not expanded authority. Before
+each model dispatch and on return the current observation and opt-in must
+still match. This is bounded observed freshness, not real-time remote state
+or connector sandboxing. Ordinary semantic continuation after interruption
+is deliberately disabled for these bound contributions; assessment-only
+recovery remains available. A crash between stores consumes the claim, and
+manual reconciliation is required. No automatic retry, release, remote
+assignment, new autonomous work admission, or distributed lock is introduced.
+The next step must establish explicit standing owner authorization for
+independent peer-triggered contributions and evidence-linked settlement.
