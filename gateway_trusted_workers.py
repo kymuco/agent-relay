@@ -628,7 +628,8 @@ class TrustedNativeWorkers:
                 return None
             if not live() or not head_matches():
                 return None
-            caps={"cloud_ci":True,"local_presets":[],"artifact_sources":[]}
+            caps={"cloud_ci":getattr(host.config,"work_ci_verify",False) is True,
+                  "local_presets":[],"artifact_sources":[]}
             prompt=developer_prompt(instruction,repo=repo,work_id=wid,branch=branch,
                 previous_sha=base,continuation_base=base,authorized_task=activity["objective"],
                 human_request=activity["objective"],verification_capabilities=caps)
@@ -647,6 +648,7 @@ class TrustedNativeWorkers:
                 developer_summary=report.summary,coordinator_summary=instruction,
                 local_check="Recovered successor: exact remote head and sole parent verified.")
             plan=admit_plan(report.verification,report.commit_sha,caps)
+            result["verification"]=plan
             if plan["route"]=="cloud" and plan["admission"]=="admitted" and live():
                 result["ci"]=observe_ci(repo,branch,report.commit_sha,
                     wait_seconds=host.config.work_ci_wait_seconds,permitted=live)
