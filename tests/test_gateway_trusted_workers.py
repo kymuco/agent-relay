@@ -402,6 +402,10 @@ class MixedWorkersTests(TestCase):
         admitted=h._run_github_work.call_args.kwargs["native_admission"]
         self.assertTrue(admitted.factory)
         self.assertEqual(admitted.request,request)
+        self.config.factory_project_awareness=True
+        h.collaboration=Mock()
+        h.collaboration.factory_context.return_value=dict(agent="ragna",repository="owner/native",
+            peers=["silverwolf"],threads=[],messages=[],received_cursor=0)
         worker=self.workers.background(h,admitted,work_id=1,project="native",repo="owner/native",
             task=request,generation=self.source.generation,branch=self.work.record["branch"],
             delegation="coordinated",human_request=request,permitted=lambda:True)
@@ -411,8 +415,18 @@ class MixedWorkersTests(TestCase):
         self.assertEqual(saved["source"]["request_sha256"],request_digest(request))
         self.assertEqual(saved["binding"]["branch"],self.work.record["branch"])
         self.assertNotIn("factory_activity",self.work.feedback_snapshot(1))
-        with self.fake_send():
-            worker._turn("coordinator",self.coordinator,"test activity",work_id=1)
+        with self.fake_send(),patch("collaboration_natural.factory_peer_awareness",return_value=dict(
+                repository="owner/native",peers=[dict(agent="silverwolf",runtime_status="unknown",
+                    open_surfaces=[dict(number=7,title_excerpt="Peer component")])],
+                authority="none",dispatch_allowed=False)) as awareness:
+            decision=worker._coordinator_turn(work_id=1,project="native",repo="owner/native",
+                task=request,permitted=lambda:True,first=True)
+        self.assertEqual(decision,("delegate","implement feature"))
+        self.assertIn("observed_peer_activity",self.calls[-1][1])
+        self.assertIn("not live Coordinator/Developer state",self.calls[-1][1])
+        self.assertIn("Peer component",self.calls[-1][1])
+        awareness.assert_called_once_with(h,"owner/native")
+        h.collaboration.say.assert_not_called()
         row=self.work.factory_activity_snapshot(1)["lanes"]["coordinator"]
         self.assertEqual(row["phase"],"returned")
         self.assertEqual(row["dispatch"]["user_message_id"],"user")
