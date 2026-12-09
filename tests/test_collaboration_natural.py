@@ -669,3 +669,43 @@ class NaturalTests(unittest.TestCase):
         self.git.comments[1]["body"]="Not accepted"
         self.scan(now+2)
         self.assertIsNone(self.store.agreement_context(REPO,1,"silverwolf",now=now+2))
+
+
+    def test_factory_contribution_is_current_one_shot_and_non_authoritative(self):
+        from datetime import datetime,timezone
+        now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.store.mention_login="kymuco"
+        self.git.comments=[message(1,10,"I can write the tests",user=1,updated=LATER),
+                           message(1,11,"@kymuco Yes, tests for you, implementation for me",updated=LATER)]
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(now)
+        context=self.store.agreement_context(REPO,1,"silverwolf",now=now)
+        proposal=dict(goal="Recovery feature",responsibilities={"ragna":"Tests","silverwolf":"Implementation"},
+                      evidence=[10,11])
+        binding=dict(work_id=1,branch="agentrelay/bot-5/"+"a"*32,
+                     proposal_id="b"*64,request_sha256="c"*64,generation=0)
+        self.assertIsNone(self.store.reserve_factory_contribution(REPO,"issue",1,binding,now=now))
+        self.assertTrue(self.store.record_agreement_assessment(context,proposal,now=now))
+        self.assertIsNone(self.store.reserve_factory_contribution(REPO,"pr",1,binding,now=now))
+        item=self.store.reserve_factory_contribution(REPO,"issue",1,binding,now=now)
+        self.assertIsNotNone(item)
+        self.assertFalse(item["dispatch_allowed"])
+        self.assertEqual(item["authority"],"none")
+        self.assertEqual(item["binding"],binding)
+        self.assertTrue(self.store.factory_contribution_current(item,now=now))
+        restored=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+        restored.mention_login="kymuco"
+        self.assertIsNone(restored.reserve_factory_contribution(REPO,"issue",1,
+            {**binding,"work_id":2},now=now))
+        self.assertTrue(restored.factory_contribution_current(item,now=now))
+        self.assertFalse(restored.factory_contribution_current(item,now=now+901))
+        self.git.comments.append(message(1,12,"Actually wait",updated=LATER))
+        self.scan(now+1)
+        self.assertFalse(restored.factory_contribution_current(item,now=now+1))
+        changed=self.store.agreement_context(REPO,1,"silverwolf",now=now+1)
+        self.assertTrue(self.store.record_agreement_assessment(changed,proposal,now=now+1))
+        self.assertIsNone(restored.reserve_factory_contribution(REPO,"issue",1,binding,now=now+1))

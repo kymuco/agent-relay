@@ -232,7 +232,8 @@ def continuation_base(record,*,continuous=False):
     current=record.get("factory_continuation")
     ready=(continuous and current is not None and current["phase"]=="ready"
            and record.get("status") in ("running","interrupted"))
-    if (not (record.get("status")=="interrupted" or ready) or not activity or not recovery
+    if ("factory_contribution" in record
+            or not (record.get("status")=="interrupted" or ready) or not activity or not recovery
             or recovery["phase"]!="returned" or (current is not None and not ready)
             or record.get("pending_amendments") or record.get("factory_children")
             or not result or result.get("parallel_results")
