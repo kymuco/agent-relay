@@ -230,6 +230,7 @@ class Config:
     factory_idle_native_response: bool = False
     factory_project_awareness: bool = False
     factory_recovery: bool = False
+    factory_continuation: bool = False
     collaboration_natural_dialogue: bool = False
     collaboration_project_initiative: bool = False
     collaboration_dynamic_negotiation: bool = False
@@ -282,9 +283,14 @@ class Config:
         project_awareness=os.getenv('FACTORY_PROJECT_AWARENESS_ACK','off').strip().lower()
         if project_awareness not in ('on','off'):
             raise ValueError('FACTORY_PROJECT_AWARENESS_ACK must be on or off')
+        continuation=os.getenv('FACTORY_CONTINUATION_ACK','off').strip().lower()
+        if continuation not in ('on','off'):
+            raise ValueError('FACTORY_CONTINUATION_ACK must be on or off')
         recovery=os.getenv('FACTORY_RECOVERY_ACK','off').strip().lower()
         if recovery not in ('on','off'):
             raise ValueError('FACTORY_RECOVERY_ACK must be on or off')
+        if continuation=='on' and recovery!='on':
+            raise ValueError('Factory continuation requires recovery')
         idle_response=os.getenv('FACTORY_IDLE_NATIVE_RESPONSE_ACK','off').strip().lower()
         if idle_response not in ('on','off'):
             raise ValueError('FACTORY_IDLE_NATIVE_RESPONSE_ACK must be on or off')
@@ -496,6 +502,7 @@ class Config:
             factory_idle_native_response=idle_response=='on',
             factory_project_awareness=project_awareness=='on',
             factory_recovery=recovery=='on',
+            factory_continuation=continuation=='on',
             collaboration_natural_dialogue=os.getenv('COLLABORATION_NATURAL_DIALOGUE','off').strip().lower()=='on',
             collaboration_project_initiative=os.getenv('COLLABORATION_PROJECT_INITIATIVE','off').strip().lower()=='on',
             collaboration_dynamic_negotiation=os.getenv('COLLABORATION_DYNAMIC_NEGOTIATION','off').strip().lower()=='on',
@@ -803,6 +810,8 @@ class AgentRelay:
                     raise ValueError("Native chat activity requires admitted Factory scope and explicit GitHub login")
             if getattr(config,"factory_idle_native_response",False) and not getattr(config,"factory_idle_attention",False):
                 raise ValueError("Idle native response requires idle attention")
+            if getattr(config,"factory_continuation",False) and not getattr(config,"factory_recovery",False):
+                raise ValueError("Factory continuation requires recovery")
             if getattr(config,"factory_recovery",False):
                 from gateway_trusted_workers import TrustedNativeWorkers
                 workers=getattr(self._gateway_runtime,"native_workers",None)
@@ -3032,7 +3041,11 @@ class AgentRelay:
             return
         self._factory_recovery_next_poll=time.monotonic()+10
         saved=self.work.factory_recovery_snapshot()
-        if saved is None or saved["recovery"] is not None:
+        if saved is None:
+            return
+        continuation=bool(getattr(self.config,"factory_continuation",False)
+                          and saved["continuation_base"])
+        if saved["recovery"] is not None and not continuation:
             return
         from gateway_trusted_workers import TrustedNativeWorkers
         workers=getattr(getattr(self,"_gateway_runtime",None),"native_workers",None)
@@ -3041,7 +3054,10 @@ class AgentRelay:
         generation=self.control.generation()
         def assess():
             try:
-                workers.recover_activity(self,generation)
+                if continuation:
+                    workers.continue_recovered_activity(self,generation)
+                else:
+                    workers.recover_activity(self,generation)
             except Exception as exc:
                 LOG.warning("Factory recovery assessment deferred (%s)",type(exc).__name__)
         self._factory_recovery_thread=threading.Thread(target=assess,
