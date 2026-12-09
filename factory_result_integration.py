@@ -28,7 +28,7 @@ def integration_plan(review,grant,bot_id,generation):
     pair_id=hashlib.sha256(encode(dict(repository_id=grant.repository_id,
         surface_id=a["surface_id"],parents=parents,
         account_id=grant.account_id,peer_account_id=grant.peer_account_id))).hexdigest()
-    branch=f"agentrelay/bot-{bot_id}/integration-{pair_id[:24]}"
+    branch=f"agentrelay/bot-{bot_id}/{pair_id[:32]}"
     if not matches(branch,BRANCH):
         return None
     return dict(repository=grant.repository,repository_id=grant.repository_id,
