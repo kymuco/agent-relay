@@ -811,7 +811,95 @@ class NaturalTests(unittest.TestCase):
         self.assertIsNotNone(notice)
         self.assertIsNone(again.advance_integration(verified,"notification_reserved_unknown",now=now+3))
         self.assertEqual(again.integration_candidates(standing,now=now+3),[])
-        self.git.issues[-1]["body"]=body+" Changed"
-        self.scan(now+4)
-        self.assertFalse(restored.result_review_current(evidence,now=now+4))
-        self.assertFalse(again.integration_current(notice,now=now+4))
+        from factory_collective_decisions import ballot_body,decision,assessment,parse_ballot
+        # A second Host has its own result reservation and compatibility review.
+        peer_grant=replace(standing,agent="silverwolf",account_id=2,peer="ragna",
+                           peer_account_id=1,github_login="wolf")
+        peer_store=NaturalStore(Path(self.tmp.name)/"peer.sqlite","silverwolf",ACCOUNTS,[REPO,OTHER])
+        peer_store.mention_login="wolf"
+        def peer_request(path):
+            if path=="/user":
+                return {"id":2,"login":"wolf"},""
+            return self.git.request(path)
+        peer_reader=NaturalReader(peer_store,peer_request)
+        local_announcement=issue(5)
+        local_announcement.update(user={"id":1},body=f"Tests ready.\n{url}\nhttps://github.com/{REPO}/tree/{left}\nhttps://github.com/{REPO}/commit/{sha_left}",updated_at=LATER)
+        self.git.issues.append(local_announcement)
+        peer_reader.scan(REPO,now=now+4)
+        peer_context=peer_store.agreement_context(REPO,1,"ragna",now=now+4)
+        self.assertTrue(peer_store.record_agreement_assessment(peer_context,
+            dict(goal="Recovery",responsibilities={"ragna":"Tests","silverwolf":"Code"},
+                evidence=[10,11]),now=now+4))
+        peer_reservation=peer_store.reserve_factory_contribution(REPO,"issue",1,
+            dict(binding,branch=right),now=now+4)
+        self.assertIsNotNone(peer_reservation)
+        self.assertIsNotNone(peer_store.reserve_result_publication(peer_reservation,
+            verified_result(REPO,right,sha_right,ci(sha_right)),peer_grant.digest,now=now+4))
+        peer_pair,=peer_store.result_candidates(REPO,"ragna",99,peer_grant.digest,now=now+4)
+        peer_review=peer_store.reserve_result_review(peer_pair,ci(sha_right),ci(sha_left),now=now+4)
+        self.assertTrue(peer_store.settle_result_review(peer_review,"Independent peer review"))
+        handoff=issue(6)
+        handoff.update(user={"id":1},body="\n".join(["Integration candidate for review.",url,
+            f"https://github.com/{REPO}/tree/{notice['plan']['branch']}",
+            *[f"https://github.com/{REPO}/commit/{s}" for s in (sha,sha_left,sha_right)]]),
+            updated_at=LATER)
+        self.git.issues.append(handoff)
+        self.scan(now+5)
+        peer_reader.scan(REPO,now=now+5)
+        local_context,=again.collective_candidates(standing,now=now+5)
+        remote_context,=peer_store.collective_candidates(peer_grant,now=now+5)
+        self.assertEqual(local_context["candidate"],remote_context["candidate"])
+        self.assertTrue(again.collective_thread(REPO,6,(standing,),now=now+5))
+        self.assertFalse(again.collective_thread(REPO,3,(standing,),now=now+5))
+        value=dict(verdict="accept",reason="Tests and implementation preserved.")
+        other_value=dict(verdict="accept",reason="Both changes verified.")
+        self.assertIsNone(assessment(dict(verdict=[],reason="wrong")))
+        self.assertIsNone(parse_ballot(REPO,sha,ballot_body(REPO,sha_left,value)))
+        self.assertEqual(decision(1,2,{1:value},value),"awaiting_votes")
+        self.assertEqual(decision(1,2,{1:value,2:dict(verdict="revise",reason="Missing test")},value),
+                         "changes_requested")
+        self.assertEqual(decision(1,2,{1:value,2:other_value},None),"awaiting_votes")
+        own=again.reserve_collective_assessment(standing,local_context,merged,ci(sha),0,now=now+5)
+        remote=peer_store.reserve_collective_assessment(peer_grant,remote_context,merged,ci(sha),0,now=now+5)
+        self.assertIsNotNone(own)
+        self.assertIsNotNone(remote)
+        self.assertIsNone(again.reserve_collective_assessment(standing,local_context,merged,ci(sha),0,now=now+5))
+        own=again.advance_collective(standing,local_context,own,"assessed",now=now+5,value=value)
+        remote=peer_store.advance_collective(peer_grant,remote_context,remote,"assessed",now=now+5,value=other_value)
+        own=again.advance_collective(standing,local_context,own,"publication_reserved_unknown",now=now+5)
+        remote=peer_store.advance_collective(peer_grant,remote_context,remote,"publication_reserved_unknown",now=now+5)
+        self.assertIsNotNone(own)
+        self.assertIsNotNone(remote)
+        self.git.comments.append(message(6,20,ballot_body(REPO,sha,value),user=1,updated=LATER))
+        self.git.issues[-1]["updated_at"]="2026-12-04T00:01:06Z"
+        self.scan(now+6)
+        local_context,=again.collective_candidates(standing,now=now+6)
+        observation=again.observe_collective_decision(standing,local_context,own,merged,ci(sha),now=now+6)
+        self.assertEqual(observation["status"],"awaiting_votes")
+        own=again.collective_record(standing,local_context)
+        self.git.comments.append(message(6,21,ballot_body(REPO,sha,other_value),user=2,updated=LATER))
+        self.git.issues[-1]["updated_at"]="2026-12-04T00:01:07Z"
+        self.scan(now+7)
+        peer_reader.scan(REPO,now=now+7)
+        local_context,=again.collective_candidates(standing,now=now+7)
+        remote_context,=peer_store.collective_candidates(peer_grant,now=now+7)
+        for store,g,c,r in ((again,standing,local_context,own),
+                            (peer_store,peer_grant,remote_context,remote)):
+            observation=store.observe_collective_decision(g,c,r,merged,ci(sha),now=now+7)
+            self.assertEqual(observation["status"],"accepted_observed")
+            self.assertFalse(observation["merge_allowed"])
+            self.assertFalse(store.collective_history(REPO)[0]["current"])
+        # Editing a ballot invalidates consensus even at a later timestamp.
+        self.git.comments[-1].update(body=ballot_body(REPO,sha,
+            dict(verdict="revise",reason="Changed my assessment.")),updated_at="2026-12-04T00:01:08Z")
+        self.scan(now+8)
+        local_context,=again.collective_candidates(standing,now=now+8)
+        own=again.collective_record(standing,local_context)
+        self.assertTrue(local_context["discussion_blocked"])
+        self.assertEqual(again.observe_collective_decision(standing,local_context,own,merged,ci(sha),
+            now=now+8)["status"],"discussion_unresolved")
+        announcement["body"]=body+" Changed"
+        self.scan(now+9)
+        self.assertFalse(restored.result_review_current(evidence,now=now+9))
+        self.assertFalse(again.integration_current(notice,now=now+9))
+        self.assertEqual(again.collective_candidates(standing,now=now+9),[])
