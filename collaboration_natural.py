@@ -872,6 +872,40 @@ class NaturalStore:
                 break
         return result
 
+    def collective_thread(self,repo,number,grants,*,now):
+        """Keep generic idle replies out of a configured candidate discussion.
+
+        This routing hint alone never admits a ballot or a work task.
+        """
+        from factory_collective_decisions import looks_like_candidate
+        repo=self.allowed(repo)
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            identity=db.execute("SELECT remote_id FROM natural_repos WHERE repo=?",(repo,)).fetchone()
+            scan=db.execute("SELECT status,last_success FROM natural_scans WHERE repo=?",(repo,)).fetchone()
+            if (identity is None or scan is None or scan[0] not in ("partial","observed_window")
+                    or type(scan[1]) is not int or not 0<=now-scan[1]<=900):
+                return False
+            row=db.execute("""SELECT o.author_id,r.body FROM natural_scan_members m
+                JOIN natural_objects o ON o.repo=m.repo AND o.kind=m.kind AND o.remote_id=m.remote_id
+                JOIN natural_revisions r ON r.repo=m.repo AND r.kind=m.kind
+                    AND r.remote_id=m.remote_id AND r.revision=m.revision
+                WHERE m.repo=? AND m.observed_at=? AND o.kind='surface' AND o.surface_kind='issue'
+                    AND o.number=? AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
+                        WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+                    AND 1=(SELECT count(*) FROM natural_revisions x WHERE x.repo=o.repo AND x.kind=o.kind
+                        AND x.remote_id=o.remote_id AND x.updated_at=r.updated_at)""",
+                (repo,scan[1],number)).fetchone()
+            if row is None:
+                return False
+            author,raw=row
+            surface=decode(raw)
+            return bool(surface["state"]=="open" and looks_like_candidate(repo,surface.get("text"))
+                and any(g.repository.casefold()==repo and g.repository_id==identity[0]
+                    and g.agent==self.agent and self.accounts.get(g.agent)==g.account_id
+                    and self.accounts.get(g.peer)==g.peer_account_id
+                    and author==min(g.account_id,g.peer_account_id) for g in grants))
+
     def collective_candidates(self,grant,*,now):
         with closing(self.connect()) as db:
             db.execute("BEGIN")
