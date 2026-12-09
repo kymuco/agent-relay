@@ -632,6 +632,64 @@ class MixedWorkersTests(TestCase):
             factory_contribution_current=Mock(return_value=True))
         return grant,reservations
 
+    def test_project_initiative_has_two_coordinator_turns_and_no_write_replay(self):
+        import json
+        h=self.host
+        grant,_=self.autonomous_fixture()
+        self.config.factory_project_ownership=True
+        self.config.factory_project_initiatives=True
+        self.config.factory_proactive_assistance=True
+        self.config.factory_idle_native_response=True
+        natural=h.natural_collaboration
+        head=("refs/heads/main","a"*40)
+        last=dict(agenda=dict(summary="Gap",priorities=[dict(category="verification",
+            objective="Recovery coverage",reason="Gap",evidence=["default_head"],
+            next_check="Inspect tests")]),observed_at=100)
+        records=[]
+        natural.project_agenda_record=Mock(return_value=dict(phase="reported",
+            grant_sha256=grant.digest,last_agenda=last))
+        natural.initiative_record=Mock(side_effect=lambda g:records[-1] if records else None)
+        natural.observe_initiative=Mock(return_value=None)
+        def reserve(g,base,generation,*,now):
+            self.assertEqual((g,base,generation),(grant,head,0))
+            item=dict(phase="planning_reserved_unknown",reserved_at=now,head=list(head),
+                generation=generation,agenda=last)
+            records.append(item)
+            return item
+        def advance(g,item,phase,*,now,value=None):
+            self.assertEqual(records[-1],item)
+            result=dict(item,phase=phase)
+            if phase=="drafted":
+                result.update(title=value["title"],body="Exact public body")
+            records.append(result)
+            return result
+        natural.reserve_initiative=Mock(side_effect=reserve)
+        natural.advance_initiative=Mock(side_effect=advance)
+        natural.initiative_current=Mock(side_effect=lambda g,item,**kw:records[-1]==item)
+        draft=dict(decision="propose",priority_index=0,title="Recovery coverage",
+            objective="Inspect a recovery gap",criteria=["Reproduce defect"])
+        def send(lane,prompt,client,params,*,live,state):
+            self.assertTrue(live())
+            self.assertEqual(lane,"coordinator")
+            self.assertIs(client,self.coordinator)
+            self.calls.append((client,prompt))
+            return SimpleNamespace(text=json.dumps(draft) if len(self.calls)==1 else "Created")
+        with patch("gateway_trusted_workers.time",return_value=100), \
+                patch.object(self.workers,"_send_locked",side_effect=send), \
+                patch("github_work.remote_default_base",return_value=head):
+            self.assertTrue(self.workers.try_project_initiative(h,0))
+            self.assertEqual(records[-1]["phase"],"publication_reserved_unknown")
+            self.assertEqual(len(self.calls),2)
+            self.assertIn("No publication",self.calls[0][1])
+            self.assertIn("Exact public body",self.calls[1][1])
+            self.assertFalse(self.workers.try_project_initiative(h,0))
+            self.assertEqual(len(self.calls),2)
+            natural.observe_initiative.assert_called_once()
+            self.config.factory_project_initiatives=False
+            self.assertFalse(self.workers.try_project_initiative(h,0))
+        self.assertFalse(h._native_worker_lock.locked())
+        self.assertEqual(self.work.admission_snapshot()["status"],"idle")
+
     def test_project_ownership_reviews_without_event_and_never_dispatches(self):
         import json
         h=self.host
