@@ -711,6 +711,46 @@ class MixedWorkersTests(TestCase):
         with self.assertRaises(ValueError):
             parse_grants('[{"project":"native","project":"other"}]')
 
+    def test_result_review_rechecks_heads_ci_and_uses_coordinator_only(self):
+        h=self.host
+        grant,_=self.autonomous_fixture()
+        self.config.factory_result_exchange=True
+        self.config.work_ci_verify=True
+        local=dict(branch="agentrelay/bot-5/"+"a"*32,commit_sha="c"*40)
+        peer=dict(branch="agentrelay/bot-6/"+"b"*32,commit_sha="d"*40,number=4)
+        pair=dict(local=dict(result=local,reservation=dict(assessment=dict(
+            goal="Recovery",responsibilities={"ragna":"Tests","silverwolf":"Code"}))),
+            peer_claim=peer)
+        evidence=dict(local=local,peer=peer)
+        natural=h.natural_collaboration
+        natural.result_candidates=Mock(return_value=[pair])
+        natural.reserve_result_review=Mock(return_value=evidence)
+        natural.result_review_current=Mock(return_value=True)
+        natural.settle_result_review=Mock(return_value=True)
+        def ci(repo,branch,sha,**kw):
+            self.assertTrue(kw["permitted"]())
+            return dict(commit_sha=sha,status="passed",run_count=1,run_ids=[42],
+                observed_at="2026-12-04T00:01:00+00:00")
+        h._run_github_work=Mock()
+        with patch("github_work.verify_remote_branch",return_value=False),patch("github_ci.observe_ci") as check:
+            self.assertFalse(self.workers.try_review_contribution_results(h,0))
+            check.assert_not_called()
+        natural.reserve_result_review.assert_not_called()
+        with self.fake_send(),patch("github_work.verify_remote_branch",return_value=True) as heads, \
+                patch("github_ci.observe_ci",side_effect=ci) as checks:
+            self.assertTrue(self.workers.try_review_contribution_results(h,0))
+        self.assertEqual(heads.call_count,6)
+        self.assertEqual(checks.call_count,2)
+        self.assertEqual(len(self.calls),1)
+        self.assertIs(self.calls[0][0],self.coordinator)
+        self.assertIn("No writes",self.calls[0][1])
+        self.assertIn(local["commit_sha"],self.calls[0][1])
+        self.assertIn(peer["commit_sha"],self.calls[0][1])
+        natural.settle_result_review.assert_called_once()
+        h._run_github_work.assert_not_called()
+        h._gateway_runtime.personality.reply.assert_not_called()
+        self.assertFalse(h._native_worker_lock.locked())
+
     def recovery_fixture(self):
         from dataclasses import asdict
         from action_policy import request_digest
