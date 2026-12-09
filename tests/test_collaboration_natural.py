@@ -502,3 +502,59 @@ class NaturalTests(unittest.TestCase):
         self.assertFalse(event["dispatch_allowed"])
         self.store.review_repositories=frozenset()
         self.assertFalse(self.store.claim_idle_attention(event,now=now,project_events=True))
+
+
+    def test_peer_activity_distinguishes_authorship_from_runtime_state(self):
+        from datetime import datetime,timezone
+        now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.store.mention_login="kymuco"
+        self.git.issues.append(dict(issue(3),user={"id":1}))
+        self.git.comments=[message(3,10,"I can review this",updated=LATER),
+                           message(1,11,"Own comment",user=1,updated=LATER),
+                           message(1,12,"Unmapped",user=3,updated=LATER)]
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(now)
+        view=self.store.factory_peer_activity(REPO,now=now)
+        peer,=view["peers"]
+        self.assertEqual(peer["agent"],"silverwolf")
+        self.assertEqual(peer["runtime_status"],"unknown")
+        self.assertEqual({x["number"] for x in peer["open_surfaces"]},{1,2})
+        self.assertEqual([x["number"] for x in peer["recent_contributions"]],[3])
+        self.assertEqual(view["authority"],"none")
+        self.assertFalse(view["dispatch_allowed"])
+        # A new scan omits surface 2; do not silently reuse historical state.
+        self.git.issues=[x for x in self.git.issues if x["number"]!=2]
+        self.scan(now+1)
+        peer,=self.store.factory_peer_activity(REPO,now=now+1)["peers"]
+        self.assertEqual([x["number"] for x in peer["open_surfaces"]],[1])
+        self.assertEqual(peer["runtime_status"],"unknown")
+        stale=self.store.factory_peer_activity(REPO,now=now+1000)
+        self.assertEqual(stale["scan_status"],"unavailable")
+        self.assertFalse(stale["peers"][0]["open_surfaces"])
+        self.store.failure(REPO,now+2)
+        self.assertFalse(self.store.factory_peer_activity(REPO,now=now+2)["peers"][0]["recent_contributions"])
+
+    def test_peer_activity_excludes_ambiguous_and_regressed_versions(self):
+        from datetime import datetime,timezone
+        now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.store.mention_login="kymuco"
+        old=deepcopy(self.git.issues[0])
+        self.git.issues[0].update(title="Current",updated_at=LATER)
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(now)
+        self.git.issues[0]["title"]="Conflict"
+        self.scan(now+1)
+        peer,=self.store.factory_peer_activity(REPO,now=now+1)["peers"]
+        self.assertNotIn(1,[x["number"] for x in peer["open_surfaces"]])
+        self.git.issues[0]=old
+        self.scan(now+2)
+        peer,=self.store.factory_peer_activity(REPO,now=now+2)["peers"]
+        self.assertNotIn(1,[x["number"] for x in peer["open_surfaces"]])
