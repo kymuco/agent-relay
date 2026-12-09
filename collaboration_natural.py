@@ -182,6 +182,11 @@ class NaturalStore:
             db.execute("""CREATE TABLE IF NOT EXISTS natural_scans (
                 repo TEXT PRIMARY KEY,attempted_at INTEGER NOT NULL,last_success INTEGER,
                 status TEXT NOT NULL,detail BLOB)""")
+            # Latest successful scan membership is distinct from immutable
+            # revision history. Omitted objects are not inferred closed/deleted.
+            db.execute("""CREATE TABLE IF NOT EXISTS natural_scan_members (
+                repo TEXT,kind TEXT,remote_id INTEGER,revision TEXT,observed_at INTEGER,
+                PRIMARY KEY(repo,kind,remote_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS factory_idle_attention (
                 repo TEXT,repository_id INTEGER,kind TEXT,remote_id INTEGER,revision TEXT,
                 claimed_at INTEGER,state TEXT NOT NULL,
@@ -209,6 +214,7 @@ class NaturalStore:
             db.execute("INSERT OR IGNORE INTO natural_repos VALUES (?,?)",(repo,repo_id))
             require(db.execute("SELECT remote_id FROM natural_repos WHERE repo=?",(repo,)).fetchone()==(repo_id,),
                     "natural_repository_changed")
+            db.execute("DELETE FROM natural_scan_members WHERE repo=?",(repo,))
             added=0
             for row in rows:
                 key=(repo,row["object_kind"],row["remote_id"])
@@ -223,6 +229,8 @@ class NaturalStore:
                         "natural_surface_identity_changed")
                 raw=encode(row)
                 revision=hashlib.sha256(raw).hexdigest()
+                db.execute("INSERT INTO natural_scan_members VALUES (?,?,?,?,?)",
+                           (*key,revision,now))
                 added+=db.execute("INSERT OR IGNORE INTO natural_revisions VALUES (?,?,?,?,?,?,?)",
                                   (*key,revision,row["updated_at"],now,raw)).rowcount
             require(db.execute("SELECT count(*) FROM natural_revisions WHERE repo=?",(repo,)).fetchone()[0]
@@ -286,6 +294,78 @@ class NaturalStore:
                     scan_status=scan[0] if scan else "not_observed",last_success=scan[1] if scan else None,
                     context_limited=len(rows)>limit or any(x["body_state"]=="context_budget" for x in observations),
                     history_complete=False,authority="none")
+
+    def factory_peer_activity(self,repo,*,now,limit=6):
+        """Peer-authored observed artifacts, not a remote worker-state monitor."""
+        repo=self.allowed(repo)
+        require(type(now) is int and type(limit) is int and 1<=limit<=8,
+                "natural_peer_activity_limit")
+        peers={v:k for k,v in self.accounts.items() if k!=self.agent}
+        view=dict(repository=repo,repository_id=None,scan_status="unavailable",
+            last_success=None,peers=[dict(agent=name,account_id=aid,
+                open_surfaces=[],recent_contributions=[],context_limited=False,
+                runtime_status="unknown") for aid,name in sorted(peers.items())],
+            authority="none",dispatch_allowed=False,history_complete=False)
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            scan=db.execute("SELECT status,last_success,detail FROM natural_scans WHERE repo=?",
+                            (repo,)).fetchone()
+            identity=db.execute("SELECT remote_id FROM natural_repos WHERE repo=?",(repo,)).fetchone()
+            if (not scan or not identity or scan[0] not in ("partial","observed_window")
+                    or type(scan[1]) is not int or not 0<=now-scan[1]<=900
+                    or not scan[2] or not self.mention_login
+                    or decode(scan[2]).get("mention_login")!=self.mention_login):
+                return view
+            view.update(repository_id=identity[0],last_success=scan[1],scan_status=scan[0])
+            # A database created before this feature has no membership rows
+            # until a new successful scan. Never substitute cached artifacts.
+            if not db.execute("SELECT 1 FROM natural_scan_members WHERE repo=? AND observed_at=? LIMIT 1",
+                              (repo,scan[1])).fetchone():
+                view["scan_status"]="membership_unavailable"
+                return view
+            reviews=repo in self.review_repositories and bool(decode(scan[2]).get("review_observed"))
+            for peer in view["peers"]:
+                rows=db.execute("""SELECT o.kind,o.remote_id,o.number,o.surface_kind,
+                            r.updated_at,r.body
+                    FROM natural_scan_members m JOIN natural_objects o
+                    ON o.repo=m.repo AND o.kind=m.kind AND o.remote_id=m.remote_id
+                    JOIN natural_revisions r ON r.repo=m.repo AND r.kind=m.kind
+                        AND r.remote_id=m.remote_id AND r.revision=m.revision
+                    WHERE m.repo=? AND m.observed_at=? AND o.author_id=?
+                        AND (o.kind IN ('surface','comment') OR (? AND o.kind='review_comment'))
+                        AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
+                            WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+                        AND 1=(SELECT count(*) FROM natural_revisions x
+                            WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id
+                                AND x.updated_at=r.updated_at)
+                    ORDER BY r.updated_at DESC,o.kind,o.remote_id DESC""",
+                    (repo,scan[1],peer["account_id"],reviews)).fetchall()
+                surfaces,contributions=[],[]
+                for kind,rid,number,skind,updated,raw in rows:
+                    row=decode(raw)
+                    item=dict(number=number,remote_id=rid,surface_kind=skind,
+                              object_kind=kind,updated_at=updated)
+                    if kind=="surface":
+                        if row["state"]=="open":
+                            surfaces.append(dict(**item,title_excerpt=row["title"][:160],
+                                attribution="original_author",state="open"))
+                        continue
+                    if row.get("body_state")!="natural" or not row.get("text","").strip():
+                        continue
+                    # Fresh authored comments only; an old or edited comment
+                    # is not proof of ongoing activity by that author.
+                    stamp=int(datetime.strptime(updated,"%Y-%m-%dT%H:%M:%SZ")
+                              .replace(tzinfo=timezone.utc).timestamp())
+                    if not 0<=now-stamp<=900:
+                        continue
+                    item.update(text_excerpt=row["text"][:512],attribution="original_author")
+                    if kind=="review_comment":
+                        item.update(path=row["path"],commit_sha=row["commit_sha"],line=row["line"])
+                    contributions.append(item)
+                peer["open_surfaces"]=surfaces[:limit]
+                peer["recent_contributions"]=contributions[:limit]
+                peer["context_limited"]=len(surfaces)>limit or len(contributions)>limit
+        return view
 
     def factory_surfaces(self,repo,*,limit=8):
         """Recent observed surface metadata, never a publication route or grant."""
@@ -620,6 +700,21 @@ def factory_awareness(host,repository,*,include_mentions=True):
         # An optional observation failure cannot block existing factory work.
         return dict(repository=repository,scan_status="unavailable",surfaces=[],
                     history_complete=False,authority="none",publication_allowed=False)
+
+
+def factory_peer_awareness(host,repository,*,now=None):
+    """Optional same-repository facts; no new action, mailbox or authority."""
+    from time import time
+    if not getattr(host.config,"factory_project_awareness",False):
+        return None
+    store=getattr(host,"natural_collaboration",None)
+    if store is None or repository.casefold() not in store.repositories:
+        return None
+    try:
+        return store.factory_peer_activity(repository,now=int(time()) if now is None else now)
+    except (OSError,sqlite3.Error,ProtocolError,ValueError,AttributeError):
+        return dict(repository=repository,scan_status="unavailable",peers=[],
+                    authority="none",dispatch_allowed=False,history_complete=False)
 
 
 def factory_attention(host,repository,*,now=None):
