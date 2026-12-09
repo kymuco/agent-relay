@@ -548,3 +548,25 @@ Models are prompted to consider overlap, not enforce mutual exclusion or
 treat observations as permissions. Personality remains independent. This
 first collective slice does not broadcast private goals or actual worker
 state, guarantee conflict prevention, or authorize peer assistance.
+
+
+### Factory-07b — Proactive assistance on newly observed peer surfaces
+
+Explicit `FACTORY_PROACTIVE_ASSISTANCE_ACK=on` requires Project Awareness
+and Idle Native Response. A newly observed open peer-authored Issue or PR
+may lead the existing idle Coordinator to inspect its context through the
+native GitHub connector and, only if useful, offer a specific contribution
+in one ordinary comment. The same attention claim must reserve the exact
+current scan member and first surface revision; earlier claimed surface
+events prevent a proactive publication-capable turn. Uncertain turns are
+not replayed. General comments and inline review events remain read-only;
+direct addresses retain their existing separate response policy. No periodic
+offer on every discussion reply, no Host GitHub writer or fake owner message.
+Coordinator is instructed to verify exact numeric repository/surface/author
+identity, open state, existing discussion and overlapping offers before
+publication, and to ignore irrelevant events. Native connector constraints
+are prompt boundaries, not an ACL; Host does not independently confirm a
+comment was actually created. An offer or reply does not grant execution,
+task acceptance, code changes, assignment or delegation. Personality remains
+independent. This is one bounded opportunity per eligible surface, not
+automatic matchmaking or a collaboration agreement.
