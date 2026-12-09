@@ -854,6 +854,83 @@ class MixedWorkersTests(TestCase):
         self.assertFalse(h._native_worker_lock.locked())
         self.assertEqual(self.work.admission_snapshot()["status"],"idle")
 
+    def test_collective_repair_dispatch_once_then_read_only_ci_and_handoff(self):
+        import json
+        from factory_collective_revision import revision_plan
+        h=self.host
+        grant,_=self.autonomous_fixture()
+        self.config.factory_result_exchange=True
+        self.config.factory_result_integration=True
+        self.config.factory_collective_decisions=True
+        self.config.factory_collective_revision=True
+        self.config.work_ci_verify=True
+        old_sha,new_sha="e"*40,"9"*40
+        old_identity=dict(sha=old_sha,tree="f"*40,parents=["c"*40,"d"*40])
+        new_identity=dict(sha=new_sha,tree="8"*40,parents=[old_sha])
+        old=dict(branch="agentrelay/bot-5/"+"e"*32,commit_sha=old_sha,
+            parents=old_identity["parents"],number=7,remote_id=107,author_account_id=1)
+        review=dict(local=dict(branch="agentrelay/bot-5/"+"a"*32,commit_sha="c"*40),
+            peer=dict(branch="agentrelay/bot-6/"+"b"*32,commit_sha="d"*40),
+            pair=dict(local=dict(reservation=dict(assessment=dict(number=3),kind="issue"))))
+        basis=dict(candidate=old,ballots={"1":dict(assessment=dict(verdict="accept",reason="OK")),
+            "2":dict(assessment=dict(verdict="revise",reason="Missing regression test"))})
+        context=dict(review=review,candidate=old)
+        plan=revision_plan(grant,context,basis,5,0)
+        self.assertIsNotNone(plan)
+        natural=h.natural_collaboration
+        records=[]
+        def candidates(*args,**kw):
+            if records and records[-1]["phase"] not in ("submitted","verified"):
+                return []
+            return [dict(context=context,basis=basis,record=dict(generation=0,identity=old_identity),
+                         repair=records[-1] if records else None)]
+        def reserve(*args,**kw):
+            self.assertFalse(records)
+            item=dict(plan=plan,basis=basis,review=review,phase="reserved_unknown")
+            records.append(item)
+            return item
+        def advance(g,item,phase,*,now,**kw):
+            self.assertEqual(records[-1],item)
+            result=dict(item,phase=phase,**kw)
+            records.append(result)
+            return result
+        natural.revision_candidates=Mock(side_effect=candidates)
+        natural.reserve_repair=Mock(side_effect=reserve)
+        natural.repair_current=Mock(side_effect=lambda g,item,**kw:records[-1]==item)
+        natural.advance_repair=Mock(side_effect=advance)
+        ready=False
+        def ci(repo,branch,commit,**kw):
+            return dict(commit_sha=commit,status="pending" if commit==new_sha and not ready else "passed",
+                run_count=1,run_ids=[42],observed_at="2026-12-04T00:01:00+00:00")
+        def send(lane,prompt,client,params,*,live,state):
+            self.assertTrue(live())
+            self.calls.append((client,prompt))
+            if lane=="developer":
+                self.assertIn("Missing regression test",prompt)
+                return SimpleNamespace(text=json.dumps(dict(status="ready",repository=grant.repository,
+                    branch=plan["branch"],commit_sha=new_sha,summary="Corrected")))
+            return SimpleNamespace(text="Announced")
+        with patch.object(self.workers,"_send_locked",side_effect=send), \
+                patch("github_work.verify_remote_branch",return_value=True), \
+                patch("github_work.remote_branch_absent",return_value=True), \
+                patch("feedback_loop.read_commit_identity",
+                      side_effect=lambda repo,sha,**kw:old_identity if sha==old_sha else new_identity), \
+                patch("github_ci.observe_ci",side_effect=ci):
+            self.workers.try_collective_repair(h,0)
+            self.assertEqual(records[-1]["phase"],"submitted")
+            self.assertEqual(len(self.calls),1)
+            self.assertIs(self.calls[0][0],self.developer)
+            ready=True
+            self.assertTrue(self.workers.try_collective_repair(h,0))
+            self.assertEqual(records[-1]["phase"],"notification_reserved_unknown")
+            self.assertEqual(len(self.calls),2)
+            self.assertIs(self.calls[1][0],self.coordinator)
+            self.assertIn(new_sha,self.calls[1][1])
+            self.assertIn(old_sha,self.calls[1][1])
+            self.assertFalse(self.workers.try_collective_repair(h,0))
+            self.assertEqual(len(self.calls),2)
+        self.assertFalse(h._native_worker_lock.locked())
+
     def test_collective_decision_uses_two_coordinator_turns_and_never_replays_ballot(self):
         import json
         h=self.host

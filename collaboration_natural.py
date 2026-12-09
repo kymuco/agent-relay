@@ -205,6 +205,12 @@ class NaturalStore:
             db.execute("""CREATE TABLE IF NOT EXISTS factory_collective_decisions (
                 repo TEXT,repository_id INTEGER,surface_id INTEGER,body BLOB NOT NULL,
                 PRIMARY KEY(repo,repository_id,surface_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS factory_collective_repairs (
+                repo TEXT,repository_id INTEGER,surface_id INTEGER,body BLOB NOT NULL,
+                PRIMARY KEY(repo,repository_id,surface_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS factory_revised_decisions (
+                repo TEXT,repository_id INTEGER,surface_id INTEGER,body BLOB NOT NULL,
+                PRIMARY KEY(repo,repository_id,surface_id))""")
             db.execute("""CREATE TABLE IF NOT EXISTS factory_result_reviews (
                 repo TEXT,repository_id INTEGER,surface_id INTEGER,pair_sha256 TEXT,
                 body BLOB NOT NULL,PRIMARY KEY(repo,repository_id,surface_id))""")
@@ -775,7 +781,7 @@ class NaturalStore:
                 (encode(next_item),repo,p["repository_id"],p["surface_id"]))
             return next_item
 
-    def _collective_candidates(self,db,grant,now):
+    def _initial_collective_candidates(self,db,grant,now):
         from factory_collective_decisions import candidate_links,parse_ballot
         repo=self.allowed(grant.repository)
         rows=db.execute("""SELECT body FROM factory_result_reviews
@@ -834,43 +840,196 @@ class NaturalStore:
                         or integration["identity"]["sha"]!=candidate["commit_sha"]
                         or integration["identity"]["parents"]!=candidate["parents"]):
                     continue
-            # All previously observed comments on this announcement must still
-            # be present and current. Missing or ambiguous rows are not assent.
-            all_ids=db.execute("""SELECT remote_id FROM natural_objects
-                WHERE repo=? AND kind='comment' AND number=?""",(repo,candidate["number"])).fetchall()
-            current=db.execute("""SELECT o.remote_id,o.author_id,r.revision,r.body
-                FROM natural_scan_members m JOIN natural_objects o ON o.repo=m.repo
-                    AND o.kind=m.kind AND o.remote_id=m.remote_id
-                JOIN natural_revisions r ON r.repo=m.repo AND r.kind=m.kind
-                    AND r.remote_id=m.remote_id AND r.revision=m.revision
-                WHERE m.repo=? AND m.observed_at=(SELECT last_success FROM natural_scans WHERE repo=?)
-                AND o.kind='comment' AND o.number=?
-                AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
-                    WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
-                AND 1=(SELECT count(*) FROM natural_revisions x WHERE x.repo=o.repo
-                    AND x.kind=o.kind AND x.remote_id=o.remote_id AND x.updated_at=r.updated_at)
-                ORDER BY o.remote_id""",(repo,repo,candidate["number"])).fetchall()
-            ballots={}
-            objections=False
-            blocked=len(all_ids)!=len(current) or len(current)>12
-            for rid,aid,revision,body in current[:12]:
-                row=decode(body)
-                value=parse_ballot(repo,candidate["commit_sha"],row.get("text"))
-                versions=db.execute("""SELECT body FROM natural_revisions
-                    WHERE repo=? AND kind='comment' AND remote_id=?""",(repo,rid)).fetchall()
-                if (aid not in (grant.account_id,grant.peer_account_id) or aid in ballots
-                        or value is None or row["body_state"]!="natural"
-                        or any(decode(v[0]).get("body_sha256")!=row["body_sha256"] for v in versions)):
-                    blocked=True
-                    continue
-                ballots[aid]=dict(assessment=value,remote_id=rid,revision=revision)
-                objections=objections or value["verdict"]=="revise"
-            result.append(dict(review=review,candidate=candidate,
-                ballots={str(k):v for k,v in ballots.items()},discussion_blocked=blocked,
-                objections=objections,authority="none",history_complete=False))
+            result.append(self._collective_discussion(db,grant,review,candidate))
             if len(result)==4:
                 break
         return result
+
+    def _collective_discussion(self,db,grant,review,candidate):
+        from factory_collective_decisions import parse_ballot
+        repo=self.allowed(grant.repository)
+        all_ids=db.execute("""SELECT remote_id FROM natural_objects
+            WHERE repo=? AND kind='comment' AND number=?""",(repo,candidate["number"])).fetchall()
+        current=db.execute("""SELECT o.remote_id,o.author_id,r.revision,r.body
+            FROM natural_scan_members m JOIN natural_objects o ON o.repo=m.repo
+                AND o.kind=m.kind AND o.remote_id=m.remote_id
+            JOIN natural_revisions r ON r.repo=m.repo AND r.kind=m.kind
+                AND r.remote_id=m.remote_id AND r.revision=m.revision
+            WHERE m.repo=? AND m.observed_at=(SELECT last_success FROM natural_scans WHERE repo=?)
+            AND o.kind='comment' AND o.number=?
+            AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
+                WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+            AND 1=(SELECT count(*) FROM natural_revisions x WHERE x.repo=o.repo
+                AND x.kind=o.kind AND x.remote_id=o.remote_id AND x.updated_at=r.updated_at)
+            ORDER BY o.remote_id""",(repo,repo,candidate["number"])).fetchall()
+        ballots={}
+        objections=False
+        blocked=len(all_ids)!=len(current) or len(current)>12
+        for rid,aid,revision,body in current[:12]:
+            row=decode(body)
+            value=parse_ballot(repo,candidate["commit_sha"],row.get("text"))
+            versions=db.execute("""SELECT body FROM natural_revisions
+                WHERE repo=? AND kind='comment' AND remote_id=?""",(repo,rid)).fetchall()
+            if (aid not in (grant.account_id,grant.peer_account_id) or aid in ballots
+                    or value is None or row["body_state"]!="natural"
+                    or any(decode(v[0]).get("body_sha256")!=row["body_sha256"] for v in versions)):
+                blocked=True
+                continue
+            ballots[aid]=dict(assessment=value,remote_id=rid,revision=revision)
+            objections=objections or value["verdict"]=="revise"
+        return dict(review=review,candidate=candidate,
+            ballots={str(k):v for k,v in ballots.items()},discussion_blocked=blocked,
+            objections=objections,authority="none",history_complete=False)
+
+    def _revision_bases(self,db,grant,now):
+        from factory_collective_revision import revision_basis
+        for context in self._initial_collective_candidates(db,grant,now):
+            key=self._collective_key(grant,context)
+            row=db.execute("""SELECT body FROM factory_collective_decisions
+                WHERE repo=? AND repository_id=? AND surface_id=?""",key).fetchone()
+            item=decode(row[0]) if row else None
+            basis=revision_basis(grant,context,item)
+            if basis is not None:
+                yield context,basis,item
+
+    def _collective_candidates(self,db,grant,now,*,revisions=False):
+        initial=self._initial_collective_candidates(db,grant,now)
+        if not revisions:
+            return initial
+        from factory_collective_revision import revision_links
+        repo=self.allowed(grant.repository)
+        result=[]
+        for context,basis,record in self._revision_bases(db,grant,now):
+            review=context["review"]
+            key=self._collective_key(grant,context)
+            row=db.execute("""SELECT body FROM factory_collective_repairs
+                WHERE repo=? AND repository_id=? AND surface_id=?""",key).fetchone()
+            repair=decode(row[0]) if row else None
+            elected=grant.account_id<grant.peer_account_id
+            if elected and (repair is None or repair["phase"]!="notification_reserved_unknown"
+                    or repair["basis"]!=basis or repair["review"]!=review):
+                continue
+            observed=db.execute("""SELECT o.remote_id,o.number,r.body FROM natural_scan_members m
+                JOIN natural_objects o ON o.repo=m.repo AND o.kind=m.kind AND o.remote_id=m.remote_id
+                JOIN natural_revisions r ON r.repo=m.repo AND r.kind=m.kind AND r.remote_id=m.remote_id
+                    AND r.revision=m.revision
+                WHERE m.repo=? AND m.observed_at=(SELECT last_success FROM natural_scans WHERE repo=?)
+                AND o.kind='surface' AND o.surface_kind='issue' AND o.author_id=?
+                AND r.updated_at=(SELECT max(x.updated_at) FROM natural_revisions x
+                    WHERE x.repo=o.repo AND x.kind=o.kind AND x.remote_id=o.remote_id)
+                AND 1=(SELECT count(*) FROM natural_revisions x WHERE x.repo=o.repo AND x.kind=o.kind
+                    AND x.remote_id=o.remote_id AND x.updated_at=r.updated_at)""",
+                (repo,repo,min(grant.account_id,grant.peer_account_id))).fetchall()
+            candidates=[]
+            for rid,number,raw in observed:
+                surface=decode(raw)
+                if surface["state"]!="open" or surface["body_state"]!="natural":
+                    continue
+                links=revision_links(grant,review,basis,surface["text"])
+                if links is None or number==basis["candidate"]["number"]:
+                    continue
+                versions=db.execute("""SELECT body FROM natural_revisions
+                    WHERE repo=? AND kind='surface' AND remote_id=?""",(repo,rid)).fetchall()
+                if any(any(decode(v[0]).get(k)!=surface[k] for k in
+                        ("title","body_sha256","state")) for v in versions):
+                    continue
+                candidates.append(dict(number=number,remote_id=rid,
+                    author_account_id=min(grant.account_id,grant.peer_account_id),
+                    body_sha256=surface["body_sha256"],title=surface["title"],**links))
+            if len(candidates)!=1:
+                continue
+            c=candidates[0]
+            if elected and (repair["plan"]["branch"]!=c["branch"]
+                    or repair["identity"]["sha"]!=c["commit_sha"]
+                    or repair["identity"]["parents"]!=c["parents"]):
+                continue
+            revised=self._collective_discussion(db,grant,review,c)
+            revised["predecessor"]=basis
+            result.append(revised)
+        return result+initial
+
+    def revision_candidates(self,grant,*,now):
+        if grant.account_id>=grant.peer_account_id:
+            return []
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            result=[]
+            for context,basis,record in self._revision_bases(db,grant,now):
+                row=db.execute("""SELECT body FROM factory_collective_repairs
+                    WHERE repo=? AND repository_id=? AND surface_id=?""",
+                    self._collective_key(grant,context)).fetchone()
+                item=decode(row[0]) if row else None
+                if item is None or item["phase"] in ("submitted","verified"):
+                    result.append(dict(context=context,basis=basis,record=record,repair=item))
+            return result
+
+    def _repair_current(self,db,grant,item,now):
+        for context,basis,record in self._revision_bases(db,grant,now):
+            if basis!=item["basis"] or context["review"]!=item["review"]:
+                continue
+            row=db.execute("""SELECT body FROM factory_collective_repairs
+                WHERE repo=? AND repository_id=? AND surface_id=?""",
+                self._collective_key(grant,context)).fetchone()
+            if row and decode(row[0])==item:
+                return context
+        return None
+
+    def reserve_repair(self,grant,context,basis,bot_id,generation,*,now):
+        from factory_collective_revision import revision_plan
+        plan=revision_plan(grant,context,basis,bot_id,generation)
+        if plan is None:
+            return None
+        item=dict(plan=plan,basis=basis,review=context["review"],phase="reserved_unknown",
+                  authority="standing_operator_scope",created_at=now)
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            if not any(c==context and b==basis and r["generation"]==generation
+                       for c,b,r in self._revision_bases(db,grant,now)):
+                return None
+            count=db.execute("""INSERT OR IGNORE INTO factory_collective_repairs
+                VALUES (?,?,?,?)""",(*self._collective_key(grant,context),encode(item))).rowcount
+            return item if count==1 else None
+
+    def repair_current(self,grant,item,*,now):
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            return self._repair_current(db,grant,item,now) is not None
+
+    def advance_repair(self,grant,item,phase,*,now,identity=None,ci=None):
+        from factory_result_integration import lineage,integrated_ci
+        from github_ci import ci_record
+        if (item["phase"],phase) not in {
+                ("reserved_unknown","submitted"),("submitted","verified"),
+                ("submitted","ci_failed"),("verified","notification_reserved_unknown")}:
+            return None
+        next_item=dict(item,phase=phase,updated_at=now)
+        if phase=="submitted":
+            checked=lineage(item["plan"],identity.get("sha") if isinstance(identity,dict) else None,identity)
+            if checked is None:
+                return None
+            next_item["identity"]=checked
+        elif phase in ("verified","ci_failed"):
+            sha=item["identity"]["sha"]
+            observed=ci_record(ci,sha)
+            if (observed is None or (phase=="verified" and integrated_ci(sha,observed) is None)
+                    or (phase=="ci_failed" and observed["status"] not in ("failed","incomplete"))):
+                return None
+            next_item["ci"]=observed
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            context=self._repair_current(db,grant,item,now)
+            if context is None:
+                return None
+            if phase=="submitted":
+                old=db.execute("""SELECT body FROM factory_collective_decisions
+                    WHERE repo=? AND repository_id=? AND surface_id=?""",
+                    self._collective_key(grant,context)).fetchone()
+                if old is None or next_item["identity"]["tree"]==decode(old[0])["identity"]["tree"]:
+                    return None
+            db.execute("""UPDATE factory_collective_repairs SET body=?
+                WHERE repo=? AND repository_id=? AND surface_id=?""",
+                (encode(next_item),*self._collective_key(grant,context)))
+            return next_item
 
     def collective_thread(self,repo,number,grants,*,now):
         """Keep generic idle replies out of a configured candidate discussion.
@@ -906,10 +1065,14 @@ class NaturalStore:
                     and self.accounts.get(g.peer)==g.peer_account_id
                     and author==min(g.account_id,g.peer_account_id) for g in grants))
 
-    def collective_candidates(self,grant,*,now):
+    def collective_candidates(self,grant,*,now,revisions=False):
         with closing(self.connect()) as db:
             db.execute("BEGIN")
-            return self._collective_candidates(db,grant,now)
+            return self._collective_candidates(db,grant,now,revisions=revisions)
+
+    @staticmethod
+    def _collective_table(context):
+        return "factory_revised_decisions" if "predecessor" in context else "factory_collective_decisions"
 
     def _collective_key(self,grant,context):
         a=context["review"]["pair"]["local"]["reservation"]["assessment"]
@@ -917,7 +1080,7 @@ class NaturalStore:
 
     def collective_record(self,grant,context):
         with closing(self.connect()) as db:
-            row=db.execute("""SELECT body FROM factory_collective_decisions
+            row=db.execute(f"""SELECT body FROM {self._collective_table(context)}
                 WHERE repo=? AND repository_id=? AND surface_id=?""",
                 self._collective_key(grant,context)).fetchone()
             return decode(row[0]) if row else None
@@ -933,21 +1096,21 @@ class NaturalStore:
             authority="none",created_at=now)
         with closing(self.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
-            if context not in self._collective_candidates(db,grant,now):
+            if context not in self._collective_candidates(db,grant,now,revisions="predecessor" in context):
                 return None
-            count=db.execute("""INSERT OR IGNORE INTO factory_collective_decisions
+            count=db.execute(f"""INSERT OR IGNORE INTO {self._collective_table(context)}
                 VALUES (?,?,?,?)""",(*self._collective_key(grant,context),encode(item))).rowcount
             return item if count==1 else None
 
     def collective_current(self,grant,context,item,*,now):
         with closing(self.connect()) as db:
             db.execute("BEGIN")
-            row=db.execute("""SELECT body FROM factory_collective_decisions
+            row=db.execute(f"""SELECT body FROM {self._collective_table(context)}
                 WHERE repo=? AND repository_id=? AND surface_id=?""",
                 self._collective_key(grant,context)).fetchone()
             return bool(row and decode(row[0])==item and item["grant_sha256"]==grant.digest
                 and item["candidate"]==context["candidate"] and item["review"]==context["review"]
-                and context in self._collective_candidates(db,grant,now))
+                and context in self._collective_candidates(db,grant,now,revisions="predecessor" in context))
 
     def advance_collective(self,grant,context,item,phase,*,now,value=None):
         from factory_collective_decisions import assessment
@@ -965,13 +1128,13 @@ class NaturalStore:
         with closing(self.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
             key=self._collective_key(grant,context)
-            row=db.execute("""SELECT body FROM factory_collective_decisions
+            row=db.execute(f"""SELECT body FROM {self._collective_table(context)}
                 WHERE repo=? AND repository_id=? AND surface_id=?""",key).fetchone()
             if (row is None or decode(row[0])!=item or item["grant_sha256"]!=grant.digest
                     or item["candidate"]!=context["candidate"] or item["review"]!=context["review"]
-                    or context not in self._collective_candidates(db,grant,now)):
+                    or context not in self._collective_candidates(db,grant,now,revisions="predecessor" in context)):
                 return None
-            db.execute("""UPDATE factory_collective_decisions SET body=?
+            db.execute(f"""UPDATE {self._collective_table(context)} SET body=?
                 WHERE repo=? AND repository_id=? AND surface_id=?""",(encode(next_item),*key))
             return next_item
 
@@ -993,14 +1156,14 @@ class NaturalStore:
         with closing(self.connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
             key=self._collective_key(grant,context)
-            row=db.execute("""SELECT body FROM factory_collective_decisions
+            row=db.execute(f"""SELECT body FROM {self._collective_table(context)}
                 WHERE repo=? AND repository_id=? AND surface_id=?""",key).fetchone()
             if (row is None or decode(row[0])!=item or item["grant_sha256"]!=grant.digest
                     or item["candidate"]!=c or item["review"]!=context["review"]
-                    or context not in self._collective_candidates(db,grant,now)):
+                    or context not in self._collective_candidates(db,grant,now,revisions="predecessor" in context)):
                 return None
             next_item=dict(item,last_observation=value)
-            db.execute("""UPDATE factory_collective_decisions SET body=?
+            db.execute(f"""UPDATE {self._collective_table(context)} SET body=?
                 WHERE repo=? AND repository_id=? AND surface_id=?""",(encode(next_item),*key))
             return value
 
@@ -1008,8 +1171,11 @@ class NaturalStore:
         repo=self.allowed(repo)
         require(type(limit) is int and 1<=limit<=8,"collective_history_limit")
         with closing(self.connect()) as db:
-            rows=db.execute("""SELECT body FROM factory_collective_decisions
-                WHERE repo=? ORDER BY rowid DESC LIMIT ?""",(repo,limit)).fetchall()
+            rows=db.execute("""SELECT body FROM factory_revised_decisions WHERE repo=?
+                ORDER BY rowid DESC LIMIT ?""",(repo,limit)).fetchall()
+            rows+=db.execute("""SELECT body FROM factory_collective_decisions WHERE repo=?
+                ORDER BY rowid DESC LIMIT ?""",(repo,limit)).fetchall()
+            rows=rows[:limit]
         return [dict(decode(raw)["last_observation"],current=False)
                 for (raw,) in rows if "last_observation" in decode(raw)]
 
