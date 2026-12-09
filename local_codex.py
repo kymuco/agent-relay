@@ -351,6 +351,8 @@ class WorkState:
                     factory_activity.validate_recovery(saved["factory_recovery"],saved)
                 if "factory_children" in saved:
                     factory_activity.validate_children(saved["factory_children"],saved)
+                if "factory_continuation" in saved:
+                    factory_activity.validate_continuation(saved["factory_continuation"],saved)
                 self._event_outbox = pending_events
                 self.record = saved
             except (OSError, ValueError, UnicodeError) as exc:
@@ -370,6 +372,11 @@ class WorkState:
             if children!=self.record["factory_children"]:
                 self.record["factory_children"]=children
                 changed=True
+        continuation=self.record.get("factory_continuation")
+        if continuation is not None and continuation["phase"] in ("reserved","dispatched"):
+            self.record["factory_continuation"]={**continuation,"phase":"unknown",
+                "note":"Interrupted continuation; no automatic replay."}
+            changed=True
         recovery=self.record.get("factory_recovery")
         if recovery is not None and recovery["phase"]=="reserved":
             self.record["factory_recovery"]={**recovery,"phase":"unknown"}
@@ -582,7 +589,9 @@ class WorkState:
                 return None
             return deepcopy(dict(activity=self.record["factory_activity"],
                 feedback=snapshot(self.record),recovery=self.record.get("factory_recovery"),
-                children=self.record.get("factory_children",{})))
+                children=self.record.get("factory_children",{}),
+                continuation=self.record.get("factory_continuation"),
+                continuation_base=factory_activity.continuation_base(self.record)))
 
     def claim_factory_recovery(self,work_id,sequence,generation):
         with self._lock:
@@ -605,6 +614,70 @@ class WorkState:
                   "assessment":assessment}
             factory_activity.validate_recovery(item,self.record)
             self.record["factory_recovery"]=item
+            self._write()
+            return True
+
+    def claim_factory_continuation(self,work_id,base,generation):
+        """Reopen only the exact interrupted work; no new task or implicit grant."""
+        with self._lock:
+            if self.record["id"]!=work_id or self._cancel.is_set():
+                return False
+            if factory_activity.continuation_base(self.record)!=base or base is None:
+                return False
+            item=factory_activity.new_continuation(self.record,base,generation)
+            self.record.update(status="running",note="Recovery continuation: Coordinator",
+                               factory_continuation=item)
+            factory_activity.validate_continuation(item,self.record)
+            self._write()
+            return True
+
+    def factory_continuation_snapshot(self,work_id):
+        from copy import deepcopy
+        with self._lock:
+            if self.record["id"]!=work_id or self._cancel.is_set():
+                return None
+            return deepcopy(dict(status=self.record["status"],
+                continuation=self.record.get("factory_continuation"),
+                pending=bool(self.record.get("pending_amendments"))))
+
+    def dispatch_factory_continuation(self,work_id,instruction):
+        with self._lock:
+            item=self.record.get("factory_continuation")
+            if (self.record["id"]!=work_id or self._cancel.is_set()
+                    or self.record["status"]!="running" or not item or item["phase"]!="reserved"
+                    or self.record.get("pending_amendments")):
+                return False
+            if type(instruction) is not str or not 1<=len(instruction.strip())<=4000:
+                raise ValueError("invalid continuation instruction")
+            item={**item,"phase":"dispatched","instruction":instruction.strip()}
+            factory_activity.validate_continuation(item,self.record)
+            self.record["factory_continuation"]=item
+            self.record["note"]="Recovery continuation: Developer"
+            self._write()
+            return True
+
+    def settle_factory_continuation(self,work_id,*,note,result=None,unknown=False):
+        with self._lock:
+            item=self.record.get("factory_continuation")
+            if (self.record["id"]!=work_id or self._cancel.is_set()
+                    or self.record["status"]!="running" or not item
+                    or item["phase"] not in ("reserved","dispatched")):
+                return False
+            new_sha=""
+            if result is not None:
+                if unknown or item["phase"]!="dispatched":
+                    raise ValueError("unexpected continuation result")
+                result=result_record(result,len(self.record.get("pending_amendments",[])))
+                if (not result["remote_verified"] or result["repository"]!=self.record["repository"]
+                        or result["branch"]!=self.record["branch"] or result["commit_sha"]==item["base_sha"]):
+                    raise ValueError("unverified continuation result")
+                new_sha=result["commit_sha"]
+            item={**item,"phase":"unknown" if unknown else "settled","new_sha":new_sha,
+                  "note":note[:1000]}
+            self.record.update(status="needs_review",note=note[:350],factory_continuation=item)
+            factory_activity.validate_continuation(item,self.record)
+            if result is not None:
+                self.record["result"]=result
             self._write()
             return True
 

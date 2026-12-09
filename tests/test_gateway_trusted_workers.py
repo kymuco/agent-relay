@@ -465,6 +465,56 @@ class MixedWorkersTests(TestCase):
             send.assert_not_called()
         self.assertIsNone(self.host.work.factory_recovery_snapshot()["recovery"])
 
+    def test_recovered_successor_uses_same_branch_and_existing_chats(self):
+        import json
+        from dataclasses import asdict
+        from test_feedback_loop import identity_for
+        self.workers.factory_enabled=True
+        self.config.factory_native_chat_activity=True
+        self.config.factory_recovery=True
+        self.config.factory_continuation=True
+        self.config.work_github_login="kymuco"
+        self.host.control=self.control
+        goal="Implement complete feature"
+        self.source=replace(self.source,request_sha256=request_digest(goal))
+        self.assertTrue(self.claims.claim(self.source,self.decision.proposal_id))
+        wid=self.work.start("native",branch=self.branch,proposal_id=self.decision.proposal_id,
+            repository="owner/native",task=goal,delegation="coordinated")
+        self.work.bind_factory_activity(wid,goal,asdict(self.source))
+        for lane in ("coordinator","developer"):
+            cid=self.registry.get(lane)
+            seq=self.work.reserve_factory_turn(wid,lane,"a"*64,cid)
+            self.work.checkpoint_factory_turn(wid,lane,seq,"acknowledged",dict(
+                conversation_id=cid,parent_message_id="p",user_message_id="u",temporary=False))
+            self.work.checkpoint_factory_turn(wid,lane,seq,"returned",dict(
+                conversation_id=cid,message_id="answer",text_sha256="b"*64))
+        self.work.checkpoint_result(wid,dict(delegation="coordinated",developer_status="ready",
+            repository="owner/native",branch=self.branch,commit_sha="a"*40,remote_verified=True))
+        self.host.work=WorkState(str(self.root/"work.json"))
+        self.host.work.claim_factory_recovery(wid,2,0)
+        self.host.work.settle_factory_recovery(wid,2,"Remaining source task")
+        with patch.object(self.workers,"_send_locked") as send, \
+             patch("github_work.verify_remote_branch",return_value=False):
+            self.assertIsNone(self.workers.continue_recovered_activity(self.host,0))
+            send.assert_not_called()
+        self.assertEqual(self.host.work.feedback_snapshot(wid)["status"],"interrupted")
+        with patch.object(self.workers,"_send_locked") as send, \
+             patch("github_work.verify_remote_branch",return_value=True), \
+             patch("feedback_loop.read_commit_identity",side_effect=lambda repo,sha,**kw:
+                 dict(sha=sha,tree=sha,parents=["a"*40])):
+            send.side_effect=[SimpleNamespace(text='{"action":"delegate","instruction":"Remaining task"}'),
+                SimpleNamespace(text=json.dumps(dict(status="ready",repository="owner/native",
+                    branch=self.branch,commit_sha="c"*40,summary="Implemented")))]
+            result=self.workers.continue_recovered_activity(self.host,0)
+            self.assertEqual(result,"c"*40)
+            self.assertIsNone(self.workers.continue_recovered_activity(self.host,0))
+        self.assertEqual([call.args[0] for call in send.call_args_list],["coordinator","developer"])
+        self.assertIn(goal,send.call_args_list[1].args[1])
+        self.assertIn(self.branch,send.call_args_list[1].args[1])
+        self.assertIn("a"*40,send.call_args_list[1].args[1])
+        self.assertEqual(self.host.work.feedback_snapshot(wid)["status"],"needs_review")
+        self.assertEqual(self.host.work.feedback_snapshot(wid)["result"]["commit_sha"],"c"*40)
+
     def test_parallel_native_developers_use_distinct_chats_and_branches(self):
         import json
         from threading import Barrier
