@@ -336,7 +336,9 @@ class NaturalStore:
         _,surface_id,author_id,surface_rev,raw=rows[0]
         surface_row=decode(raw)
         if (surface_row["state"]!="open" or author_id not in
-                (self.accounts[self.agent],self.accounts[peer])):
+                (self.accounts[self.agent],self.accounts[peer])
+                or surface_row.get("body_state") not in ("natural","absent")
+                or len(surface_row.get("text") or "")>2000):
             return None
         if len(rows)>13:  # no silently truncated bilateral dialogue
             return None
@@ -344,19 +346,24 @@ class NaturalStore:
         comments=[]
         for kind,rid,aid,rev,raw in rows[1:]:
             row=decode(raw)
-            if aid not in parties:
-                continue
-            if row.get("body_state")!="natural" or not row.get("text","").strip():
-                continue
+            # This slice is explicitly bilateral. Unknown or third-party
+            # contributions and unreadable bodies cannot be silently ignored.
+            if (aid not in parties or row.get("body_state")!="natural"
+                    or not isinstance(row.get("text"),str) or not row["text"].strip()):
+                return None
             if len(row["text"])>2000:
                 return None
             comments.append(dict(remote_id=rid,revision=rev,actor=parties[aid],
                                  account_id=aid,text=row["text"],updated_at=row["updated_at"]))
         if {x["actor"] for x in comments}!={self.agent,peer}:
             return None
+        cursor=db.execute("""SELECT coalesce(max(r.rowid),0) FROM natural_revisions r
+            JOIN natural_objects o ON o.repo=r.repo AND o.kind=r.kind AND o.remote_id=r.remote_id
+            WHERE o.repo=? AND o.number=?""",(repo,number)).fetchone()[0]
         return dict(repository=repo,repository_id=identity[0],number=number,
-            surface_id=surface_id,surface_revision=surface_rev,
-            surface_kind=surface_row["surface_kind"],agent=self.agent,peer=peer,
+            surface_id=surface_id,surface_revision=surface_rev,observed_revision_cursor=cursor,
+            surface_kind=surface_row["surface_kind"],surface_title=surface_row["title"],
+            surface_text=surface_row.get("text"),agent=self.agent,peer=peer,
             members=[dict(kind=k,remote_id=rid,revision=rev) for k,rid,_,rev,_ in rows],
             comments=comments,history_complete=False,authority="none",dispatch_allowed=False)
 
