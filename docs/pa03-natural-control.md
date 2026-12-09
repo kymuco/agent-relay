@@ -527,3 +527,24 @@ unverified native effects or independent new objectives. No Personality calls,
 new grant, merge or separate worker transport. Native connector instructions
 remain prompt boundaries, not ACLs. The current-task ledger is local and the
 Coordinator context uses only a recent window of prior successors.
+
+
+### Factory-07a — Peer activity awareness from GitHub observations
+
+Reuse the explicitly enabled Project Awareness route. The natural observer
+stores exact membership of the latest successful scan alongside immutable
+revision history, atomically. Each configured peer has a bounded view of
+observed open Issues/PRs they originally authored and recent ordinary
+comments/inline review observations they authored. Equal-timestamp ambiguity,
+older regressed versions, stale/failed scans, unmapped actors, marker bodies
+and disabled review scope are excluded as appropriate. A missing surface is
+not inferred closed or deleted; old databases need one new scan before
+membership is available. Original authorship is not evidence of current
+ownership, edit authorship, live activity, or availability. Runtime status
+remains unknown. No new transport, token, task admission, reservation, or
+remote write. The existing active Factory mailbox context, idle Coordinator
+attention and recovered successor context can include this read-only view.
+Models are prompted to consider overlap, not enforce mutual exclusion or
+treat observations as permissions. Personality remains independent. This
+first collective slice does not broadcast private goals or actual worker
+state, guarantee conflict prevention, or authorize peer assistance.
