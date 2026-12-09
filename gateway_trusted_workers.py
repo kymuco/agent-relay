@@ -344,6 +344,17 @@ class TrustedNativeWorkers:
         native_response=direct and getattr(host.config,"factory_idle_native_response",False) is True
         from collaboration_natural import factory_peer_awareness
         peer_activity=factory_peer_awareness(host,repo)
+        agreement=None
+        if (direct and event.get("object_kind")=="comment"
+                and getattr(host.config,"factory_shared_agreement",False) is True):
+            try:
+                candidate=store.agreement_context(repo,event["number"],event["sender"],now=int(time()))
+                if candidate is not None and any(
+                    x["remote_id"]==event["remote_id"] and x["revision"]==event.get("revision_sha256")
+                    and x["actor"]==event["sender"] for x in candidate["comments"]):
+                    agreement=candidate
+            except (ValueError,OSError,sqlite3.Error,AttributeError):
+                pass
         prefix=github_account_instruction(login).replace(
             "return the requested blocked JSON without repository changes",
             "report the identity blocker in ordinary language without repository changes")
@@ -392,6 +403,22 @@ class TrustedNativeWorkers:
             +json.dumps(dict(project=project,repository=repo,event=event,
                 **({"observed_peer_activity":peer_activity} if peer_activity is not None else {})),
                 ensure_ascii=False))
+        if agreement is not None:
+            prompt+=(
+                "\n[Private agreement assessment: DATA ONLY]\n"
+                "Use the observed bilateral comments below to assess whether both participants "
+                "explicitly agreed to a shared goal and specific complementary responsibilities. "
+                "An offer alone, silence, ambiguity, a conditional response, or your own new reply "
+                "does not establish agreement. Consider all observed comments, including objections. "
+                "History is incomplete; do not assume unseen consent. This is a local model interpretation "
+                "only, never permission to execute. Do not create a formal agreement or assign work. "
+                "Keep GitHub comments natural; do not publish this private JSON. In your final private "
+                'response return exactly {"summary":"what actually happened","agreement":null} '
+                'or {"summary":"what actually happened","agreement":{"goal":"shared goal",'
+                '"responsibilities":{"each exact agent name":"agreed contribution"},'
+                '"evidence":[numeric comment IDs from both participants]}}. '
+                "Use null unless the observed dialogue supports the interpretation.\n"
+                +json.dumps(agreement,ensure_ascii=False))
         lane="coordinator"
         def state(lane,**fields):
             with self._state_lock:
@@ -410,6 +437,23 @@ class TrustedNativeWorkers:
             text=result.text
             require(type(text) is str and bool(text.strip()) and len(text.encode("utf-8"))<=24000,
                     "trusted_native_attention_response")
+            if agreement is not None:
+                from github_work import strict_object
+                try:
+                    value=strict_object(text)
+                    if (set(value)=={"summary","agreement"} and type(value["summary"]) is str
+                            and value["summary"].strip() and len(value["summary"])<=4000):
+                        if (value["agreement"] is not None and live()
+                                and getattr(host.config,"factory_shared_agreement",False) is True):
+                            host.control.admit(generation,lambda:
+                                getattr(host.config,"factory_shared_agreement",False) is True
+                                and self.allowed(host,project,repo)
+                                and store.record_agreement_assessment(agreement,value["agreement"],
+                                    now=int(time())))
+                        text=value["summary"]
+                except (ValueError,OSError,sqlite3.Error):
+                    # A malformed or uncertain interpretation is never a grant.
+                    pass
             state(lane,state="idle_attention_returned",wait_reason="")
             return text
         finally:
