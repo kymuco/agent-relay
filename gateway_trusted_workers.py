@@ -7,7 +7,8 @@ as an admitted work task through these persistent work chats. Idle attention
 is a separate bounded standing operator opt-in, not a work grant. Factory mode may create missing work
 chats lazily; no retries or fallback to another existing conversation.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
+from factory_activity import text_digest
 from types import MappingProxyType
 from contextlib import closing
 import sqlite3
@@ -164,6 +165,9 @@ class TrustedNativeWorkers:
             return permitted() and host._run_permitted(generation) and binding_live()
 
         require(live(), "trusted_native_stale")
+        if admission.factory:
+            require(host.work.bind_factory_activity(work_id,human_request,asdict(src)),
+                    "trusted_native_activity_binding")
         store=getattr(host,"collaboration",None)
 
         def peer_context():
@@ -208,7 +212,15 @@ class TrustedNativeWorkers:
             require(lane in self.clients and purpose==f"work#{work_id}.{lane}"
                     and client is self.clients[lane], "trusted_native_route")
             with self._chat_locks[lane]:
-                return self._send_locked(lane,prompt,client,params,live=live,state=state)
+                # Only natural owner-admitted Factory tasks acquire this
+                # checkpoint. Legacy explicit work and idle attention do not.
+                reserve=advance=None
+                if admission.factory:
+                    reserve=lambda cid:host.work.reserve_factory_turn(work_id,lane,text_digest(prompt),cid)
+                    advance=lambda seq,phase,evidence=None:host.work.checkpoint_factory_turn(
+                        work_id,lane,seq,phase,evidence)
+                return self._send_locked(lane,prompt,client,params,live=live,state=state,
+                    reserve=reserve,advance=advance)
 
         return BackgroundDeveloper(self.coordinator,self.developer,self.registry,send,
             agent_name=host.agent_name,github_login=host.config.work_github_login,
@@ -220,13 +232,17 @@ class TrustedNativeWorkers:
             attention_context=attention_context if (admission.factory and self.factory_enabled
                 and getattr(host.config,"factory_native_chat_activity",False)) else None)
 
-    def _send_locked(self,lane,prompt,client,params,*,live,state):
+    def _send_locked(self,lane,prompt,client,params,*,live,state,reserve=None,advance=None):
         cid=self.ids[lane]
         expected=dict(model="gpt-6-2-thinking",reasoning_effort="high")
         if cid is not None:
             expected["conversation"]=cid
         require(self.registry.get(lane)==cid and params==expected and live()
                 and (cid is not None or self.factory_enabled), "trusted_native_route")
+        sequence=reserve(cid) if reserve is not None else None
+        if reserve is not None:
+            require(type(sequence) is int and sequence>0 and callable(advance),
+                    "trusted_native_activity_reserve")
         edge=None
         def ack(value):
             nonlocal edge
@@ -236,10 +252,14 @@ class TrustedNativeWorkers:
                     and all(identity(value[k]) for k in ("parent_message_id","user_message_id"))
                     and len({cid,value["parent_message_id"],value["user_message_id"]})==3,
                     "trusted_native_ack")
+            if advance is not None:
+                require(advance(sequence,"acknowledged",dict(value)) is True,
+                        "trusted_native_activity_ack")
             edge=dict(value)
             return None
         state(lane,state="generating",wait_reason="")
         try:
+            require(live(),"trusted_native_stale")
             result=client.send(prompt,**dict(params,conversation=cid),temporary=False,verify_final_text=True,
                                on_dispatch_identity=ack)
             c,r=result.conversation,result.request
@@ -265,9 +285,19 @@ class TrustedNativeWorkers:
                 # and the Personality; ProfileOwnership enforces profiles.
                 self.registry.remember(lane,returned)
                 self._ids[lane]=returned
+            if advance is not None:
+                require(advance(sequence,"returned",dict(conversation_id=returned,
+                    message_id=c.message_id,text_sha256=text_digest(result.text))) is True,
+                    "trusted_native_activity_return")
             state(lane,state="response_received")
             return result
         except Exception:
+            if advance is not None:
+                try:
+                    advance(sequence,"unknown")
+                except (ValueError,OSError,sqlite3.Error):
+                    # The earlier durable reservation remains uncertain.
+                    pass
             state(lane,state="unknown")
             raise ValueError("trusted_native_response_unavailable") from None
 

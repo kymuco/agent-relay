@@ -1,0 +1,81 @@
+"""Offline activity state and crash boundaries."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from hashlib import sha256
+
+from local_codex import WorkState
+
+
+class FactoryActivityTests(TestCase):
+    def setUp(self):
+        folder=TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path=str(Path(folder.name)/"work.json")
+        self.work=WorkState(self.path)
+        self.goal="Implement feature "+("a"*900)
+        self.source=dict(bot_id=5,chat_id=-123,update_id=1,message_id=6,user_id=10,
+                         generation=0,request_sha256=sha256(self.goal.encode()).hexdigest())
+        self.wid=self.work.start("native",repository="owner/native",
+            branch="agentrelay/bot-5/isolated",proposal_id="a"*64,
+            task=self.goal,delegation="coordinated")
+        self.assertTrue(self.work.bind_factory_activity(self.wid,self.goal,self.source))
+
+    def test_exact_goal_and_private_scope_survive_restart(self):
+        state=WorkState(self.path)
+        self.assertEqual(state.feedback_snapshot(self.wid)["status"],"interrupted")
+        item=state.factory_activity_snapshot(self.wid)
+        self.assertEqual(item["objective"],self.goal)
+        self.assertEqual(item["source"],self.source)
+        self.assertNotIn(self.goal,json.dumps(state.feedback_snapshot(self.wid)))
+        self.assertFalse(state.bind_factory_activity(self.wid,self.goal,self.source))
+        self.assertIsNone(state.reserve_factory_turn(self.wid,"coordinator","b"*64,"chat"))
+        item["objective"]="changed"
+        self.assertEqual(state.factory_activity_snapshot(self.wid)["objective"],self.goal)
+
+    def test_dispatch_boundaries_and_no_replay_after_restart(self):
+        a=self.work.reserve_factory_turn(self.wid,"coordinator","b"*64,"coord")
+        b=self.work.reserve_factory_turn(self.wid,"developer","c"*64,"dev")
+        self.assertEqual((a,b),(1,2))
+        edge=dict(conversation_id="coord",parent_message_id="parent",
+                  user_message_id="user",temporary=False)
+        self.assertTrue(self.work.checkpoint_factory_turn(self.wid,"coordinator",a,"acknowledged",edge))
+        with self.assertRaises(ValueError):
+            self.work.reserve_factory_turn(self.wid,"coordinator","d"*64,"coord")
+        state=WorkState(self.path)
+        rows=state.factory_activity_snapshot(self.wid)["lanes"]
+        self.assertEqual(rows["coordinator"]["phase"],"unknown")
+        self.assertEqual(rows["coordinator"]["dispatch"],edge)
+        self.assertEqual(rows["developer"]["phase"],"unknown")
+        self.assertIsNone(rows["developer"]["dispatch"])
+        self.assertIsNone(state.reserve_factory_turn(self.wid,"developer","e"*64,"dev"))
+
+    def test_returned_identity_is_not_verified_work_and_next_turn_has_new_sequence(self):
+        seq=self.work.reserve_factory_turn(self.wid,"coordinator","b"*64,None)
+        edge=dict(conversation_id=None,parent_message_id="p",user_message_id="u",temporary=False)
+        self.assertTrue(self.work.checkpoint_factory_turn(self.wid,"coordinator",seq,"acknowledged",edge))
+        self.assertTrue(self.work.checkpoint_factory_turn(self.wid,"coordinator",seq,"returned",
+            dict(conversation_id="new-chat",message_id="answer",text_sha256="c"*64)))
+        self.assertNotIn("result",self.work.feedback_snapshot(self.wid))
+        next_seq=self.work.reserve_factory_turn(self.wid,"coordinator","d"*64,"new-chat")
+        self.assertEqual(next_seq,seq+1)
+        with self.assertRaises(ValueError):
+            self.work.checkpoint_factory_turn(self.wid,"coordinator",seq,"unknown")
+        self.assertTrue(self.work.stop(expected_id=self.wid))
+        self.assertFalse(self.work.checkpoint_factory_turn(self.wid,"coordinator",next_seq,"unknown"))
+        self.assertEqual(WorkState(self.path).factory_activity_snapshot(self.wid)["lanes"]["coordinator"]["phase"],
+                         "unknown")
+
+    def test_tampered_goal_or_binding_fails_closed(self):
+        record=json.loads(Path(self.path).read_text(encoding="utf-8"))
+        record["factory_activity"]["objective"]="different"
+        Path(self.path).write_text(json.dumps(record),encoding="utf-8")
+        with self.assertRaisesRegex(ValueError,"Work state unreadable"):
+            WorkState(self.path)
+
+    def test_new_task_does_not_archive_private_material(self):
+        self.work.finalize(self.wid,"completed",1,"done")
+        self.work.start("native",repository="owner/native")
+        self.assertIsNone(self.work.factory_activity_snapshot(self.wid))
+        self.assertNotIn("factory_activity",json.dumps(self.work.recent_feedback()))
