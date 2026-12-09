@@ -238,6 +238,7 @@ class Config:
     factory_collective_decisions: bool = False
     factory_collective_revision: bool = False
     factory_project_ownership: bool = False
+    factory_project_initiatives: bool = False
     factory_recovery: bool = False
     factory_continuation: bool = False
     factory_continuous: bool = False
@@ -297,6 +298,11 @@ class Config:
         collective_decisions=os.getenv('FACTORY_COLLECTIVE_DECISIONS_ACK','off').strip().lower()
         collective_revision=os.getenv('FACTORY_COLLECTIVE_REVISION_ACK','off').strip().lower()
         project_ownership=os.getenv('FACTORY_PROJECT_OWNERSHIP_ACK','off').strip().lower()
+        project_initiatives=os.getenv('FACTORY_PROJECT_INITIATIVES_ACK','off').strip().lower()
+        if project_initiatives not in ('on','off'):
+            raise ValueError('FACTORY_PROJECT_INITIATIVES_ACK must be on or off')
+        if project_initiatives=='on' and project_ownership!='on':
+            raise ValueError('Project initiatives require project ownership')
         if project_ownership not in ('on','off'):
             raise ValueError('FACTORY_PROJECT_OWNERSHIP_ACK must be on or off')
         if project_ownership=='on' and not autonomous_contributions:
@@ -569,6 +575,7 @@ class Config:
             factory_collective_decisions=collective_decisions=='on',
             factory_collective_revision=collective_revision=='on',
             factory_project_ownership=project_ownership=='on',
+            factory_project_initiatives=project_initiatives=='on',
             factory_recovery=recovery=='on',
             factory_continuation=continuation=='on',
             factory_continuous=continuous=='on',
@@ -891,6 +898,11 @@ class AgentRelay:
                         or not workers.factory_enabled or not config.work_github_login
                         or not any(workers.allowed(self,alias,repo) for alias,repo in workers.projects.items())):
                     raise ValueError("Factory recovery requires admitted Native Factory and explicit GitHub login")
+            if getattr(config,"factory_project_initiatives",False) and (
+                    not getattr(config,"factory_project_ownership",False)
+                    or not getattr(config,"factory_proactive_assistance",False)
+                    or not getattr(config,"factory_idle_native_response",False)):
+                raise ValueError("Project initiatives require ownership and natural collaboration")
             if getattr(config,"factory_project_ownership",False) and not getattr(config,"factory_autonomous_contributions",()):
                 raise ValueError("Project ownership requires standing contribution grants")
             if getattr(config,"factory_collective_revision",False) and not getattr(config,"factory_collective_decisions",False):
@@ -3267,6 +3279,9 @@ class AgentRelay:
                     return
                 if workers.try_autonomous_contribution(self,generation):
                     return
+                if permitted() and getattr(self.config,"factory_project_initiatives",False):
+                    if workers.try_project_initiative(self,generation):
+                        return
                 if permitted() and getattr(self.config,"factory_project_ownership",False):
                     workers.try_project_ownership(self,generation)
         except Exception as exc:
