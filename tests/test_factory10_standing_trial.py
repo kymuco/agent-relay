@@ -91,5 +91,28 @@ class StandingTrialTests(unittest.TestCase):
                     trial.child_environment(root, {}, bad, "main", root / "empty.env")
 
 
+    def test_safe_reason_never_echoes_arbitrary_exception_text(self):
+        self.assertEqual(trial.safe_reason(ValueError("prior_grant_requires_resolution")),
+                         "prior_grant_requires_resolution")
+        for exc in (ValueError("private-token"), KeyError("private-token"),
+                    OSError("private-token"), sqlite3.Error("private-token")):
+            self.assertNotIn("private-token", trial.safe_reason(exc))
+
+    def test_validation_failure_reports_only_known_stage(self):
+        for stdout, expected in (
+            ("config_import_failed\nconfig_parse_failed\nprivate-token\n",
+             "config_parse_failed"),
+            ("private-token", "host_configuration_preflight_failed"),
+            ("artifact_profile_missing\n", "artifact_profile_missing"),
+        ):
+            result = SimpleNamespace(returncode=1, stdout=stdout, stderr="private-token")
+            with patch.object(trial.subprocess, "run", return_value=result):
+                with self.assertRaisesRegex(ValueError, "^" + expected + "$"):
+                    trial.validate_environment(Path("."), {})
+        with patch.object(trial.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=0, stdout="private-token")):
+            trial.validate_environment(Path("."), {})
+
+
 if __name__ == "__main__":
     unittest.main()
