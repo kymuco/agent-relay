@@ -65,24 +65,29 @@ def can_continue(db, grant, context):
     Never use this to mark any task accepted or spend a planning debit.
     """
     oid = context["objective_id"]
-    row = db.execute("""SELECT p.id,p.state,p.claim,p.decision,p.applied_revision,b.body,d.opportunity
-        FROM project_agency_debits d JOIN project_agency_plan_bindings b ON b.debit_id=d.id
-        JOIN project_planning_requests p ON p.id=b.request_id
+    row = db.execute("""SELECT p.id,p.state,p.claim,p.decision,p.applied_revision,b.body,d.opportunity,d.id,b.grant_id
+        FROM project_agency_debits d LEFT JOIN project_agency_plan_bindings b ON b.debit_id=d.id
+        LEFT JOIN project_planning_requests p ON p.id=b.request_id
         WHERE d.grant_id=? AND d.objective_id=? AND d.kind='plan'
         ORDER BY d.seq DESC LIMIT 1""", (grant["id"], oid)).fetchone()
     if not row or row[1] not in ("applied", "no_change"):
         return False
     try:
-        rid, state, raw, decision_raw, applied_rev, origin_raw, op = row
+        rid, state, raw, decision_raw, applied_rev, origin_raw, op, debit_id, bound_grant = row
         claim, decision, origin = map(json.loads, (raw, decision_raw, origin_raw))
         old = claim["context"]
         if (claim["id"]!=rid or claim["agency_origin"]!=origin
                 or origin["grant_id"]!=grant["id"] or origin["grant_sha256"]!=digest(grant)
                 or origin["request_id"]!=rid or origin["objective_id"]!=oid
+                or origin["debit_id"]!=debit_id or bound_grant!=grant["id"]
                 or origin["opportunity"]!=op or origin["context_sha256"]!=digest(old)
                 or claim["request_sha256"]!=digest({k:v for k,v in claim.items() if k!="request_sha256"})
                 or decision["request_sha256"]!=claim["request_sha256"]
                 or direction(old)!=direction(context)):
+            return False
+        from project_agency_admission import _parent
+        parent=_parent(db,origin,"plan")
+        if parent is None or parent[0]!=grant or parent[1][1] is not None:
             return False
         receipt = db.execute("""SELECT request_sha256,source_sha256,body
             FROM project_planning_sources WHERE request_id=?""", (rid,)).fetchone()
