@@ -14,6 +14,7 @@ from contextlib import closing
 import sqlite3
 import json
 import re
+import logging
 from subprocess import TimeoutExpired
 from threading import Lock
 from time import time, monotonic
@@ -119,9 +120,26 @@ class TrustedNativeWorkers:
                 and limits_for(host.config)==limits
                 and getattr(host,"natural_collaboration",None) is store else False)
             require(allowed is True,"factory_resource_exhausted")
+        def traced_state(active_lane,**fields):
+            state(active_lane,**fields)
+            phase=fields.get("state")
+            if phase not in ("generating","response_received","unknown"):
+                return
+            with self._state_lock:
+                activity=self._states.get(active_lane,{}).get("activity")
+            if activity not in {
+                "bilateral_agreement_assessment","result_publication",
+                "distributed_result_review","isolated_result_integration",
+                "integration_handoff","collective_repair","revision_handoff",
+                "collective_decision","project_initiative","persistent_project_agenda",
+                "proactive_assistance","idle_attention"}:
+                activity="autonomous_model_turn"
+            # Only the fixed stage, lane and admitted repository are logged.
+            logging.getLogger(__name__).info("Factory %s | %s | %s | %s",
+                repo,active_lane,activity,phase)
         if reserve is None and advance is None:
-            return self._send_locked(lane,prompt,client,params,live=live,state=state)
-        return self._send_locked(lane,prompt,client,params,live=live,state=state,
+            return self._send_locked(lane,prompt,client,params,live=live,state=traced_state)
+        return self._send_locked(lane,prompt,client,params,live=live,state=traced_state,
                                  reserve=reserve,advance=advance)
 
     def chat_states(self, projects):
@@ -306,7 +324,10 @@ class TrustedNativeWorkers:
                     try:
                         response=self._budgeted_send(host,generation,repo,lane,prompt,self.coordinator,
                             params,live=live,state=state)
-                        value=strict_object(response.text)
+                        try:
+                            value=strict_object(response.text)
+                        except ValueError:
+                            raise ContractError("trusted_native_agreement_response") from None
                         require(set(value)=={"summary","agreement"}
                             and type(value["summary"]) is str and 0<len(value["summary"].strip())<=4000,
                             "trusted_native_agreement_response")
