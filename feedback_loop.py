@@ -42,29 +42,23 @@ def read_commit_identity(repo: str, sha: str, *, permitted: Callable[[], bool]) 
         headers["Authorization"] = "Bearer " + token
     request = Request("https://api.github.com/repos/" + repo + "/git/commits/" + sha,
                       headers=headers, method="GET")
-    try:
-        with build_opener(_NoRedirect()).open(request, timeout=8) as response:
-            raw = response.read(_MAX_BODY + 1)
-        if len(raw) > _MAX_BODY or not permitted():
-            return None
-        value = json.loads(raw)
-        if type(value) is not dict or value.get("sha") != sha:
-            return None
-        tree, parents = value.get("tree"), value.get("parents")
-        if not isinstance(tree, dict) or not isinstance(parents, list):
-            return None
-        tree_sha = tree.get("sha")
-        if not isinstance(tree_sha, str) or not _SHA.fullmatch(tree_sha):
-            return None
-        ids = [p.get("sha") if isinstance(p, dict) else None for p in parents]
-        if any(not isinstance(p, str) or not _SHA.fullmatch(p) for p in ids):
-            return None
-        return {"sha": sha, "tree": tree_sha, "parents": ids}
-    except HTTPError as exc:
-        exc.close()
+    from github_verification_read import read_json
+    value = read_json(request, opener=lambda: build_opener(_NoRedirect()),
+                       max_bytes=_MAX_BODY, permitted=permitted, stage="commit_identity")
+    if value is None:
         return None
-    except (OSError, ValueError, TypeError, RecursionError):
+    if type(value) is not dict or value.get("sha") != sha:
         return None
+    tree, parents = value.get("tree"), value.get("parents")
+    if not isinstance(tree, dict) or not isinstance(parents, list):
+        return None
+    tree_sha = tree.get("sha")
+    if not isinstance(tree_sha, str) or not _SHA.fullmatch(tree_sha):
+        return None
+    ids = [p.get("sha") if isinstance(p, dict) else None for p in parents]
+    if any(not isinstance(p, str) or not _SHA.fullmatch(p) for p in ids):
+        return None
+    return {"sha": sha, "tree": tree_sha, "parents": ids}
 
 
 def repairable(verification: dict | None, ci: dict | None, execution: dict | None) -> bool:
