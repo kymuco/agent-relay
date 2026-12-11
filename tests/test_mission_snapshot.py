@@ -1,4 +1,7 @@
 import unittest
+import io
+import json
+from urllib.error import URLError
 from unittest.mock import patch
 from mission_snapshot import candidate, observe, compact_snapshot, snapshot_status
 from mission_cognition import accumulated_review_prompt
@@ -85,3 +88,29 @@ class SnapshotTests(unittest.TestCase):
         s=compact_snapshot(self.store.latest(policy))
         self.assertEqual(s["state"],"discarded")
         self.assertIsNone(s["head_state"])
+
+    def test_transient_tree_read_recovers_inside_original_claim(self):
+        cp=self.store.claim_snapshot(self.policy)
+        first=dict(sha=cp["base_sha"],tree=cp["base_tree"],parents=[])
+        last=dict(sha=cp["commit_sha"],tree=cp["commit_tree"],parents=[cp["parent_sha"]])
+        def response(sha,entries):
+            return io.BytesIO(json.dumps(dict(sha=sha,truncated=False,
+                                                tree=list(entries.values()))).encode())
+        with patch("mission_snapshot.read_head",return_value=cp["commit_sha"]), \
+             patch("mission_snapshot.read_commit_identity",side_effect=[first,last]), \
+             patch("artifact_registry.build_opener") as opener, \
+             patch("github_verification_read.time.sleep"):
+            get=opener.return_value.open
+            get.side_effect=[URLError("temporary"),response(cp["base_tree"],BEFORE),
+                             response(cp["commit_tree"],AFTER)]
+            o,reason=observe(cp,permitted=lambda:True)
+            self.assertEqual(get.call_count,3)
+            self.assertEqual(get.call_args_list[0].args[0].full_url,
+                             get.call_args_list[1].args[0].full_url)
+        self.assertEqual(reason,"")
+        self.assertEqual(o["head_state"],"matched_at_both_reads")
+        self.assertTrue(self.store.finish_snapshot(cp,self.policy,observation=o))
+        m=self.store.latest(self.policy)
+        for k in ("task_ledger","integration","used_tasks","used_decisions","used_worker_turns"):
+            self.assertEqual(self.m[k],m[k])
+        self.assertIsNone(self.store.claim_snapshot(self.policy))

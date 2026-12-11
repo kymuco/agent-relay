@@ -4859,8 +4859,17 @@ class AgentRelay:
                 stage = 'git remote verification'
                 if self.progress is not None:
                     self.progress.update(work_id, 'verify')
-                verified = verify_remote_branch(
-                    self.work_projects[project], repo, report.branch, report.commit_sha)
+                def check_remote_head():
+                    return verify_remote_branch(
+                        self.work_projects[project], repo, report.branch, report.commit_sha)
+                def observe_remote_head():
+                    if use_gateway:
+                        from github_verification_read import retry_branch_check
+                        return retry_branch_check(check_remote_head,permitted=permitted)
+                    return check_remote_head()
+                verified = observe_remote_head()
+                if not permitted():
+                    return
                 if not verified:
                     raise ValueError('GitHub branch SHA does not match the worker claim')
                 if initial_parallel_base and not previous_sha:
@@ -4877,13 +4886,23 @@ class AgentRelay:
                     stage = 'mission commit lineage'
                     verified = False
                     child = read_commit_identity(repo,report.commit_sha,permitted=permitted)
-                    if (not child or child.get('sha') != report.commit_sha
-                            or child.get('parents') != [expected_parent]
-                            or (use_gateway and child.get('tree') != gateway_result.tree_sha)
-                            or not verify_remote_branch(self.work_projects[project],repo,report.branch,report.commit_sha)):
-                        raise ValueError('Mission commit lineage or remote head mismatch')
                     if not permitted():
                         return
+                    if not child:
+                        LOG.warning("Mission commit lineage · identity_unavailable")
+                        raise ValueError('Mission commit lineage or remote head mismatch')
+                    if child.get('sha') != report.commit_sha or child.get('parents') != [expected_parent]:
+                        LOG.warning("Mission commit lineage · commit_or_parent_mismatch")
+                        raise ValueError('Mission commit lineage or remote head mismatch')
+                    if use_gateway and child.get('tree') != gateway_result.tree_sha:
+                        LOG.warning("Mission commit lineage · expected_tree_mismatch")
+                        raise ValueError('Mission commit lineage or remote head mismatch')
+                    matched = observe_remote_head()
+                    if not permitted():
+                        return
+                    if not matched:
+                        LOG.warning("Mission commit lineage · head_mismatch")
+                        raise ValueError('Mission commit lineage or remote head mismatch')
                     live_mission=self.missions.latest(self._mission_policy(generation))
                     if live_mission and live_mission.get('mission_id')==mission_id:
                         origin=live_mission.get('shared_origin') or {}

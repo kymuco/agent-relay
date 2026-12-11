@@ -193,27 +193,21 @@ def _tree_entries(repo: str, tree_sha: str, *, permitted: Callable[[], bool]) ->
         headers["Authorization"] = "Bearer " + token
     request = Request("https://api.github.com/repos/" + repo + "/git/trees/" + tree_sha
                       + "?recursive=1", headers=headers, method="GET")
-    try:
-        with build_opener(_NoRedirect()).open(request, timeout=8) as response:
-            raw = response.read(_MAX_BODY + 1)
-        if len(raw) > _MAX_BODY or not permitted():
-            return None
-        data = json.loads(raw)
-        if (type(data) is not dict or data.get("sha") != tree_sha
-                or data.get("truncated") is not False or not isinstance(data.get("tree"), list)):
-            return None
-        entries = {}
-        for entry in data["tree"]:
-            if (not isinstance(entry, dict) or not isinstance(entry.get("path"), str)
-                    or entry["path"] in entries):
-                return None
-            entries[entry["path"]] = entry
-        return entries
-    except HTTPError as exc:
-        exc.close()
+    from github_verification_read import read_json
+    data = read_json(request, opener=lambda: build_opener(_NoRedirect()),
+                       max_bytes=_MAX_BODY, permitted=permitted, stage="tree_entries")
+    if data is None:
         return None
-    except (OSError, ValueError, TypeError, RecursionError):
+    if (type(data) is not dict or data.get("sha") != tree_sha
+            or data.get("truncated") is not False or not isinstance(data.get("tree"), list)):
         return None
+    entries = {}
+    for entry in data["tree"]:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("path"), str)
+                or entry["path"] in entries):
+            return None
+        entries[entry["path"]] = entry
+    return entries
 
 
 def register_artifacts(requests: list[dict], repo: str, sha: str, *,
