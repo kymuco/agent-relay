@@ -24,6 +24,9 @@ REPO = "kymuco/agentrelay-gateway-sandbox"
 BASE = "704cfb38ab5b2d35f80dd420a00dfafdba79b8e8"
 TREE = "e8d49a6944e7bbbd5d35673c35cf41ac522dd232"
 REF = "refs/heads/fixture/pa01-continuous-v1"
+DEFECT_REF = "refs/heads/fixture/factory10-defects-v1"
+DEFECT_BASE = "6ebfaccbec8fb856731655e950c169ae2cd68d79"
+DEFECT_TREE = "75f48b0b23268768f8cc17538e780f30618f9492"
 PROJECT_ON = (
     "KERNEL", "TASK_GRAPH", "STEERING", "MISSION_FENCE", "KNOWLEDGE",
     "INTENT", "INTENT_COGNITION", "INTENT_READ_ONLY_ACK", "PLANNING",
@@ -41,11 +44,12 @@ def check_grants(db, now):
                        and created <= expires <= now, "prior_grant_requires_resolution")
 
 
-def check_fixture(root):
+def check_fixture(root, *, defects=False):
+    ref, base = (DEFECT_REF, DEFECT_BASE) if defects else (REF, BASE)
     out = subprocess.run(
-        ["git", "ls-remote", "--exit-code", "https://github.com/" + REPO + ".git", REF],
+        ["git", "ls-remote", "--exit-code", "https://github.com/" + REPO + ".git", ref],
         cwd=root, check=True, capture_output=True, text=True, timeout=30)
-    direct.require(out.stdout.strip() == BASE + "\t" + REF, "fixture_ref_changed")
+    direct.require(out.stdout.strip() == base + "\t" + ref, "fixture_ref_changed")
 
 
 def child_environment(root, parent, config, conversation_id, empty_env):
@@ -176,6 +180,7 @@ validate_profile(c)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--launch", action="store_true")
+    parser.add_argument("--defects", action="store_true", help="Also verify the frozen trial-B root")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     stage = "profile_config"
@@ -189,6 +194,9 @@ def main():
             check_grants(db, int(time.time()))
         stage = "fixture_ref"
         check_fixture(root)
+        if args.defects:
+            stage = "defect_fixture_ref"
+            check_fixture(root, defects=True)
         stage = "child_environment"
         with tempfile.TemporaryDirectory(prefix="agentrelay-10-1b-") as directory:
             empty = Path(directory) / "empty.env"
@@ -198,6 +206,8 @@ def main():
             validate_environment(root, env)
             print("PASS: frozen protected fixture, idle profile, no prior live agency grant",
                   flush=True)
+            if args.defects:
+                print("PASS: defect fixture pinned; explicit objective scope required", flush=True)
             print("Previous work ID:", previous, flush=True)
             print("No grant or task created; Native/peer lanes disabled for this launch.",
                   flush=True)

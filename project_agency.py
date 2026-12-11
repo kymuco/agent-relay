@@ -199,6 +199,10 @@ class AgencyStore:
             if standing:
                 require(standing_authority.clock_valid(db,now),"agency_standing_clock")
             p,o=self._objective(db,oid,owner,policy,writable=True)
+            from project_mission_fence import exists
+            if exists(db,"project_gateway_objective_scopes") and db.execute(
+                    "SELECT 1 FROM project_gateway_objective_scopes WHERE objective_id=?",(oid,)).fetchone():
+                require(gateway_scope_sha256 is not None,"gateway_objective_scope_required")
             require(not missions or policy.execution_enabled,"agency_execution_disabled")
             from project_commitment_mapping import mapped
             require(not missions or not mapped(db,oid),"mapped_commitment_execution_not_admitted")
@@ -208,7 +212,7 @@ class AgencyStore:
                     or p["alias"] in policy.agency_evidence_projects,"agency_runtime_requires_evidence_project")
             if gateway_scope_sha256 is not None:
                 from project_gateway_scope import route_live
-                require(route_live(db,dict(project=p,owner=owner,chat=policy.chat_id,
+                require(route_live(db,dict(project=p,objective=o,owner=owner,chat=policy.chat_id,
                     agent_id=self.kernel.journal.agent_id,generation=policy.generation,
                     gateway_scope_sha256=gateway_scope_sha256),policy),"agency_gateway_route_unavailable")
             require(not paused(db,owner,policy.chat_id,p["alias"],p["repository"]),"agency_project_paused")

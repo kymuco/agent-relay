@@ -128,7 +128,7 @@ class PlanningLane:
             objective_id=oid,goal=o["goal"],criteria=criteria,revision=rev,
             tasks=[tasks[k] for k in sorted(tasks)],steering=self.graph.steering_state(db,oid),recent_intents=intents,
             intent_count=count,intent_watermark=watermark,execution_authorized=False)
-        scope=scoped_planning.scope_context(db,p,owner,policy,self.kernel.journal.agent_id)
+        scope=scoped_planning.scope_context(db,p,owner,policy,self.kernel.journal.agent_id,objective_id=oid)
         if scope is not None:
             context["gateway_scope"]=scope
             from project_adaptive_planning import basis

@@ -10,14 +10,14 @@ from github_gateway_read import (
     BLOB, TREE, DIRECTORY, REGULAR, MAX_TREE_READS, checked_entries, oid,
 )
 from project_kernel import canonical, require
-from project_gateway_scope import registered_scope, normalize
+from project_gateway_scope import registered_for_objective, normalize
 from project_intent_cognition import digest
 
 MAX_FILES = 8
 MAX_SOURCE_BYTES = 48000
 
 
-def scope_context(db, project, owner, policy, agent_id):
+def scope_context(db, project, owner, policy, agent_id, *, objective_id):
     from project_mission_fence import exists
     if not any((alias, repo) == (project["alias"], project["repository"])
                for alias, repo, _ in policy.agency_gateway_projects):
@@ -26,7 +26,7 @@ def scope_context(db, project, owner, policy, agent_id):
             "SELECT 1 FROM project_gateway_scopes WHERE project_id=?",
             (project["id"],)).fetchone():
         return None
-    body, sha = registered_scope(db, project["id"], owner, policy.chat_id, agent_id)
+    body, sha = registered_for_objective(db, project["id"], objective_id, owner, policy.chat_id, agent_id)
     scope = body["scope"]
     require((project["alias"], project["repository"], scope["repository_id"])
             in policy.agency_gateway_projects, "planning_gateway_route_changed")
