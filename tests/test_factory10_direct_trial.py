@@ -57,6 +57,25 @@ class DirectTrialTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "protected_route_changed"):
                 trial.child_environment(root, {}, dict(config, GATEWAY_PROJECTS=""), "main")
 
+    def test_disabled_collaboration_clears_native_mention_bootstrap(self):
+        config = {
+            "AGENT_PROFILE": trial.PROFILE, "WORK_GITHUB_LOGIN": "kymuco",
+            "GATEWAY_PROJECTS": "demo=1484487726", "GATEWAY_MODE": "experimental",
+            "GATEWAY_TRUSTED_NATIVE_ACK": "factory", "ACTION_MODE": "execute",
+            "WORK_CI_VERIFY": "on", "WORK_EXECUTOR": "github",
+            "COLLABORATION_ENABLED": "on",
+            "COLLABORATION_GITHUB_LOGINS": "ragna=kymuco,silverwolf=0xsilverwolf",
+            "COLLABORATION_NATURAL_REPOSITORIES": trial.REPOSITORY,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            env = trial.child_environment(Path(tmp), {
+                "COLLABORATION_GITHUB_LOGINS": "stale=other",
+            }, config, "registered-main")
+        self.assertEqual(env["COLLABORATION_ENABLED"], "off")
+        self.assertEqual(env["COLLABORATION_GITHUB_LOGINS"], "")
+        self.assertEqual(env["COLLABORATION_NATURAL_REPOSITORIES"], "")
+        self.assertTrue(config["COLLABORATION_GITHUB_LOGINS"])
+
     def test_mapping_does_not_silently_replace_scope(self):
         self.assertEqual(trial.append_mapping("demo=a;live09=b", "live09", "b"),
                          "demo=a;live09=b")
