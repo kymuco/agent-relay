@@ -133,8 +133,12 @@ def retry_branch_check(check, *, permitted):
             if isinstance(exc, RuntimeError) and str(exc)!="git verification command failed":
                 raise
             LOG.warning("GitHub verification read · git_branch · command_unavailable · attempt %s/2",attempt)
-            if attempt==2 or not _pause(1, permitted):
+            if not permitted():
+                return False
+            if attempt==2:
                 raise
+            if not _pause(1, permitted):
+                return False
         else:
             if not permitted():
                 return False
