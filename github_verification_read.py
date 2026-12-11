@@ -8,6 +8,7 @@ credentials, URLs or exception text.
 import http.client
 import json
 import ssl
+import subprocess
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -115,3 +116,29 @@ def read_json(request, *, opener, max_bytes, permitted, stage):
         if not again or not _pause(max(delay, BACKOFF[attempt-1]), permitted):
             return None
     return None
+
+
+def retry_branch_check(check, *, permitted):
+    """Re-observe an exact ref only when the Git read command failed.
+
+    A successful command returning a different head is negative evidence,
+    not a network exception. Never retry a scope/origin validation error.
+    """
+    for attempt in range(1, 3):
+        if not permitted():
+            return False
+        try:
+            matched = check()
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, RuntimeError) and str(exc)!="git verification command failed":
+                raise
+            LOG.warning("GitHub verification read · git_branch · command_unavailable · attempt %s/2",attempt)
+            if attempt==2 or not _pause(1, permitted):
+                raise
+        else:
+            if not permitted():
+                return False
+            if matched is True and attempt>1:
+                LOG.info("GitHub verification read recovered · git_branch · attempt %s",attempt)
+            return matched is True
+    return False
