@@ -242,6 +242,10 @@ class PlanningLane:
             c["context"]["gateway_scope"],snapshot)==row[1],"planning_source_changed")
 
     def turn(self,c,*,send=None,source=None):
+        if scoped_planning.required(c):
+            sha=scoped_planning.validate_snapshot(c["context"]["gateway_scope"],source)
+            with self.kernel.transaction() as db:
+                self._check_source(db,c,{"source_sha256":sha})
         sender=self.send if send is None else send
         result=sender(prompt(c,source),purpose="project.planning",client=self.client,
             conversation=None,temporary=False,verify_final_text=True)
