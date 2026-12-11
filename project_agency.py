@@ -208,7 +208,7 @@ class AgencyStore:
                     or p["alias"] in policy.agency_evidence_projects,"agency_runtime_requires_evidence_project")
             if gateway_scope_sha256 is not None:
                 from project_gateway_scope import route_live
-                require(route_live(db,dict(project=p,owner=owner,chat=policy.chat_id,
+                require(route_live(db,dict(project=p,objective=o,owner=owner,chat=policy.chat_id,
                     agent_id=self.kernel.journal.agent_id,generation=policy.generation,
                     gateway_scope_sha256=gateway_scope_sha256),policy),"agency_gateway_route_unavailable")
             require(not paused(db,owner,policy.chat_id,p["alias"],p["repository"]),"agency_project_paused")
