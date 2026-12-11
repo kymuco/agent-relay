@@ -42,6 +42,17 @@ class StandingTrialTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "fixture_ref_changed"):
                     trial.check_fixture(Path("."))
 
+    def test_defect_fixture_exact_ref_no_fallback(self):
+        expected = trial.DEFECT_BASE + "\t" + trial.DEFECT_REF + "\n"
+        with patch.object(trial.subprocess, "run",
+                          return_value=SimpleNamespace(stdout=expected)) as run:
+            trial.check_fixture(Path("."), defects=True)
+            self.assertEqual(run.call_args.args[0][-1], trial.DEFECT_REF)
+        with patch.object(trial.subprocess, "run",
+                          return_value=SimpleNamespace(stdout=trial.BASE+"\t"+trial.REF)):
+            with self.assertRaisesRegex(ValueError, "fixture_ref_changed"):
+                trial.check_fixture(Path("."), defects=True)
+
     def test_environment_retains_protected_scope_and_disables_opaque_routes(self):
         config = {
             "AGENT_PROFILE": trial.direct.PROFILE,
