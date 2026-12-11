@@ -35,11 +35,16 @@ def live(db,origin,c,policy,now):
     if parent is None:
         return False
     g,r=parent
+    ctx=c["context"]
+    scope=ctx.get("gateway_scope")
     if "gateway_scope_sha256" in g:
         from project_gateway_scope import route_live
-        if not route_live(db,g,policy):
+        if (not route_live(db,g,policy) or not isinstance(scope,dict)
+                or scope.get("scope_sha256")!=g["gateway_scope_sha256"]):
             return False
-    ctx=c["context"]
+    elif scope is not None:
+        # A legacy local planning grant does not authorize protected source egress.
+        return False
     runtime=g.get("runtime_policy")
     if runtime!=origin.get("runtime_policy") or runtime not in (None,RUNTIME_POLICY) or (
             runtime is not None and not policy.agency_runtime_enabled):

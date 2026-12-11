@@ -5859,8 +5859,29 @@ class AgentRelay:
         decision=cid=None
         try:
             if self._run_permitted(generation) and lane.live(claim,self._mission_policy(generation)):
-                from project_cognitive_runtime import turn
-                decision,cid=turn(self,lane,claim,generation,"project.planning")
+                from project_cognitive_runtime import turn, enabled as durable_project
+                from project_gateway_planning import required, observe
+                if required(claim):
+                    from gateway_isolation import isolated
+                    from gateway_runtime import GatewayRuntime
+                    from github_gateway_mutation import GitHubMutationAdapter
+                    route=self._gateway_runtime
+                    if (not isolated(self) or type(route) is not GatewayRuntime
+                            or type(route.adapter) is not GitHubMutationAdapter
+                            or not route.bridge.agency_enabled or durable_project(self)):
+                        raise ValueError("planning_source_route_denied")
+                    def permitted():
+                        return (self._run_permitted(generation)
+                                and lane.live(claim,self._mission_policy(generation)))
+                    source=observe(route.adapter,claim["context"]["gateway_scope"],permitted=permitted)
+                    saved=self.control.admit(generation,lambda:lane.record_source(
+                        claim,self._mission_policy(generation),source))
+                    if saved is not True or not permitted():
+                        raise ValueError("planning_source_admission_denied")
+                    LOG.info("Scoped project planning source verified · %s files",len(source["files"]))
+                    decision,cid=lane.turn(claim,source=source)
+                else:
+                    decision,cid=turn(self,lane,claim,generation,"project.planning")
         except Exception as exc:
             LOG.warning("Project planning failed (%s)",type(exc).__name__)
         try:
