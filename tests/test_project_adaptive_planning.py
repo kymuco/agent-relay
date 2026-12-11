@@ -206,12 +206,17 @@ class AdaptiveTests(TestCase):
     def test_exhausted_planning_budget_does_not_bypass_new_direction(self):
         self.complete()
         f=self.a.f
-        # Exercise rolling capacity independently from provider work.
+        # Profile-wide capacity includes debits from other objectives and
+        # revoked parents. Exercise that primitive, not provider work.
+        other=f.k.objective(f.pid,"Other objective",["Pass"],owner=10,policy=f.p,message_id=100)
+        other_grant=f.a.start_standing(other,self.a.sha,owner=10,policy=f.p,
+                                       message_id=101,planning=True)
         with f.k.transaction(write=True) as db:
             for i in range(WINDOW_LIMITS["plan"]-1):
-                self.assertIsNotNone(f.a.reserve(db,self.s.gid,"plan",f"{i+100:064x}",f.p))
+                self.assertIsNotNone(f.a.reserve(db,other_grant,"plan",f"{i+100:064x}",f.p))
+        f.a.revoke(other_grant,owner=10,policy=f.p,message_id=102)
         self.assertEqual(self.preview()["reason"],"ready_task_continuation")
         f.n.remember(f.pid,dict(base_revision=0,kind="decision",title="New constraint",
-                     body="Require reconsideration"),owner=10,policy=f.p,message_id=100)
+                     body="Require reconsideration"),owner=10,policy=f.p,message_id=103)
         self.assertEqual(self.preview()["reason"],"continuous_plan_not_admitted")
         self.assertIsNone(self.a.tick())
