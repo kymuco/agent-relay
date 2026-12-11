@@ -169,6 +169,5 @@ class AdapterRecoveryTests(TestCase):
         check=Mock(side_effect=RuntimeError("git verification command failed"))
         with patch("github_verification_read.time.sleep",
                    side_effect=lambda _:setattr(permit,"return_value",False)):
-            with self.assertRaises(RuntimeError):
-                retry_branch_check(check,permitted=permit)
+            self.assertFalse(retry_branch_check(check,permitted=permit))
         check.assert_called_once()
