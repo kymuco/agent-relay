@@ -647,6 +647,50 @@ class NaturalTests(unittest.TestCase):
         self.assertEqual(restored.factory_agreement_assessments(REPO,now=now+2),[])
         self.assertFalse(restored.record_agreement_assessment(context,proposal,now=now+2))
 
+    def test_standing_agreement_attempt_survives_handled_mention_and_restart(self):
+        from datetime import datetime,timezone
+        from factory_contribution import ContributionGrant
+        now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+        self.store.mention_login="kymuco"
+        grant=ContributionGrant("demo",REPO,99,"ragna",1,"silverwolf",2,
+                                "kymuco","Improve recovery tests")
+        self.git.comments=[message(1,11,"@kymuco I propose tests for you, code for me",updated=LATER)]
+        def request(path):
+            if path=="/user":
+                return {"id":1,"login":"kymuco"},""
+            return self.git.request(path)
+        self.reader=NaturalReader(self.store,request)
+        self.scan(now)
+        self.assertEqual(self.store.pending_agreement_attempts(grant,now=now),[])
+        event,=self.store.pending_idle_attention(REPO,now=now)
+        self.assertTrue(self.store.claim_idle_attention(event,now=now))
+        self.store.settle_idle_attention(event,returned=True)
+        # The actual reply arrives in a subsequent scan. The handled incoming
+        # mention must not be replayed, but the new bilateral context can be assessed.
+        self.git.comments.append(message(1,12,"@0xsilverwolf Agreed: tests for me, code for you",
+                                         user=1,updated=LATER))
+        self.scan(now+1)
+        self.assertEqual(self.store.pending_idle_attention(REPO,now=now+1),[])
+        context,=self.store.pending_agreement_attempts(grant,now=now+1)
+        self.assertTrue(self.store.claim_agreement_attempt(grant,context,now=now+1))
+        self.assertFalse(self.store.claim_agreement_attempt(grant,context,now=now+1))
+        self.assertTrue(self.store.agreement_attempt_current(grant,context,now=now+1))
+        self.store.settle_agreement_attempt(context,returned=False)
+        restored=NaturalStore(self.path,"ragna",ACCOUNTS,[REPO,OTHER])
+        restored.mention_login="kymuco"
+        self.assertEqual(restored.pending_agreement_attempts(grant,now=now+1),[])
+        self.assertFalse(restored.agreement_attempt_current(grant,context,now=now+1))
+        self.git.comments.append(message(1,13,"@kymuco Confirmed, the split is final",updated=LATER))
+        self.scan(now+2)
+        newer,=restored.pending_agreement_attempts(grant,now=now+2)
+        self.assertNotEqual(newer,context)
+        self.assertFalse(restored.claim_agreement_attempt(grant,context,now=now+2))
+        self.assertTrue(restored.claim_agreement_attempt(grant,newer,now=now+2))
+        self.git.comments.append(message(1,14,"Third-party objection",user=3,updated=LATER))
+        self.scan(now+3)
+        self.assertFalse(restored.agreement_attempt_current(grant,newer,now=now+3))
+        self.assertEqual(restored.pending_agreement_attempts(grant,now=now+3),[])
+
     def test_agreement_context_rejects_one_sided_or_ambiguous_discussion(self):
         from datetime import datetime,timezone
         now=int(datetime.strptime(LATER,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())

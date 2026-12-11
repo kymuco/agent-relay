@@ -78,6 +78,29 @@ def inspect_db(path, repo, now):
                 records.append(dict(record_sha256=hashlib.sha256(raw).hexdigest(),
                                     **safe_fields(json.loads(raw))))
             output["records"][table] = dict(count=count, truncated=count > 32, latest=records)
+        # The new ledger is optional for older runtime snapshots. Report only
+        # fixed states, numeric IDs, digests and times, never conversation text.
+        for table, id_field, digest_field in (
+                ("factory_idle_attention", "remote_id", "revision"),
+                ("factory_agreement_attempts", "surface_id", "context_sha256")):
+            exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                                (table,)).fetchone()
+            if not exists:
+                continue
+            args = (repo, rid[0])
+            count = db.execute(f"SELECT count(*) FROM {table} WHERE repo=? AND repository_id=?",
+                               args).fetchone()[0]
+            latest = []
+            for item_id, digest, stamp, state in db.execute(
+                    f"SELECT {id_field},{digest_field},claimed_at,state FROM {table} "
+                    "WHERE repo=? AND repository_id=? ORDER BY claimed_at DESC,rowid DESC LIMIT 32",
+                    args):
+                if (type(item_id) is int and item_id > 0 and type(digest) is str
+                        and HEX.fullmatch(digest) and type(stamp) is int
+                        and state in ("claimed","returned","unknown")):
+                    latest.append({id_field:item_id,digest_field:digest,
+                                   "claimed_at":stamp,"state":state})
+            output["records"][table] = dict(count=count,truncated=count>32,latest=latest)
         total, local = db.execute("SELECT count(*),coalesce(sum(CASE WHEN repo=? THEN 1 ELSE 0 END),0) FROM factory_resource_turns WHERE reserved_at>?", (repo, now-86400)).fetchone()
         output["reserved_turns_24h"] = dict(profile=total, repository=local)
         return output

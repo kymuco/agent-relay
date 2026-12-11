@@ -632,6 +632,60 @@ class MixedWorkersTests(TestCase):
             factory_contribution_current=Mock(return_value=True))
         return grant,reservations
 
+    def test_standing_offer_uses_exact_address_and_keeps_execution_host_owned(self):
+        event=self.proactive_fixture()
+        self.autonomous_fixture()
+        self.config.collaboration_github_logins="ragna=kymuco,silverwolf=0xsilverwolf"
+        with self.fake_send():
+            self.workers.attend(self.host,event,0,project="native",repo="owner/native",
+                claim=lambda:True,idle=lambda:True,proactive_offer=True)
+        prompt=self.calls[-1][1]
+        self.assertIn("MUST be @0xsilverwolf",prompt)
+        self.assertIn("do not ask for another owner approval",prompt)
+        self.assertIn("only Host may do so",prompt)
+        self.assertIn("Do not start work",prompt)
+        self.assertEqual(self.work.admission_snapshot()["status"],"idle")
+
+    def test_independent_standing_assessment_is_read_only_and_scope_bound(self):
+        import json
+        grant,_=self.autonomous_fixture()
+        natural=self.host.natural_collaboration
+        context=dict(repository=grant.repository,number=3,surface_id=103)
+        proposal=dict(goal="Recovery",responsibilities={"ragna":"Tests","silverwolf":"Code"},
+                      evidence=[10,11])
+        natural.pending_agreement_attempts=Mock(side_effect=[[context],[]])
+        natural.claim_agreement_attempt=Mock(return_value=True)
+        natural.agreement_attempt_current=Mock(return_value=True)
+        natural.record_agreement_assessment=Mock(return_value=True)
+        natural.settle_agreement_attempt=Mock()
+        response=SimpleNamespace(text=json.dumps(dict(summary="Observed",agreement=proposal)))
+        with patch.object(self.workers,"_send_locked",return_value=response) as send:
+            self.assertTrue(self.workers.try_assess_agreement(self.host,0))
+            self.assertFalse(self.workers.try_assess_agreement(self.host,0))
+            self.assertEqual(send.call_count,1)
+            self.assertIs(send.call_args.args[2],self.coordinator)
+            self.assertIn("do not call tools",send.call_args.args[1])
+            self.assertIn("never execution authority",send.call_args.args[1])
+            natural.record_agreement_assessment.assert_called_once()
+            self.assertEqual(natural.record_agreement_assessment.call_args.args,(context,proposal))
+            natural.settle_agreement_attempt.assert_called_once_with(context,returned=True)
+            self.config.factory_autonomous_contributions=()
+            self.assertFalse(self.workers.try_assess_agreement(self.host,0))
+            self.assertEqual(send.call_count,1)
+        self.assertEqual(self.work.admission_snapshot()["status"],"idle")
+        self.assertFalse(self.host._native_worker_lock.locked())
+
+    def test_response_failure_reports_only_fixed_contract_code(self):
+        from cognitive_response_contract import ContractError
+        params=dict(model="gpt-6-2-thinking",reasoning_effort="high",conversation="old-controller")
+        kwargs=dict(live=lambda:True,state=lambda *a,**k:None)
+        with self.fake_send(wrong=True):
+            with self.assertRaisesRegex(ContractError,"^trusted_native_response_identity$"):
+                self.workers._send_locked("coordinator","test",self.coordinator,params,**kwargs)
+        with patch.object(BrowserlessHTTPClient,"send",side_effect=ValueError("private payload")):
+            with self.assertRaisesRegex(ValueError,"^trusted_native_response_unavailable$"):
+                self.workers._send_locked("coordinator","test",self.coordinator,params,**kwargs)
+
     def test_resource_budget_fences_autonomous_transport_but_not_owner_lane(self):
         from factory_resource_management import ResourceLimits
         h=self.host

@@ -218,3 +218,43 @@ that model-chosen writes respected every semantic constraint. Read
 the actual diffs. Budget is local reserved sends, not tokens/cost or
 a global fleet limit. Live acceptance requires both real Hosts and
 their own independently verified GitHub/ChatGPT sessions.
+
+
+## Factory-09a: first live trial stabilization
+
+The first real trial (2026-12-11) observed Ragna's authored initiative
+Issue #2 in kymuco/factory-live-09 and Silver Wolf's proactive reply,
+without an owner task. No agreement or contribution was admitted. The
+reply started with a display name, not the exact leading GitHub mention
+required by the observer; both agents also incorrectly suggested another
+owner approval. Two generic ValueError warnings were observed; their
+original underlying causes remain unknown.
+
+This stabilization retains the exact mention rule. Permitted responses
+must start with the verified peer's mapped @login. The standing grant
+is explained explicitly; no new permissions or owner identity are
+inferred. In standing-grant mode, a separate read-only assessment of the
+current bilateral conversation can occur after a handled direct mention.
+It requires both authors' comments, a fresh addressed peer comment and
+the existing exact grant/scope checks. Its context digest is consumed
+before the call; null or uncertain returns are never automatically
+retried against the same context. Current observation must still match
+at settlement; the existing contribution admission gate remains in force.
+Review-only assistance does not establish a two-contribution work plan.
+Do not confuse the model interpretation with independently verified consent.
+
+The console logs bounded activity, lane and model transport phase,
+and allowlisted contract failure codes; no raw exception payload or
+private response text is logged. A returned model response is not proof
+of a GitHub mutation. The evidence collector also shows the bounded
+attention and agreement-attempt ledgers. Original databases, claims,
+budgets and initiative receipts must be preserved.
+
+For another trial, stop both hosts, update to the exact tested commit,
+and keep the same isolated profile and scope. The old unaddressed
+comment is not automatically replayed; a fresh addressed peer comment
+is required. Any operator-requested recovery comment must be recorded
+as an intervention, not a new autonomous start. A completely clean
+autonomous repeat requires a fresh approved test scope. Do not reset
+SQLite or fabricate peer-authored messages. Existing standing-grant
+and initiative cooldown restrictions remain unchanged.

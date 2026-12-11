@@ -191,6 +191,12 @@ class NaturalStore:
                 repo TEXT,repository_id INTEGER,surface_id INTEGER,peer TEXT,
                 context_sha256 TEXT,recorded_at INTEGER,body BLOB NOT NULL,
                 PRIMARY KEY(repo,repository_id,surface_id,peer,context_sha256))""")
+            # A read-only bilateral interpretation consumes one exact observed
+            # context before dispatch, even on a null or uncertain result.
+            db.execute("""CREATE TABLE IF NOT EXISTS factory_agreement_attempts (
+                repo TEXT,repository_id INTEGER,surface_id INTEGER,peer TEXT,
+                context_sha256 TEXT,claimed_at INTEGER,state TEXT NOT NULL,
+                PRIMARY KEY(repo,repository_id,surface_id,peer,context_sha256))""")
             # One contribution per local agent and observed surface. A later
             # interpretation or uncertain launch cannot silently reset the claim.
             db.execute("""CREATE TABLE IF NOT EXISTS factory_contributions (
@@ -406,6 +412,85 @@ class NaturalStore:
         with closing(self.connect()) as db:
             db.execute("BEGIN")
             return self._agreement_context(db,repo,number,peer,now)
+
+    def _agreement_attempt_key(self,context):
+        return (context["repository"],context["repository_id"],context["surface_id"],
+                context["peer"],hashlib.sha256(encode(context)).hexdigest())
+
+    def _agreement_attempt_eligible(self,db,grant,context,now):
+        if (context["repository"]!=grant.repository.casefold()
+                or context["repository_id"]!=grant.repository_id
+                or context["agent"]!=grant.agent or context["peer"]!=grant.peer
+                or self.accounts.get(grant.agent)!=grant.account_id
+                or self.accounts.get(grant.peer)!=grant.peer_account_id
+                or self.mention_login!=grant.github_login):
+            return False
+        # This is an assessment of an already observed addressed conversation,
+        # not a new permission for general discussion or historic backfill.
+        pattern=re.compile(r"^ {0,3}@"+re.escape(self.mention_login)+r"(?=$|[ \t\r\n:,.!?])",
+                           re.IGNORECASE)
+        if not any(c["actor"]==grant.peer and pattern.match(c["text"])
+                and 0<=now-int(datetime.strptime(c["updated_at"],"%Y-%m-%dT%H:%M:%SZ")
+                    .replace(tzinfo=timezone.utc).timestamp())<=900
+                for c in context["comments"]):
+            return False
+        key=self._agreement_attempt_key(context)
+        for table in ("factory_agreement_attempts","factory_agreement_assessments"):
+            if db.execute(f"""SELECT 1 FROM {table} WHERE repo=? AND repository_id=?
+                AND surface_id=? AND peer=? AND context_sha256=?""",key).fetchone():
+                return False
+        return db.execute("""SELECT 1 FROM factory_contributions WHERE repo=?
+            AND repository_id=? AND surface_id=?""",key[:3]).fetchone() is None
+
+    def pending_agreement_attempts(self,grant,*,now):
+        repo=self.allowed(grant.repository)
+        # The ordinary mention observer retains both handled and unhandled
+        # revisions here. A handled mention may need a fresh interpretation
+        # after our own reply appears in the scan.
+        view=self.factory_mentions(repo,limit=8,attention_now=now)
+        if view is None:
+            return []
+        result=[]
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            for event in view["mentions"]:
+                if (event["object_kind"]!="comment" or event["sender"]!=grant.peer
+                        or event["repository_id"]!=grant.repository_id):
+                    continue
+                context=self._agreement_context(db,repo,event["number"],grant.peer,now)
+                if (context is not None and context not in result
+                        and any(c["remote_id"]==event["remote_id"]
+                                and c["revision"]==event["revision_sha256"]
+                                for c in context["comments"])
+                        and self._agreement_attempt_eligible(db,grant,context,now)):
+                    result.append(context)
+        return result
+
+    def claim_agreement_attempt(self,grant,context,*,now):
+        repo=self.allowed(grant.repository)
+        with closing(self.connect()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            if (self._agreement_context(db,repo,context["number"],grant.peer,now)!=context
+                    or not self._agreement_attempt_eligible(db,grant,context,now)):
+                return False
+            return db.execute("""INSERT OR IGNORE INTO factory_agreement_attempts
+                VALUES (?,?,?,?,?,?,'claimed')""",(*self._agreement_attempt_key(context),now)).rowcount==1
+
+    def agreement_attempt_current(self,grant,context,*,now):
+        repo=self.allowed(grant.repository)
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            return (self._agreement_context(db,repo,context["number"],grant.peer,now)==context
+                    and db.execute("""SELECT state FROM factory_agreement_attempts WHERE
+                    repo=? AND repository_id=? AND surface_id=? AND peer=? AND context_sha256=?""",
+                    self._agreement_attempt_key(context)).fetchone()==("claimed",))
+
+    def settle_agreement_attempt(self,context,*,returned):
+        with closing(self.connect()) as db,db:
+            db.execute("""UPDATE factory_agreement_attempts SET state=? WHERE repo=?
+                AND repository_id=? AND surface_id=? AND peer=? AND context_sha256=?
+                AND state='claimed'""",("returned" if returned else "unknown",
+                    *self._agreement_attempt_key(context)))
 
     def record_agreement_assessment(self,context,proposal,*,now):
         """Persist a model interpretation, not acceptance or execution authority."""
