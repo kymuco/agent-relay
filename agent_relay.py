@@ -3302,13 +3302,31 @@ class AgentRelay:
                     return
                 if workers.try_autonomous_contribution(self,generation):
                     return
+                if permitted() and workers.try_assess_agreement(self,generation):
+                    return
                 if permitted() and getattr(self.config,"factory_project_initiatives",False):
                     if workers.try_project_initiative(self,generation):
                         return
                 if permitted() and getattr(self.config,"factory_project_ownership",False):
                     workers.try_project_ownership(self,generation)
         except Exception as exc:
-            LOG.warning("Idle attention deferred (%s)",type(exc).__name__)
+            # Log only fixed locally defined codes. Exception text may contain
+            # private responses, credentials or connector payloads.
+            from cognitive_response_contract import ContractError
+            safe_codes={
+                "trusted_native_route","trusted_native_stale","trusted_native_ack",
+                "trusted_native_activity_ack","trusted_native_activity_return",
+                "trusted_native_response_identity","trusted_native_response_model",
+                "trusted_native_response_effort","trusted_native_response_finish",
+                "trusted_native_attention_response","trusted_native_agreement_response",
+                "factory_resource_stale","factory_resource_exhausted",
+                "trusted_native_attention_scope","trusted_native_proactive_scope",
+                "trusted_native_response"
+            }
+            code=(str(exc) if type(exc) is ContractError and str(exc) in safe_codes
+                else "trusted_native_response_unavailable" if type(exc) is ValueError
+                and str(exc)=="trusted_native_response_unavailable" else "unspecified")
+            LOG.warning("Idle attention deferred (%s; %s)",type(exc).__name__,code)
 
     def _tick_natural_observation(self):
         reader=getattr(self,"_natural_reader",None)
