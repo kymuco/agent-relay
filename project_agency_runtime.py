@@ -4,6 +4,7 @@ No model calls, remote operations, or in-memory authority. Existing
 planning/native lanes consume the atomically admitted child.
 """
 from project_agency_planning import admit as admit_plan
+from relay_logging import LOG
 
 
 class ActivityRuntime:
@@ -28,6 +29,8 @@ class ActivityRuntime:
                 oid=admit_plan(self.discovery,*args,**kw)
             else:
                 oid=self.admission.admit(*args,**kw)["mission_id"]
+                if v["reason"]=="ready_task_continuation":
+                    LOG.info("Adaptive planning · approved plan continued after settled result · %s",oid)
             return dict(kind=kind,operation_id=oid,grant_id=v["grant_id"],
                 opportunity=c["opportunity"],execution_observed=False)
         return None
