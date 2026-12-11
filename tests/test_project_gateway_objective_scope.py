@@ -6,7 +6,6 @@ from unittest import TestCase
 from github_gateway_read import oid as blob_oid
 from project_gateway_scope import ProjectGatewayScope, digest
 from project_kernel import canonical
-from project_standing_authority import WINDOW_LIMITS
 import test_project_gateway_admission as fixture
 from test_project_gateway_planning import op
 
@@ -154,3 +153,10 @@ class ObjectiveScopeTests(TestCase):
         self.f.l.request(another,owner=10,policy=self.p,message_id=25)
         with self.assertRaisesRegex(ValueError,"gateway_objective_not_fresh"):
             self.register(oid=another,msg=26)
+
+    def test_pinned_objective_cannot_use_legacy_allowance(self):
+        self.register()
+        for plans,missions in ((1,0),(0,1)):
+            with self.assertRaisesRegex(ValueError,"gateway_objective_scope_required"):
+                self.f.a.start(self.oid,10,plans,missions,owner=10,policy=self.p,message_id=22)
+        self.assertIsNone(self.a.tick())
