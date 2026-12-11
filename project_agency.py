@@ -199,6 +199,10 @@ class AgencyStore:
             if standing:
                 require(standing_authority.clock_valid(db,now),"agency_standing_clock")
             p,o=self._objective(db,oid,owner,policy,writable=True)
+            from project_mission_fence import exists
+            if exists(db,"project_gateway_objective_scopes") and db.execute(
+                    "SELECT 1 FROM project_gateway_objective_scopes WHERE objective_id=?",(oid,)).fetchone():
+                require(gateway_scope_sha256 is not None,"gateway_objective_scope_required")
             require(not missions or policy.execution_enabled,"agency_execution_disabled")
             from project_commitment_mapping import mapped
             require(not missions or not mapped(db,oid),"mapped_commitment_execution_not_admitted")
