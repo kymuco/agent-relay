@@ -72,22 +72,16 @@ def read_head(repo,branch,*,permitted):
         headers["Authorization"]="Bearer "+token
     request=Request("https://api.github.com/repos/"+repo+"/git/ref/heads/"+quote(branch,safe="/"),
                     headers=headers,method="GET")
-    try:
-        with build_opener(_NoRedirect()).open(request,timeout=8) as response:
-            data=response.read(65537)
-        if len(data)>65536 or not permitted():
-            return None
-        value=json.loads(data)
-        obj=value.get("object") if isinstance(value,dict) else None
-        if (not isinstance(obj,dict) or value.get("ref")!=ref or obj.get("type")!="commit"
-                or not sha(obj.get("sha"))):
-            return None
-        return obj["sha"]
-    except HTTPError as exc:
-        exc.close()
+    from github_verification_read import read_json
+    value = read_json(request, opener=lambda: build_opener(_NoRedirect()),
+                       max_bytes=65536, permitted=permitted, stage="branch_head")
+    if value is None:
         return None
-    except (OSError,ValueError,TypeError,RecursionError):
+    obj=value.get("object") if isinstance(value,dict) else None
+    if (not isinstance(obj,dict) or value.get("ref")!=ref or obj.get("type")!="commit"
+            or not sha(obj.get("sha"))):
         return None
+    return obj["sha"]
 
 
 def observe(cp,*,permitted):
