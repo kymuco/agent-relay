@@ -198,8 +198,11 @@ class OpportunityDiscovery:
                 result["candidate"]["gateway_contract"]=gateway
             return result
         # No admissible ready task: do not hide the unreviewed final signal.
-        if needs_plan and carry:
-            return offer_plan()
+        if carry:
+            if needs_plan:
+                return offer_plan()
+            result["reason"]="settled_replanning_capacity_unavailable"
+            return result
         result["reason"]=("gateway_task_route_not_admitted" if gateway_pending else
             "ready_tasks_already_attempted" if ready else "no_ready_tasks")
         return result
