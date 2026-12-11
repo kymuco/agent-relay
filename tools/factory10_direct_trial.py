@@ -160,6 +160,8 @@ def child_environment(root, parent, config, conversation_id):
         "COLLABORATION_NATURAL_REPOSITORIES": "",
         "COLLABORATION_REPOSITORIES": "",
         "COLLABORATION_GITHUB_THREADS": "",
+        # Native mention bootstrap checks this mapping even when collaboration is off.
+        "COLLABORATION_GITHUB_LOGINS": "",
         "PEER_REPLY_MODE": "off",
         "PEER_BOT_USERNAMES": "",
         "PEER_BOT_IDS": "",
@@ -187,6 +189,8 @@ def main():
             "from agent_relay import Config; from gateway_bootstrap import factory_from_env;"
             "from gateway_isolation import validate_profile; import os;"
             "c=Config.from_env(); assert factory_from_env(os.environ,c) is not None;"
+            "assert not c.collaboration_enabled and not c.collaboration_github_logins "
+            "and not c.collaboration_natural_repositories;"
             "validate_profile(c)"
         )
         result = subprocess.run([sys.executable, "-c", validation],
