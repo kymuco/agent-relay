@@ -10,6 +10,7 @@ from project_mission_fence import fingerprint
 from project_task_graph import readiness,validate_graph
 from project_agency import MAX_LIVE,RUNTIME_POLICY,permits_kind
 import project_standing_authority as standing_authority
+import project_adaptive_planning as adaptive_planning
 
 ACTIONABLE=("requirement","direction","prohibition","preference","assignment","unclear")
 
@@ -64,6 +65,10 @@ class OpportunityDiscovery:
             intent_count=context["intent_count"],intent_watermark=context["intent_watermark"],
             recent_intents=intents,knowledge=context.get("knowledge"),
             terminal_missions=cls._terminal_missions(db,oid))
+        if "adaptive_planning" in context:
+            signal=dict(schema="project.plan.opportunity.v2",
+                direction=adaptive_planning.direction(context),
+                terminal_missions=cls._terminal_missions(db,oid))
         if "task_results" in context:
             signal["task_results"]=context["task_results"]
         if "commitment_mapping" in context:
@@ -100,30 +105,46 @@ class OpportunityDiscovery:
                 raise
             result["reason"]="planning_context_limit"
             return result
-        op=digest(self._plan_signal(db,oid,ctx))
+        plan_op=digest(self._plan_signal(db,oid,ctx))
         context_sha=digest(ctx)
-        if v["eligible"]["plan"] and not self._used(db,oid,"plan",op):
-            result.update(reason="new_planning_signal",candidate=dict(kind="plan",opportunity=op,
+        adaptive=(standing_authority.is_standing(g) and permits_kind(g,"plan")
+                  and "adaptive_planning" in ctx)
+        # A scoped plan reads a settled objective. Owner steering, stop and
+        # revocation still act through their own immediate fences.
+        if adaptive and adaptive_planning.active_objective(db,oid):
+            result["reason"]="active_mission_settlement_pending"
+            return result
+        plan_used=self._used(db,oid,"plan",plan_op)
+        needs_plan=v["eligible"]["plan"] and not plan_used
+
+        def offer_plan():
+            result.update(reason="new_planning_signal",candidate=dict(kind="plan",opportunity=plan_op,
                 context_sha256=context_sha,graph_revision=ctx["revision"]))
             return result
+
+        carry=(adaptive and not plan_used and v["eligible"]["mission"]
+               and not result["pending_intents"] and adaptive_planning.can_continue(db,g,ctx))
+        if needs_plan and not carry:
+            return offer_plan()
         if not v["eligible"]["mission"]:
             result["reason"]="no_new_planning_signal"
             return result
         if result["pending_intents"]:
             result["reason"]="human_intent_unresolved"
             return result
-        if automatic:
+        if automatic or adaptive:
             if g.get("settlement_policy") is None or ("gateway_scope_sha256" not in g
                     and g["project"]["alias"] not in policy.agency_evidence_projects):
                 result["reason"]="continuous_evidence_unavailable"
                 return result
-            # A mixed grant cannot proceed from a failed/stale plan or
-            # bypass an unreviewed new signal by exhausting its plan budget.
-            if permits_kind(g,"plan") and not db.execute("""SELECT 1 FROM project_agency_debits d
+            # An exact successful plan remains the default. Scoped standing
+            # continuation is permitted only for verified positive settlement
+            # deltas; a failed/stale plan or new direction never qualifies.
+            if permits_kind(g,"plan") and not carry and not db.execute("""SELECT 1 FROM project_agency_debits d
                 JOIN project_agency_plan_bindings b ON b.debit_id=d.id
                 JOIN project_planning_requests p ON p.id=b.request_id
                 WHERE d.objective_id=? AND d.kind='plan' AND d.opportunity=?
-                AND p.state IN ('applied','no_change')""",(oid,op)).fetchone():
+                AND p.state IN ('applied','no_change')""",(oid,plan_op)).fetchone():
                 result["reason"]="continuous_plan_not_admitted"
                 return result
         # Stored active state can be expired but not refreshed. Read-only
@@ -162,7 +183,7 @@ class OpportunityDiscovery:
             if db.execute("""SELECT 1 FROM project_task_mission_bindings
                 WHERE objective_id=? AND task_key=? AND fingerprint=?""",(oid,t["key"],fp)).fetchone():
                 continue
-            if automatic and db.execute("""SELECT 1 FROM project_task_mission_bindings b
+            if (automatic or adaptive) and db.execute("""SELECT 1 FROM project_task_mission_bindings b
                 JOIN missions m ON m.mission_id=b.mission_id WHERE b.objective_id=? AND b.task_key=?
                 AND json_extract(m.grant_body,'$.goal')=?
                 AND json(json_extract(m.grant_body,'$.criteria'))=json(?)""",
@@ -170,11 +191,15 @@ class OpportunityDiscovery:
                 # Metadata-only revisions do not justify repeating the same
                 # exact goal and criteria. This is not semantic equivalence.
                 continue
-            result.update(reason="ready_task",candidate=dict(kind="mission",opportunity=op,
+            result.update(reason="ready_task_continuation" if carry else "ready_task",
+                candidate=dict(kind="mission",opportunity=op,
                 task_key=t["key"],fingerprint=fp,graph_revision=rev,context_sha256=context_sha))
             if gateway is not None:
                 result["candidate"]["gateway_contract"]=gateway
             return result
+        # No admissible ready task: do not hide the unreviewed final signal.
+        if needs_plan and carry:
+            return offer_plan()
         result["reason"]=("gateway_task_route_not_admitted" if gateway_pending else
             "ready_tasks_already_attempted" if ready else "no_ready_tasks")
         return result
