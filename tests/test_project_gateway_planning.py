@@ -65,6 +65,18 @@ class ScopedPlanningTests(TestCase):
         self.assertEqual(child["grant_id"],self.gid)
         self.assertEqual(self.f.m.latest(self.f.p)["agency_origin"]["gateway_contract"]["paths"],["a.py"])
 
+    def test_source_receipt_precedes_model_egress(self):
+        with self.assertRaises(ValueError):
+            self.f.l.turn(self.c,source=self.source)
+        self.f.l.send.assert_not_called()
+        self.save()
+        other=deepcopy(self.source)
+        other["files"][0]["text"]="other"
+        other["files"][0]["blob_sha"]=oid("blob",b"other")
+        with self.assertRaises(ValueError):
+            self.f.l.turn(self.c,source=other)
+        self.f.l.send.assert_not_called()
+
     def test_missing_receipt_no_patch_or_mission(self):
         self.assertEqual(self.finish([op("first","a.py")]),"failed")
         self.assertEqual(self.view()["tasks"],[])
