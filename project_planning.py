@@ -131,6 +131,10 @@ class PlanningLane:
         scope=scoped_planning.scope_context(db,p,owner,policy,self.kernel.journal.agent_id)
         if scope is not None:
             context["gateway_scope"]=scope
+            from project_adaptive_planning import basis
+            from project_opportunities import OpportunityDiscovery
+            context["adaptive_planning"]=basis(
+                db,oid,OpportunityDiscovery._owner_graph_revision(db,oid))
         from project_task_results import terminal_context
         results=terminal_context(db,oid,p,owner,policy.chat_id,self.kernel.journal.agent_id)
         if results is not None:
