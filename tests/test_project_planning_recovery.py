@@ -226,3 +226,32 @@ class RecoveryTests(TestCase):
         self.assertEqual(a.finish_replan(),"no_change")
         self.assertEqual(self.preview()["reason"],"no_ready_tasks")
         self.assertEqual(self.used(),dict(plan=3,mission=2))
+
+    def test_historical_diagnosis_reads_unique_verified_gateway_receipt_only(self):
+        from gateway_cwa import GatewayCwaTransport
+        from gateway_cognition import GatewayCognition
+        from test_gateway_cwa import ProtectedCwaTests
+        from tools.factory10_planning_diagnose import diagnose
+        provider=ProtectedCwaTests()
+        self.addCleanup(provider.doCleanups)
+        provider.setUp()
+        provider.journal=self.f.j
+        provider.transport=GatewayCwaTransport(provider.client,provider.journal,provider.control)
+        gateway=GatewayCognition(provider.transport)
+        self.f.l.send=lambda prompt,*,purpose,client,**kw:gateway.collaboration(prompt,purpose=purpose,**kw)
+        c=self.s.c
+        d=self.s.decision([fixture.op("first","a.py")])
+        d["ops"][0]["priority"]="high"
+        with provider.send(canonical(d)):
+            with self.assertRaises(Failure) as e:
+                self.f.l.turn(c,source=self.s.source)
+        self.assertTrue(self.f.l.finish(c,self.f.p,failure=e.exception))
+        with self.f.k.transaction(write=True) as db:
+            # Simulate the prior version which did not record diagnostics.
+            db.execute("DELETE FROM project_planning_failures WHERE request_id=?",(c["id"],))
+        with self.f.k.transaction() as db:
+            before=db.total_changes
+            self.assertEqual(diagnose(db,c["id"]),"task_priority")
+            self.assertEqual(db.total_changes,before)
+        self.assertEqual(len(provider.calls),1)
+        self.assertIsNone(self.s.a.tick())
