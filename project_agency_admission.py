@@ -133,6 +133,10 @@ def validate_creation(db,origin,request,owner,policy,now,agent_id,*,auto_complet
         "agency_task_contract")
     require((origin.get("gateway_contract")==task_contract(db,g,origin["task_key"])) if remote
             else "gateway_contract" not in origin,"agency_gateway_task_contract")
+    if remote:
+        from project_task_results import requires_reconciliation
+        require(not requires_reconciliation(db,origin["objective_id"],origin["gateway_contract"]),
+                "historical_effect_reconciliation_required")
     expected=digest(dict(schema="project.mission.opportunity.v1",objective_id=origin["objective_id"],
         task_key=origin["task_key"],fingerprint=origin["fingerprint"]))
     require(expected==origin["opportunity"],"agency_opportunity")
