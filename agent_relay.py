@@ -7239,8 +7239,14 @@ class AgentRelay:
 
     def _run_remote_goal(self,req,generation):
         from mission_remote_goal_state import RemoteGoal
-        lane=RemoteGoal(self.missions)
-        text,reason=None,"turn_failed"
+        from mission_remote_goal import SCOPED_PROTOCOL,SCOPED_PURPOSE,attempt_id
+        from gateway_cwa import GatewayCwaTransport
+        from collaboration_protocol import encode
+        scoped=req.get("cognition_protocol")==SCOPED_PROTOCOL
+        lane=RemoteGoal(self.missions,scoped_exchange=scoped)
+        text=cid=c=transport=None
+        projects={}
+        reason="turn_failed"
         try:
             c,projects=self._remote_goal_route()
             if c is not None and self._run_permitted(generation) and not self._shutdown.is_set():
@@ -7250,19 +7256,41 @@ class AgentRelay:
                 if (p is not None and current is c and current_projects==projects
                         and self._run_permitted(generation) and not self._shutdown.is_set()):
                     try:
-                        text=c.mission_text(p)
+                        transport=c._transport
+                        if type(transport) is GatewayCwaTransport:
+                            if (not scoped or transport._journal is not self.missions.journal
+                                    or transport._control is not self.control):
+                                raise ValueError("remote_goal_protocol")
+                            def live(db):
+                                current,selected=self._remote_goal_route()
+                                if (self._shutdown.is_set() or current is not c
+                                        or selected!=projects or c._transport is not transport):
+                                    return False
+                                return lane.dispatch_live(db,req,self._mission_policy(generation),
+                                                          projects,p)
+                            reply=transport.scoped_turn(p,purpose=SCOPED_PURPOSE,
+                                attempt_id=attempt_id(req),snapshot=encode(req),
+                                generation=generation,live=live)
+                            cid=reply.conversation_id
+                        elif not scoped:
+                            # Explicit injected HTTP compatibility only; the
+                            # production CWA route never sends a legacy claim.
+                            text=c.mission_text(p)
+                        else:
+                            raise ValueError("remote_goal_protocol")
                     except Exception:
                         reason="transport_failed"
         except Exception:
             LOG.warning("Remote goal assessment unavailable; no replay")
         finally:
             try:
-                c,projects=self._remote_goal_route()
-                allowed=bool(c is not None and self._run_permitted(generation)
-                             and not self._shutdown.is_set())
-                policy=self._mission_policy(generation)
-                saved=self.control.admit(generation,lambda:lane.finish(req,policy,projects,
-                    text=text,reason=reason,permitted=allowed))
+                def settle():
+                    current,selected=self._remote_goal_route()
+                    allowed=bool(c is not None and current is c and selected==projects
+                        and c._transport is transport and not self._shutdown.is_set())
+                    return lane.finish(req,self._mission_policy(generation),selected,
+                        text=text,conversation_id=cid,reason=reason,permitted=allowed)
+                saved=self.control.admit(generation,settle)
                 if saved is not True:
                     lane.finish(req,self._mission_policy(),{},permitted=False)
                 else:
@@ -7283,7 +7311,8 @@ class AgentRelay:
             return
         if not self._native_worker_lock.acquire(blocking=False):
             return
-        lane=RemoteGoal(self.missions)
+        from gateway_cwa import GatewayCwaTransport
+        lane=RemoteGoal(self.missions,scoped_exchange=type(c._transport) is GatewayCwaTransport)
         req=None
         launched=False
         generation=self.control.generation()

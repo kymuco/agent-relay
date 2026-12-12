@@ -11,13 +11,14 @@ import json
 from collaboration_protocol import encode, decode
 from mission_continuation import digest
 from mission_goal_evaluation import GoalEvaluationError
-from mission_remote_goal import SCHEMA, candidate, candidate_for_request, parse, prompt
+from mission_remote_goal import (SCHEMA, SCOPED_PROTOCOL, SCOPED_PURPOSE, attempt_id,
+    candidate, candidate_for_request, parse, prompt)
 
 FAILURES=frozenset(("transport_failed","turn_failed","contract_unavailable",
     "format_length","format_json","format_fields","contract_mismatch",
     "criterion_coverage","criterion_fields","criterion_identity",
     "criterion_status","criterion_reason","evidence_identity",
-    "observed_evidence_required","remote_evidence_required"))
+    "observed_evidence_required","remote_evidence_required","receipt_unverified"))
 
 
 def initialize(db):
@@ -45,6 +46,7 @@ def _read_attempt(db,mid,*,history=False):
     req=decode(raw)
     result=decode(body) if body is not None else None
     if (digest(req)!=checksum or req["schema"]!=SCHEMA or req["mission_id"]!=mid
+            or ("cognition_protocol" in req and req["cognition_protocol"]!=SCOPED_PROTOCOL)
             or req["execution_authorized"] is not False or req["formal_finish_authorized"] is not False
             or type(req["used_decisions_before"]) is not int or type(req["max_decisions"]) is not int
             or not 0<=req["used_decisions_before"]<req["max_decisions"]
@@ -114,8 +116,11 @@ def status(m):
 
 
 class RemoteGoal:
-    def __init__(self,store):
+    def __init__(self,store,*,scoped_exchange=False):
+        if type(scoped_exchange) is not bool:
+            raise ValueError("remote_goal_protocol")
         self.store=store
+        self.scoped_exchange=scoped_exchange
 
     def _mission(self,db,policy,now):
         self.store._refresh(db,policy,now)
@@ -139,6 +144,8 @@ class RemoteGoal:
             if eligible is None:
                 return None
             req,_=eligible
+            if self.scoped_exchange:
+                req={**req,"cognition_protocol":SCOPED_PROTOCOL}
             if old is not None:
                 # Atomic archival and new paid claim. If insertion fails, the
                 # enclosing transaction rolls back both changes.
@@ -192,7 +199,8 @@ class RemoteGoal:
 
     def _current(self,db,req,policy,projects,now):
         row=read(db,req["mission_id"])
-        if not row or row["state"]!="claimed" or row["request"]!=req:
+        if (not row or row["state"]!="claimed" or row["request"]!=req
+                or (self.scoped_exchange and req.get("cognition_protocol")!=SCOPED_PROTOCOL)):
             return None
         m=self._mission(db,policy,now)
         if (not m or m["mission_id"]!=req["mission_id"]
@@ -216,9 +224,16 @@ class RemoteGoal:
             live=self._current(db,req,policy,projects,int(self.store.clock()))
             if live is None:
                 return None
-            return prompt(*live)
+            return prompt(*live,semantic=req.get("cognition_protocol")==SCOPED_PROTOCOL)
 
-    def finish(self,req,policy,projects,*,text=None,reason="turn_failed",permitted=False):
+    def dispatch_live(self,db,req,policy,projects,original):
+        """Same transaction as Gateway reservation/ACK; no nested connection."""
+        live=self._current(db,req,policy,projects,int(self.store.clock()))
+        return bool(live and req.get("cognition_protocol")==SCOPED_PROTOCOL
+                    and prompt(*live,semantic=True)==original)
+
+    def finish(self,req,policy,projects,*,text=None,conversation_id=None,
+               reason="turn_failed",permitted=False):
         with closing(self.store.journal._connect()) as db,db:
             db.execute("BEGIN IMMEDIATE")
             self.store.journal._check_identity(db)
@@ -230,7 +245,30 @@ class RemoteGoal:
             result=None
             if live is None:
                 state,reason="discarded","grant_or_checkpoint_changed"
-            elif text is None:
+            elif req.get("cognition_protocol")==SCOPED_PROTOCOL:
+                # Version selection is durable Host metadata, never a caller
+                # flag or response field. Raw caller text cannot be admitted.
+                if text is not None:
+                    state,reason="failed","receipt_unverified"
+                elif conversation_id is None:
+                    state,reason="failed",reason if reason in FAILURES else "turn_failed"
+                else:
+                    try:
+                        from gateway_cwa_receipts import verified_text
+                        from cwa_decision_receipts import render_prompt
+                        original=prompt(*live,semantic=True)
+                        raw=verified_text(db,attempt_id=attempt_id(req),purpose=SCOPED_PURPOSE,
+                            generation=req["generation"],snapshot=encode(req),
+                            wire_prompt=render_prompt(original),conversation_id=conversation_id)
+                    except (ValueError,TypeError,KeyError,AttributeError,RecursionError,UnicodeError):
+                        state,reason="failed","receipt_unverified"
+                    else:
+                        try:
+                            result=parse(raw,live[1],semantic=True)
+                            state,reason="observed",None
+                        except GoalEvaluationError as exc:
+                            state,reason="failed",str(exc) if str(exc) in FAILURES else "turn_failed"
+            elif text is None or conversation_id is not None:
                 state,reason="failed",reason if reason in FAILURES else "turn_failed"
             else:
                 try:

@@ -18,6 +18,14 @@ from mission_remote_acquisition import read
 from mission_remote_evidence import read_checkpoint, valid_observation
 
 SCHEMA="mission.remote_goal.v1"
+SCOPED_PROTOCOL="gateway.scoped.v1"
+SCOPED_PURPOSE="gateway.mission_goal"
+
+
+def attempt_id(request):
+    if request.get("cognition_protocol")!=SCOPED_PROTOCOL:
+        raise GoalEvaluationError("contract_unavailable")
+    return "remote-goal-"+digest(request)
 
 
 def _build(m,cp,obs,*,version=2):
@@ -182,14 +190,23 @@ def candidate(db,m,policy,projects,now,*,version=2):
 
 def candidate_for_request(db,m,policy,projects,now,request):
     """Reconstruct an exact historical contract; never accept a changed digest."""
+    if not isinstance(request,dict):
+        return None
+    scoped="cognition_protocol" in request
+    if scoped and request["cognition_protocol"]!=SCOPED_PROTOCOL:
+        return None
     for version in (2,1):
         found=candidate(db,m,policy,projects,now,version=version)
-        if found is not None and found[0]==request:
-            return found
+        if found is not None:
+            req,contract=found
+            if scoped:
+                req={**req,"cognition_protocol":SCOPED_PROTOCOL}
+            if req==request:
+                return req,contract
     return None
 
 
-def prompt(m,c):
+def prompt(m,c,*,semantic=False):
     """Read-only inline prompt; never attach files or enable tools."""
     fence=(
         "RG01 is Host-revalidated evidence of the complete single-parent commit check and "
@@ -212,10 +229,10 @@ def prompt(m,c):
         "Workflow status is not structured test output, test coverage, or independent verifier proof. "
         "Do not infer individual test names, counts or unobserved behavior. A review decision is not proof. "
         "If the evidence does not support a criterion, return partial, unsatisfied or unknown. "
-        "Never claim completion, request tools, or dispatch work.\n"+goal_prompt(m,contract=c,attachment=False))
+        "Never claim completion, request tools, or dispatch work.\n"+goal_prompt(m,contract=c,attachment=False,semantic=semantic))
 
 
-def parse(text,c):
+def parse(text,c,*,semantic=False):
     """Same strict assessment schema as the legacy lane, with remote refs.
 
     The caller must derive c again from Host records, never from model text.
@@ -224,7 +241,7 @@ def parse(text,c):
     if (not isinstance(c,dict) or (c.get("remote_basis") or {}).get("schema")!=SCHEMA
             or not c.get("remote_evidence_ids")):
         raise GoalEvaluationError("contract_unavailable")
-    out=parse_contract_evaluation(text,c)
+    out=parse_contract_evaluation(text,c,semantic=semantic)
     allowed=set(c["remote_evidence_ids"])
     if any(r["status"]!="unknown" and not allowed.intersection(r["evidence_ids"])
            for r in out["criteria"]):

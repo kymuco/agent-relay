@@ -175,16 +175,16 @@ def parse_evaluation(text,mission):
     return _parse_evaluation(text,lambda:build_contract(mission))
 
 
-def parse_contract_evaluation(text,contract):
+def parse_contract_evaluation(text,contract,*,semantic=False):
     """Host-only seam for a separately derived contract; never model input."""
     if (not isinstance(contract,dict)
             or contract.get("contract_sha256")!=digest({k:v for k,v in contract.items()
                                                         if k!="contract_sha256"})):
         raise GoalEvaluationError("contract_unavailable")
-    return _parse_evaluation(text,lambda:contract)
+    return _parse_evaluation(text,lambda:contract,semantic=semantic)
 
 
-def _parse_evaluation(text,contract_reader):
+def _parse_evaluation(text,contract_reader,*,semantic=False):
     """Missing evidence cannot become observed by being cited.
 
     Evidence presence is structural, not proof of semantic entailment.
@@ -204,10 +204,15 @@ def _parse_evaluation(text,contract_reader):
     contract=contract_reader()
     if contract is None:
         raise GoalEvaluationError("contract_unavailable")
-    if (set(data)!={"schema_version","manifest_sha256","contract_sha256","criteria"}
-            or type(data["schema_version"]) is not int or data["schema_version"]!=1):
+    # The semantic wire schema does not carry technical identity. Only a
+    # Host caller with an independently verified receipt may use it. Both
+    # formats normalize into the same existing local assessment schema.
+    fields={"schema_version","criteria"} if semantic else {
+        "schema_version","manifest_sha256","contract_sha256","criteria"}
+    if (set(data)!=fields or type(data["schema_version"]) is not int
+            or data["schema_version"]!=(2 if semantic else 1)):
         raise GoalEvaluationError("format_fields")
-    if (data["manifest_sha256"]!=contract["manifest_sha256"]
+    if not semantic and (data["manifest_sha256"]!=contract["manifest_sha256"]
             or data["contract_sha256"]!=contract["contract_sha256"]):
         raise GoalEvaluationError("contract_mismatch")
     expected=[c["criterion_id"] for c in contract["criteria"]]
@@ -273,8 +278,10 @@ def contract_bytes(contract):
     return json.dumps(contract,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")
 
 
-def goal_prompt(mission,*,contract=None,attachment=False):
+def goal_prompt(mission,*,contract=None,attachment=False,semantic=False):
     c=build_contract(mission) if contract is None else contract
+    if semantic and attachment:
+        raise GoalEvaluationError("contract_unavailable")
     retry=mission.get("goal_retry_source") or {}
     repair=("Prior assessment was not admitted or its contract changed. Reassess only the current contract; do not reuse the prior verdict. " if retry else "")
     access=("Read only the supplied attachment; file-reading tools may be used solely to inspect that attachment. "
@@ -301,9 +308,16 @@ def goal_prompt(mission,*,contract=None,attachment=False):
         "Assess the original criteria at the recorded checkpoint; do not add a requirement for mathematical proof, CI or live HEAD unless the original criterion requires it. "
         "Complete path deltas and observed test outcomes may support a scoped conclusion when their contents and provenance match the criterion. Preserve genuine uncertainty and contradictions. "
         "Do not invent extra criteria or evidence. No completion authority. "
-        "Return ONLY a JSON object with schema_version (1), manifest_sha256, contract_sha256, "
-        "criteria (one item per criterion_id, fields criterion_id,status,reason,evidence_ids). "
-        "Use exact digest strings and evidence IDs. Reason <=800 characters; at most 12 unique IDs. "
+        +("Return ONLY a JSON object with schema_version (2) and criteria. "
+          "Do not return digests, technical identifiers other than the supplied criterion/evidence IDs, "
+          "or extra fields. The Host binds technical identity. "
+          "Criteria contains one item per criterion_id, fields criterion_id,status,reason,evidence_ids. "
+          "Use exact criterion and evidence IDs. "
+          if semantic else
+          "Return ONLY a JSON object with schema_version (1), manifest_sha256, contract_sha256, "
+          "criteria (one item per criterion_id, fields criterion_id,status,reason,evidence_ids). "
+          "Use exact digest strings and evidence IDs. ")
+        +"Reason <=800 characters; at most 12 unique IDs. "
         "Non-unknown needs observed Host evidence. Use the human's language. ")
     if not attachment:
         return common+"Contract JSON:\n"+contract_bytes(c).decode("utf-8")
