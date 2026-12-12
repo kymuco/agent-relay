@@ -51,6 +51,23 @@ capability. A route switch cannot widen authority, bypass a protected scope,
 or repeat a possibly executed effect; reconcile ambiguous results first.
 Never silently switch an explicitly selected mode.
 
+## NCD-01a: explicit Native Chat startup (candidate)
+
+Set `AGENTRELAY_EXECUTION_MODE=native` in a dedicated, authorized profile.
+The existing native CWA/GitHub path is selected with `GATEWAY_MODE=off` (or
+unset) and empty `GATEWAY_PROJECTS`. The flag never overrides incompatible
+Gateway configuration or enables work automatically. If GitHub work is
+configured, `WORK_EXECUTOR=github` remains the existing native worker route.
+All existing owner, account, startup and sticky route-fence checks still
+apply. Do not reuse or reset a protected profile to bypass these checks.
+No model API key or managed mutation token is needed by this route; existing
+chat authentication and any independently configured verification credentials
+remain necessary. Omitting the flag preserves legacy startup behavior.
+`managed` and `auto` are not yet selectable by this new flag; existing
+Gateway configuration remains unchanged. Native Factory and AR4c continuity
+are not enabled by this selection. Live tool and account verification is
+still required on a separate authorized test repository.
+
 ## Shared activity lifecycle
 
 Both modes should share existing activity identity, goal/context, admission,
