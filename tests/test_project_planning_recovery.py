@@ -201,3 +201,28 @@ class RecoveryTests(TestCase):
             db.execute("DELETE FROM project_planning_failures WHERE request_id=?",(self.s.c["id"],))
         self.assertIsNone(self.status()["failure"])
         self.assertIsNone(self.s.a.tick())
+
+    def test_successful_recovery_preserves_adaptive_continuation(self):
+        from test_project_adaptive_planning import AdaptiveTests
+        import test_mission_remote_lifecycle as lifecycle
+        self.reject()
+        c=self.claim_retry()
+        self.success(c,ops=[fixture.op("first","a.py"),fixture.op("second","src/b.py")])
+        # Reuse the actual Host completion lifecycle, not an injected accepted row.
+        a=AdaptiveTests()
+        self.addCleanup(a.doCleanups)
+        a.s=self.s
+        a.a=self.s.a
+        self.f.oid=self.s.oid
+        self.f.gid=self.s.gid
+        a.work_id=42
+        lifecycle.RemoteLifecycleTests.setUp(a)
+        a.complete()
+        self.assertEqual(self.preview()["reason"],"ready_task_continuation")
+        self.assertEqual(self.preview()["candidate"]["task_key"],"second")
+        a.work_id=43
+        lifecycle.RemoteLifecycleTests.setUp(a)
+        a.complete()
+        self.assertEqual(a.finish_replan(),"no_change")
+        self.assertEqual(self.preview()["reason"],"no_ready_tasks")
+        self.assertEqual(self.used(),dict(plan=3,mission=2))
