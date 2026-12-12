@@ -228,3 +228,62 @@ class ScopedExchangeTests(TestCase):
                     self.turn(**change)
             send.assert_not_called()
         self.assertEqual(self.p.rows(),[])
+
+
+class HostScopedExchangeTests(TestCase):
+    def setUp(self):
+        from gateway_runtime import GatewayRuntime
+        from gateway_cognition import GatewayCognition
+        from github_gateway_mutation import GitHubMutationAdapter
+        from threading import Event
+        from types import SimpleNamespace
+        from test_gateway_cwa import ProtectedCwaTests
+        import test_project_gateway_planning as fixture
+        self.s=fixture.ScopedPlanningTests()
+        self.addCleanup(self.s.doCleanups)
+        self.s.setUp()
+        self.p=ProtectedCwaTests()
+        self.addCleanup(self.p.doCleanups)
+        self.p.setUp()
+        self.p.journal=self.s.f.j
+        self.p.transport=GatewayCwaTransport(self.p.client,self.p.journal,self.p.control)
+        route=object.__new__(GatewayRuntime)
+        route.adapter=object.__new__(GitHubMutationAdapter)
+        route.bridge=SimpleNamespace(agency_enabled=True)
+        route.propose=self.p.transport
+        self.host=SimpleNamespace(project_planning=self.s.f.l,_gateway_runtime=route,
+            _gateway_cognition=GatewayCognition(route.propose),_gateway_cwa_blocked=True,
+            config=SimpleNamespace(cwa_project_cognition_mode="legacy"),
+            control=self.p.control,_shutdown=Event(),
+            _run_permitted=lambda gen:self.p.control.permits(gen),
+            _mission_policy=lambda gen=None:self.s.f.p)
+        self.s.f.l.send=lambda *a,**kw:self.fail("legacy sender must not execute")
+
+    def run_host(self,after_ack=None):
+        from agent_relay import AgentRelay
+        from test_project_bound_planning import semantic
+        response=json.dumps(dict(schema="project.planning.semantic.v2",reason="Correct defect",
+                                  ops=[semantic("a.py")]))
+        with patch("project_gateway_planning.observe",return_value=self.s.source):
+            with self.p.send(response,after_ack=after_ack):
+                AgentRelay._run_project_planning(self.host,self.s.c,self.s.f.p.generation)
+
+    def test_host_accepts_valid_bound_response_through_scoped_transport(self):
+        self.run_host()
+        self.assertEqual(len(self.p.calls),1)
+        self.assertEqual(len(self.p.rows()),1)
+        intent,ack,receipt=self.p.rows()[0]
+        self.assertEqual(json.loads(intent)["attempt_id"],"project-planning-"+self.s.c["id"])
+        self.assertIsNotNone(ack)
+        self.assertIsNotNone(receipt)
+        self.assertEqual(self.s.view()["revision"],1)
+        self.assertEqual(self.s.a.tick()["kind"],"mission")
+
+    def test_host_retains_late_revoked_receipt_without_applying_plan(self):
+        def revoke():
+            self.s.f.a.revoke(self.s.gid,owner=10,policy=self.s.f.p,message_id=80)
+        self.run_host(after_ack=revoke)
+        self.assertEqual(len(self.p.calls),1)
+        self.assertIsNotNone(self.p.rows()[0][2])
+        self.assertEqual(self.s.view()["revision"],0)
+        self.assertIsNone(self.s.a.tick())
