@@ -11,7 +11,7 @@ import json
 from collaboration_protocol import encode, decode
 from mission_continuation import digest
 from mission_goal_evaluation import GoalEvaluationError
-from mission_remote_goal import (SCHEMA, SCOPED_PROTOCOL, SCOPED_PURPOSE, attempt_id,
+from mission_remote_goal import (SCHEMA, SCOPED_PROTOCOL, SCOPED_PURPOSE, DIRECT_ASSESSMENT, attempt_id,
     candidate, candidate_for_request, parse, prompt)
 
 FAILURES=frozenset(("transport_failed","turn_failed","contract_unavailable",
@@ -47,6 +47,8 @@ def _read_attempt(db,mid,*,history=False):
     result=decode(body) if body is not None else None
     if (digest(req)!=checksum or req["schema"]!=SCHEMA or req["mission_id"]!=mid
             or ("cognition_protocol" in req and req["cognition_protocol"]!=SCOPED_PROTOCOL)
+            or ("assessment_mode" in req and (req["assessment_mode"]!=DIRECT_ASSESSMENT
+                or req.get("cognition_protocol")!=SCOPED_PROTOCOL))
             or req["execution_authorized"] is not False or req["formal_finish_authorized"] is not False
             or type(req["used_decisions_before"]) is not int or type(req["max_decisions"]) is not int
             or not 0<=req["used_decisions_before"]<req["max_decisions"]
@@ -93,13 +95,16 @@ def summary(db,mid):
     # Raw source, model text and free-form reasons never enter generic
     # mission projections or public status. Full normalized assessment
     # remains in the owner Host journal.
-    return dict(state=row["state"],reason=row["reason"],request_sha256=row["request_sha256"],
+    out=dict(state=row["state"],reason=row["reason"],request_sha256=row["request_sha256"],
         contract_sha256=req["contract_sha256"],commit_sha=req["head_sha"],
         evaluation_sha256=row["evaluation_sha256"],
         criteria=[dict(criterion_id=x["criterion_id"],status=x["status"])
                   for x in result["criteria"]] if result else [],
         decision_debits=1+int(_read_attempt(db,mid,history=True) is not None),
         execution_authorized=False,formal_finish_authorized=False)
+    if req.get("assessment_mode")==DIRECT_ASSESSMENT:
+        out["assessment_mode"]=DIRECT_ASSESSMENT
+    return out
 
 
 def status(m):
@@ -138,7 +143,7 @@ class RemoteGoal:
             mid=m["mission_id"]
             old=read(db,mid)
             if old is None:
-                eligible=candidate(db,m,policy,projects,now)
+                eligible=candidate(db,m,policy,projects,now,scoped_exchange=self.scoped_exchange)
             else:
                 eligible=self._reassessment(db,m,old,policy,projects,now)
             if eligible is None:

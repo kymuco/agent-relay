@@ -98,6 +98,8 @@ class RemoteLifecycleTests(TestCase):
         obs=dict(checkpoint_sha256=cp["checkpoint_sha256"],source=source,ci=cp["ci"],
                  execution_authorized=False,semantic_certification=False)
         self.assertTrue(acquisition.finish(cp,self.policy,self.projects,observation=obs,permitted=True))
+        if getattr(self,"defer_review",False):
+            return
         review=self.store.claim_review(self.policy,remote_projects=self.projects)
         self.assertIsNotNone(review)
         event=review["review"]["event_id"]

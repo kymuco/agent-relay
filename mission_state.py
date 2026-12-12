@@ -2528,7 +2528,8 @@ class MissionStore:
                 (mission_id,chat_id,owner_user_id,message_id,state) VALUES (?,?,?,?,'ready')""",
                 (mission_id,policy.chat_id,owner_user_id,message_id)).rowcount == 1
 
-    def claim_review(self, policy: MissionPolicy, *, remote_projects=None) -> dict | None:
+    def claim_review(self, policy: MissionPolicy, *, remote_projects=None,
+                     scoped_remote_goal=False) -> dict | None:
         """One decision per terminal result; claim/debit before any CWA call."""
         with closing(self.journal._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -2542,6 +2543,11 @@ class MissionStore:
             if (not policy.execution_enabled or not mission or not self._reviewable(mission)
                     or mission["used_decisions"] >= mission["max_decisions"]):
                 return None
+            from mission_remote_goal import DIRECT_ASSESSMENT, candidate as goal_candidate
+            # Once the unified lane is paid, never fall back to another Review,
+            # including after a failed send, interruption or route change.
+            if (mission.get("remote_goal") or {}).get("assessment_mode")==DIRECT_ASSESSMENT:
+                return None
             if remote_projects and mission["project"] in remote_projects:
                 from mission_remote_acquisition import read as read_remote
                 from mission_remote_evidence import read_checkpoint
@@ -2551,6 +2557,12 @@ class MissionStore:
                 # If an exact protected checkpoint is ready, let the prior
                 # acquisition lane reserve it before starting the review.
                 if attempt is None and read_checkpoint(db,mission) is not None:
+                    return None
+                # Only the currently selected scoped Host route may prefer the
+                # direct assessment. Recheck its exact evidence and live grant
+                # under this same write transaction before deferring Review.
+                if scoped_remote_goal is True and goal_candidate(db,mission,policy,
+                        remote_projects,now,scoped_exchange=True) is not None:
                     return None
             db.execute("""UPDATE mission_reviews SET state='claimed',event_id=?,claimed_at=?
                           WHERE mission_id=? AND state='ready'""",
