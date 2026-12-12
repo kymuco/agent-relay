@@ -5903,7 +5903,37 @@ class AgentRelay:
                     LOG.info("Scoped project planning source verified · %s files",len(source["files"]))
                     stage="transport"
                     bound=True
-                    decision,cid=lane.turn_bound(claim,source=source)
+                    from gateway_cwa import GatewayCwaTransport
+                    from gateway_cognition import GatewayCognition,TextResult,LocalTurn
+                    from project_bound_planning import saved_source,prompt as bound_prompt
+                    from project_kernel import require
+                    transport=route.propose
+                    cognition=getattr(self,"_gateway_cognition",None)
+                    require(type(transport) is GatewayCwaTransport and
+                            type(cognition) is GatewayCognition and cognition._transport is transport,
+                            "planning_source_route_denied")
+                    # This callback runs under the existing transport journal
+                    # transaction and ControlState admission. No nested write or
+                    # ControlState acquisition. Owner revoke shares that journal.
+                    def send_scoped(original,*,purpose,client,**params):
+                        require(purpose=="project.planning" and params==dict(
+                            conversation=None,temporary=False,verify_final_text=True),
+                            "planning_source_route_denied")
+                        def live(db):
+                            if (self._shutdown.is_set() or self._gateway_runtime is not route
+                                    or getattr(self,"_gateway_cognition",None) is not cognition
+                                    or route.propose is not transport or not route.bridge.agency_enabled):
+                                return False
+                            policy=self._mission_policy(generation)
+                            if not lane._live(db,claim,policy):
+                                return False
+                            observed,_=saved_source(lane,db,claim)
+                            return observed==source and bound_prompt(db,claim,observed)==original
+                        result=transport.scoped_turn(original,purpose="gateway.project_planning",
+                            attempt_id="project-planning-"+claim["id"],snapshot=original.encode("utf-8"),
+                            generation=generation,live=live)
+                        return TextResult(result.text,LocalTurn(result.conversation_id))
+                    decision,cid=lane.turn_bound(claim,source=source,send=send_scoped)
                 else:
                     stage="transport"
                     decision,cid=turn(self,lane,claim,generation,"project.planning")
