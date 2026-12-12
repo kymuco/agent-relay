@@ -165,7 +165,7 @@ def resolve(lane,db,c,cid):
         raise classify("response",exc,cid=cid) from None
 
 
-def turn(lane,c,source):
+def turn(lane,c,source,*,send=None):
     from github_work import response_conversation_id
     try:
         with lane.kernel.transaction() as db:
@@ -176,8 +176,9 @@ def turn(lane,c,source):
     except (ValueError,TypeError,sqlite3.Error) as exc:
         raise classify("source",exc) from None
     try:
-        result=lane.send(original,purpose="project.planning",client=lane.client,
-                         conversation=None,temporary=False,verify_final_text=True)
+        sender=lane.send if send is None else send
+        result=sender(original,purpose="project.planning",client=lane.client,
+                      conversation=None,temporary=False,verify_final_text=True)
     except Exception as exc:
         raise classify("transport",exc) from None
     try:
