@@ -145,6 +145,30 @@ class Outbox:
             row = self._row(db, update_id, owner)
             return self._view(row, payload=True) if row is not None else None
 
+    def saved_replies(self, *, owner):
+        """Bounded metadata only, in the current owner and group scope."""
+        self.inbox._owner(owner)
+        with self.inbox._tx() as db:
+            db.execute("PRAGMA query_only=ON")
+            rows = db.execute("""SELECT * FROM telegram_outbox_v1
+                WHERE chat_id=? AND owner=? AND state IN ('unknown','stale')
+                ORDER BY update_id DESC LIMIT 5""", (self.inbox.chat_id, owner)).fetchall()
+            for row in rows:
+                self._validate_source(db, row)
+            return [self._view(row) for row in rows]
+
+    def saved_reply(self, update_id, *, owner):
+        """Inspect verified saved text without changing delivery or authority."""
+        self.inbox._owner(owner)
+        require(positive(update_id), "outbox_update")
+        with self.inbox._tx() as db:
+            db.execute("PRAGMA query_only=ON")
+            row = self._row(db, update_id, owner)
+            if row is None or row["state"] not in ("unknown", "stale"):
+                return None
+            self._validate_source(db, row)
+            return self._view(row, payload=True)
+
     def claim(self, update_id, *, owner, control):
         """Reserve one send only, without holding locks across network I/O."""
         self.inbox._owner(owner)
