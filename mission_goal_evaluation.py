@@ -311,11 +311,13 @@ def goal_prompt(mission,*,contract=None,attachment=False,semantic=False):
         +("Return ONLY a JSON object with schema_version (2) and criteria. "
           "Do not return digests, technical identifiers other than the supplied criterion/evidence IDs, "
           "or extra fields. The Host binds technical identity. "
+          "Criteria contains one item per criterion_id, fields criterion_id,status,reason,evidence_ids. "
+          "Use exact criterion and evidence IDs. "
           if semantic else
           "Return ONLY a JSON object with schema_version (1), manifest_sha256, contract_sha256, "
-          "and criteria. Use exact digest strings. ")
-        +"Criteria contains one item per criterion_id, fields criterion_id,status,reason,evidence_ids. "
-        "Use exact criterion and evidence IDs. Reason <=800 characters; at most 12 unique IDs. "
+          "criteria (one item per criterion_id, fields criterion_id,status,reason,evidence_ids). "
+          "Use exact digest strings and evidence IDs. ")
+        +"Reason <=800 characters; at most 12 unique IDs. "
         "Non-unknown needs observed Host evidence. Use the human's language. ")
     if not attachment:
         return common+"Contract JSON:\n"+contract_bytes(c).decode("utf-8")
