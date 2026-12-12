@@ -104,8 +104,11 @@ class RemoteLifecycleTests(TestCase):
         context=acquisition.review_context(self.mid,event,self.policy,self.projects)
         self.assertEqual(context["state"],"observed")
         self.assertEqual(context["source_files"],source["files"])
+        action=getattr(self,"fixture_review_action","propose_finish")
         self.assertTrue(self.store.finish_review(self.mid,event,self.policy,
-            decision=dict(action="propose_finish",reason="Source and scope support the goal",task="")))
+            decision=dict(action=action,reason="Fixture review",task="")))
+        if action!="propose_finish":
+            return
         m=self.store.latest(self.policy)
         with closing(journal._connect()) as db:
             self.assertEqual(read_checkpoint(db,m),cp)

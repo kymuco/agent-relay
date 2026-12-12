@@ -94,6 +94,68 @@ def accept_completed(db,m,checksum,policy,now):
     return TaskGraph.apply_patch(db,oid,patch,grant["owner_user_id"],grant["chat_id"],grant["message_id"],now)
 
 
+def historical_artifact(db,*,mission_id,objective_id,task_key,fingerprint_value):
+    """Project exact, previously observed Gateway evidence, not live authority.
+
+    A terminal noncompletion does not erase its isolated result. Missing or
+    inconsistent local evidence never becomes a verified artifact. The caller
+    has already established the original project/owner/chat/agent scope.
+    """
+    import sqlite3
+    from mission_state import MissionStore
+    from mission_remote_acquisition import read as read_acquisition
+    from mission_remote_evidence import read_checkpoint
+    from project_gateway_scope import child_contract
+    try:
+        row=db.execute("SELECT grant_body,status,ended_at,end_reason FROM missions WHERE mission_id=?",
+                       (mission_id,)).fetchone()
+        if not row or row[1]=="active":
+            return None
+        m=MissionStore._with_cognition(db,MissionStore._row(row))
+        origin=m.get("agency_origin") or {}
+        if ((origin.get("objective_id"),origin.get("task_key"),origin.get("fingerprint"))
+                !=(objective_id,task_key,fingerprint_value)
+                or db.execute("SELECT objective_id FROM project_mission_links WHERE mission_id=?",
+                              (mission_id,)).fetchone()!=(objective_id,)):
+            return None
+        scope=child_contract(m)
+        if scope is None:
+            return None
+        observed=read_acquisition(db,mission_id)
+        if not observed or observed["state"]!="observed":
+            return None
+        cp=read_checkpoint(db,m)
+        if cp is None or cp!=observed["request"]:
+            return None
+        s=cp["source_request"]
+        if (s["mission_id"]!=mission_id or s["repository"]!=m["repository"]
+                or cp["repository_id"]!=scope["repository_id"]
+                or s["parent_sha"]!=scope["base"]["sha"]):
+            return None
+        review=m.get("review") or {}
+        action=(review.get("decision") or {}).get("action")
+        if action not in ("wait","escalate","propose_task","propose_finish"):
+            action=None
+        # Only the old completion projection can establish task acceptance;
+        # do not infer it from green CI or a positive model assessment.
+        return dict(source="host_revalidated_historical_artifact",
+            head_sha=s["commit_sha"],tree_sha=s["commit_tree"],
+            repository_id=cp["repository_id"],branch=s["branch"],
+            base_sha=s["parent_sha"],base_ref=scope["base"]["ref"],
+            scope_sha256=scope["scope_sha256"],
+            changed_paths=[x["path"] for x in cp["changed_paths"]],
+            observation_sha256=observed["observation_sha256"],
+            checkpoint_sha256=cp["checkpoint_sha256"],
+            effect="observed",verification="passed",
+            evidence_kind="workflow_status_only",
+            acceptance="not_accepted",integration="isolated_at_observation",
+            current_remote_state="unknown",review_action=action,
+            review_state=review.get("state"),
+            execution_authorized=False,semantic_certification=False)
+    except (sqlite3.Error,ValueError,TypeError,KeyError,AttributeError,IndexError,RecursionError):
+        return None
+
+
 def terminal_context(db,oid,p,owner,chat,agent_id):
     """Bounded historical read model. No remote reads or lifecycle effects."""
     if not exists(db,"project_task_mission_bindings"):
@@ -135,5 +197,10 @@ def terminal_context(db,oid,p,owner,chat,agent_id):
             if status=="completed" and completion and completion["completion_kind"]=="host_admitted_remote_model_assessment":
                 result["remote_result"]=dict(head_sha=completion["head_sha"],branch=completion["branch"],
                     evidence_kind="workflow_status_only",integrated_into_base=False)
+            elif status!="completed":
+                artifact=historical_artifact(db,mission_id=mid,objective_id=oid,
+                    task_key=k,fingerprint_value=fp)
+                if artifact is not None:
+                    result["artifact"]=artifact
         items.append(result)
     return dict(total=count,items=items,authority="none")
