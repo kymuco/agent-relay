@@ -145,6 +145,33 @@ class ProtectedCwaTests(TestCase):
                 self.transport("proposal")
         self.assertIsNotNone(self.rows()[-1][2])
 
+    def test_planning_decoder_diagnostics_do_not_replay_or_leak(self):
+        from project_planning_recovery import Failure
+        for raw,code in (('{"x":1,"x":2}',"gateway_response_duplicate_key"),
+                         ('private raw prose',"gateway_response_envelope_rejected"),
+                         ('{"x":NaN}',"gateway_response_nonfinite")):
+            with self.subTest(code=code), self.send(raw):
+                with self.assertRaises(Failure) as e:
+                    self.transport.turn("plan",purpose="gateway.project_planning")
+                self.assertEqual((e.exception.stage,e.exception.code),("transport",code))
+                self.assertIsNone(e.exception.cid)
+                self.assertNotIn(raw,str(e.exception))
+                self.assertIsNotNone(self.rows()[-1][2])
+        self.assertEqual(len(self.calls),3)
+        self.assertEqual(len(self.rows()),3)
+
+    def test_planning_transport_uncertain_is_not_repairable(self):
+        from project_planning_recovery import Failure
+        def fail():
+            raise OSError("private provider detail")
+        with self.send("{}",after_ack=fail):
+            with self.assertRaises(Failure) as e:
+                self.transport.turn("plan",purpose="gateway.project_planning")
+        self.assertEqual(e.exception.code,"gateway_transport_io")
+        self.assertIsNone(e.exception.cid)
+        self.assertEqual(len(self.calls),1)
+        self.assertIsNone(self.rows()[0][2])
+
     def test_route_denied_before_client_and_bootstrap_no_legacy_key(self):
         c = GatewayCognition(self.transport)
         with patch.object(BrowserlessHTTPClient, "send") as send:
