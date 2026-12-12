@@ -14,6 +14,7 @@ from project_intent_cognition import digest
 from project_opportunities import OpportunityDiscovery
 from project_planning import MAX_PENDING
 import project_standing_authority as standing_authority
+import project_planning_recovery as recovery
 
 
 def binding(db,rid):
@@ -59,8 +60,11 @@ def live(db,origin,c,policy,now):
             or any(ctx["project"].get(k)!=v for k,v in g["project"].items())
             or paused(db,g["owner"],g["chat"],g["project"]["alias"],g["project"]["repository"])):
         return False
-    return (digest(ctx)==origin["context_sha256"]
-        and digest(OpportunityDiscovery._plan_signal(db,ctx["objective_id"],ctx))==origin["opportunity"])
+    base=digest(OpportunityDiscovery._plan_signal(db,ctx["objective_id"],ctx))
+    return (digest(ctx)==origin["context_sha256"] and (
+        base==origin["opportunity"] or (
+            origin["opportunity"]==recovery.retry_op(base)
+            and recovery.basis(db,g,ctx,base) is not None)))
 
 
 def invalidate_plans(db,now,*,grant_id=None,project_id=None):

@@ -159,7 +159,10 @@ class GatewayCwaTransport:
             generation = self._control.generation()
             with self._lock:
                 return self._turn(prompt, purpose, generation)
-        except Exception:
+        except Exception as exc:
+            if purpose=="gateway.project_planning":
+                from project_planning_recovery import classify_gateway
+                raise classify_gateway(exc) from None
             raise ValueError("gateway_model_response_unavailable") from None
 
     def _turn(self, prompt, purpose, generation, *, attempt_id=None, snapshot=None,

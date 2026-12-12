@@ -27,6 +27,8 @@ class ActivityRuntime:
             # another context in this tick. The next snapshot is independent.
             if kind=="plan":
                 oid=admit_plan(self.discovery,*args,**kw)
+                if v["reason"]=="planning_failure_recovery":
+                    LOG.info("Planning recovery · new budgeted proposal admitted · %s",oid)
             else:
                 oid=self.admission.admit(*args,**kw)["mission_id"]
                 if v["reason"]=="ready_task_continuation":
