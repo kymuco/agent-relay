@@ -74,6 +74,43 @@ class OutboxEgressTests(TestCase):
         row=self.app.telegram_outbox.get(100,owner=10)
         self.assertEqual((row["state"],row["text"]),("unknown","Saved answer"))
 
+    def test_delivery_error_diagnostics_preserve_unknown_without_leaking_reason(self):
+        import socket
+        from urllib.error import URLError
+        self.generate()
+        self.f.api.call.side_effect=URLError(socket.gaierror(-2,"private-token"))
+        with patch.object(GatewayCognition,"main_text") as model, \
+             self.assertLogs("agentrelay",level="WARNING") as logs:
+            self.assertTrue(self.app._drain_durable_outbox())
+            self.assertFalse(self.app._drain_durable_outbox())
+            model.assert_not_called()
+        self.assertIn("reason=dns", " ".join(logs.output))
+        self.assertNotIn("private-token", " ".join(logs.output))
+        self.f.api.call.assert_called_once()
+        row=self.app.telegram_outbox.get(100,owner=10)
+        self.assertEqual((row["state"],row["text"]),("unknown","Saved answer"))
+
+    def test_delivery_error_labels_are_diagnostic_only(self):
+        import socket
+        import ssl
+        from urllib.error import URLError, HTTPError
+        from agent_relay import telegram_delivery_error_kind
+        cases = (
+            (URLError(socket.gaierror(-2,"secret")), "dns"),
+            (URLError(ConnectionRefusedError("secret")), "connection_refused"),
+            (URLError(ConnectionResetError("secret")), "connection_reset"),
+            (URLError(TimeoutError("secret")), "timeout"),
+            (URLError(ssl.SSLCertVerificationError("secret")), "tls_certificate"),
+            (URLError(ssl.SSLError("secret")), "tls"),
+            (URLError("secret"), "url_other"),
+            (HTTPError("https://example.invalid/secret",429,"secret",{},None), "http_429"),
+            (TimeoutError("secret"), "timeout"),
+            (ValueError("secret"), "other"),
+        )
+        for exc, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(telegram_delivery_error_kind(exc),expected)
+
     def test_restart_drains_queued_answer_without_model(self):
         self.generate()
         self.assertTrue(self.app.shutdown())
