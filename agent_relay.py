@@ -291,6 +291,7 @@ class Config:
     project_private_activity_enabled: bool = False
     telegram_durable_inbox_enabled: bool = False
     telegram_durable_outbox_enabled: bool = False
+    telegram_private_saved_replies_enabled: bool = False
     telegram_independent_polling_enabled: bool = False
     telegram_control_max_silence_seconds: int = 0
 
@@ -622,6 +623,7 @@ class Config:
             project_private_activity_enabled=os.getenv('PROJECT_PRIVATE_ACTIVITY','off').strip().lower()=='on',
             telegram_durable_inbox_enabled=os.getenv('PROJECT_TELEGRAM_INBOX','off').strip().lower()=='on',
             telegram_durable_outbox_enabled=os.getenv('PROJECT_TELEGRAM_OUTBOX','off').strip().lower()=='on',
+            telegram_private_saved_replies_enabled=os.getenv('PROJECT_TELEGRAM_PRIVATE_SAVED_REPLIES','off').strip().lower()=='on',
             telegram_independent_polling_enabled=os.getenv('PROJECT_TELEGRAM_INDEPENDENT_POLLING','off').strip().lower()=='on',
             telegram_control_max_silence_seconds=int(os.getenv('PROJECT_TELEGRAM_CONTROL_MAX_SILENCE_SECONDS','0')),
             project_agency_settlement_enabled=os.getenv('PROJECT_AGENCY_SETTLEMENT','off').strip().lower()=='on',
@@ -895,6 +897,10 @@ class AgentRelay:
         if silence:
             from telegram_control_link import ControlLink
             self._telegram_control_link = ControlLink(silence)
+        if getattr(config, "telegram_private_saved_replies_enabled", False) and not (
+                getattr(config, "telegram_durable_outbox_enabled", False)
+                and getattr(config, "telegram_independent_polling_enabled", False)):
+            raise ValueError("Private saved replies require durable Outbox and independent polling")
         if getattr(config, "telegram_independent_polling_enabled", False) and not getattr(
                 config, "telegram_durable_outbox_enabled", False):
             raise ValueError("Independent Telegram polling requires durable Outbox")
@@ -1898,6 +1904,8 @@ class AgentRelay:
         if not preadvanced and update_id < self.cursor.offset:
             return
         message = update.get('message') or {}
+        if self._consume_saved_reply(update, preadvanced=preadvanced):
+            return
         control_command = self._control_command(message)
         if control_command:
             self._apply_human_control(control_command, message, update_id,
@@ -7818,6 +7826,17 @@ class AgentRelay:
             self._fence_durable_inbox_failure(exc)
             raise
 
+    def _consume_saved_reply(self, update, *, preadvanced=False):
+        """Explicit DM read only; never replay historical/queued commands."""
+        from telegram_saved_replies import is_saved_command, handle_saved_reply
+        message = update.get("message") or {}
+        if not is_saved_command(message, self.bot_username):
+            return False
+        if not preadvanced:
+            self.cursor.advance(update["update_id"] + 1)
+            handle_saved_reply(self, message)
+        return True
+
     def _drain_durable_outbox(self):
         outbox = vars(self).get("telegram_outbox")
         if outbox is None or self._shutdown.is_set():
@@ -7889,6 +7908,8 @@ class AgentRelay:
                 continue
             if self._control_command(item.get('message') or {}):
                 self.process_update(item)
+                continue
+            if self._consume_saved_reply(item):
                 continue
             if self._consume_project_intent(item):
                 continue
