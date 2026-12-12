@@ -36,8 +36,20 @@ class AgencyLoopFixture(TestCase):
         store=a.f.m
         policy=a.f.p
         mid=store.latest(policy)["mission_id"]
-        self.assertIsNotNone(store.claim_cognition(policy))
-        store.finish_cognition(mid,policy,decision=dict(action="propose_task",reason="Fixture",task="Work a"))
+        if getattr(self,"expect_direct_task",False):
+            # Standing single-file admission writes the actual Host proposal
+            # atomically. Do not synthesize another cognition turn in this test.
+            admitted=store.latest(policy)
+            self.assertEqual(admitted["cognition"]["state"],"observed")
+            decision=admitted["cognition"]["decision"]
+            self.assertEqual(decision["action"],"propose_task")
+            self.assertEqual(decision["task"],admitted["goal"])
+            self.assertTrue(decision["reason"].startswith("Host direct task:"))
+            self.assertEqual(admitted["used_decisions"],1)
+            self.assertIsNone(store.claim_cognition(policy))
+        else:
+            self.assertIsNotNone(store.claim_cognition(policy))
+            store.finish_cognition(mid,policy,decision=dict(action="propose_task",reason="Fixture",task="Work a"))
         m=store.reserve_dispatch(policy,AdmissionFacts(True,False,{"status":"idle","id":0}))
         self.assertIsNotNone(m)
         wid=getattr(self,"work_id",42)
