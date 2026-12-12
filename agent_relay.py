@@ -289,6 +289,7 @@ class Config:
     cwa_mission_cognition_mode: str = 'legacy'
     cwa_collaboration_cognition_mode: str = 'legacy'
     project_private_activity_enabled: bool = False
+    telegram_durable_inbox_enabled: bool = False
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -616,6 +617,7 @@ class Config:
             project_consolidation_enabled=os.getenv('PROJECT_CONSOLIDATION','off').strip().lower()=='on',
             project_agency_enabled=os.getenv('PROJECT_AGENCY','off').strip().lower()=='on',
             project_private_activity_enabled=os.getenv('PROJECT_PRIVATE_ACTIVITY','off').strip().lower()=='on',
+            telegram_durable_inbox_enabled=os.getenv('PROJECT_TELEGRAM_INBOX','off').strip().lower()=='on',
             project_agency_settlement_enabled=os.getenv('PROJECT_AGENCY_SETTLEMENT','off').strip().lower()=='on',
             project_agency_runtime_enabled=os.getenv('PROJECT_AGENCY_RUNTIME','off').strip().lower()=='on',
             project_shared_direction_enabled=os.getenv('PROJECT_SHARED_DIRECTION','off').strip().lower()=='on',
@@ -853,6 +855,13 @@ class AgentRelay:
         if project_cognition_mode(getattr(config,'cwa_collaboration_cognition_mode','legacy')) == 'durable-high' and (
                 self._gateway_cwa_blocked or config.model != 'gpt-6-2-thinking' or config.effort != 'high'):
             raise ValueError('Durable collaboration cognition requires a native GPT-6.2 High profile')
+        if getattr(config, "telegram_durable_inbox_enabled", False) and (
+                not self._gateway_cwa_blocked or not config.agent_profile
+                or not config.work_enabled or not config.mission_allowed_user_ids
+                or config.natural_work_enabled or config.project_natural_control
+                or config.catchup_mode != "off"):
+            raise ValueError("Durable Telegram inbox requires a named protected owner profile, "
+                             "catchup off and legacy/natural intent work routing disabled")
         if self._gateway_cwa_blocked:
             validate_profile(config)
             (client,coordinator_client,developer_client,image_client,mission_client,
@@ -871,6 +880,13 @@ class AgentRelay:
                     raise ValueError("invalid Gateway runtime")
                 self._gateway_runtime = runtime
             self._gateway_required_projects = configure_route(self)
+            self.telegram_inbox = None
+            if config.telegram_durable_inbox_enabled:
+                from telegram_inbox import Inbox
+                self.telegram_inbox = Inbox(self.events, bot_id=self.bot_id,
+                    bot_username=self.bot_username, chat_id=self.config.chat_id,
+                    owners=self.config.mission_allowed_user_ids)
+                self.telegram_inbox.recover()
             if getattr(config,"collaboration_factory_contextual",False):
                 workers=getattr(self._gateway_runtime,"native_workers",None)
                 if (workers is None or not workers.factory_enabled or self.collaboration is None
@@ -1818,7 +1834,7 @@ class AgentRelay:
     def process_update(self, update: dict[str, Any], *,
                        preadvanced: bool = False,
                        expected_generation: int | None = None,
-                       task_context: str | None = None) -> None:
+                       task_context: str | None = None) -> bool | None:
         update_id = int(update['update_id'])
         if not preadvanced and update_id < self.cursor.offset:
             return
@@ -1830,6 +1846,8 @@ class AgentRelay:
             return
         if not preadvanced:
             if self._consume_project_intent(update):
+                return
+            if self._capture_durable_telegram(update):
                 return
             self._capture_natural_project(update)
             self.cursor.advance(update_id + 1)  # at-most-once CWA admission
@@ -1905,7 +1923,7 @@ class AgentRelay:
         from gateway_isolation import isolated
         if isolated(self):
             if addressed and not sender_is_bot:
-                self._gateway_main_reply(message,run_generation,update_id=update_id)
+                return self._gateway_main_reply(message,run_generation,update_id=update_id)
             return
         # GIFs can arrive as MP4 documents or Telegram animations. Do not
         # auto-reply or send them to CWA on normal group traffic.
@@ -2494,6 +2512,7 @@ class AgentRelay:
                 payload["message_thread_id"]=message["message_thread_id"]
             self.api.call("sendMessage",payload)
             self.group_context.remember_own_reply(self.bot_username,text)
+            return True  # Host observed a reply acknowledgement, not task acceptance.
         except Exception as exc:
             LOG.warning("Gateway text reply unavailable (%s); no retry",type(exc).__name__)
 
@@ -2598,6 +2617,8 @@ class AgentRelay:
                     # respond to each historical command or replay model work.
                     self._apply_human_control(control, message, update_id,
                                               acknowledge=False)
+                    continue
+                if self._capture_durable_telegram(item, historical=True):
                     continue
                 date=message.get("date")
                 if type(date) is int and date>startup_epoch:
@@ -7660,6 +7681,63 @@ class AgentRelay:
         except (OSError, sqlite3.Error, ValueError) as exc:
             LOG.warning('NA-07.2 observation deferred (%s)', type(exc).__name__)
 
+    def _fence_durable_inbox_failure(self, exc):
+        """Stop admission before more cursor movement; no automatic restart."""
+        self._shutdown.set()
+        LOG.error("Durable Telegram inbox unavailable; Host fenced (%s)", type(exc).__name__)
+        try:
+            self.control.stop()
+        except Exception as stop_exc:
+            LOG.error("Inbox failure: durable pause not confirmed (%s)", type(stop_exc).__name__)
+        if self.work is not None:
+            try:
+                self.work.stop()
+            except Exception as stop_exc:
+                LOG.error("Inbox failure: work stop not confirmed (%s)", type(stop_exc).__name__)
+
+    def _capture_durable_telegram(self, update, *, historical=False):
+        inbox = vars(self).get("telegram_inbox")
+        if inbox is None or not inbox.accepts(update):
+            return False
+        if self._shutdown.is_set():
+            raise RuntimeError("inbox_host_fenced")
+        if update["update_id"] < self.cursor.offset:
+            return True
+        try:
+            receipt = inbox.receive(update, generation=self.control.generation(),
+                                    historical=historical)
+            self.cursor.advance(update["update_id"] + 1)
+            LOG.info("Inbox receipt update=%s state=%s historical=%s",
+                     receipt["update_id"], receipt["state"], historical)
+        except Exception as exc:
+            self._fence_durable_inbox_failure(exc)
+            raise
+        return True
+
+    def _drain_durable_telegram(self):
+        inbox = vars(self).get("telegram_inbox")
+        if inbox is None or self._shutdown.is_set():
+            return False
+        # Same worker and normal rate limiter, not another model lane.
+        if time.monotonic() - self.last_send_time < self.config.min_interval_seconds:
+            return False
+        try:
+            claim = inbox.next_claim(through_offset=self.cursor.offset, control=self.control)
+            if claim is None:
+                return False
+            handled = False
+            try:
+                if self._run_permitted(claim["generation"]):
+                    handled = self.process_update(claim["update"], preadvanced=True,
+                        expected_generation=claim["generation"]) is True
+            except Exception as exc:
+                LOG.warning("Inbox handler outcome unknown; no replay (%s)", type(exc).__name__)
+            inbox.finish(claim["update_id"], owner=claim["owner"], handled=handled)
+            return True
+        except Exception as exc:
+            self._fence_durable_inbox_failure(exc)
+            raise
+
     def serve(self) -> None:
         if (self.progress is not None and self.work is not None and
                 self.work.record.get('status') == 'interrupted'):
@@ -7670,6 +7748,13 @@ class AgentRelay:
 
         def worker() -> None:
             while not self._shutdown.is_set():
+                try:
+                    self._drain_durable_telegram()
+                except Exception as exc:
+                    LOG.error("Inbox worker fenced (%s)", type(exc).__name__)
+                    return
+                if self._shutdown.is_set():
+                    return
                 try:
                     update, generation = work_queue.get(timeout=0.2)
                 except queue.Empty:
@@ -7697,7 +7782,8 @@ class AgentRelay:
             raise RuntimeError('Telegram webhook is set; remove it before starting long polling')
         startup_epoch = int(time.time())
         first_launch = self.cursor.offset == 0
-        if first_launch and not getattr(self.config,'project_intent_enabled',False):
+        if (first_launch and not getattr(self.config,'project_intent_enabled',False)
+                and vars(self).get("telegram_inbox") is None):
             # First launch: do not respond to mentions left in an old group backlog.
             prior = self.api.call('getUpdates', {'offset': -1, 'timeout': 0, 'allowed_updates': ['message', 'callback_query']})
             if prior:
@@ -7768,6 +7854,8 @@ class AgentRelay:
                 }, timeout=45)
                 phase = 'dispatch'
                 for item in updates:
+                    if self._shutdown.is_set():
+                        break
                     update_id = int(item['update_id'])
                     if update_id < self.cursor.offset:
                         continue
@@ -7775,6 +7863,8 @@ class AgentRelay:
                         self.process_update(item)
                         continue
                     if self._consume_project_intent(item):
+                        continue
+                    if self._capture_durable_telegram(item):
                         continue
                     natural_captured=self._capture_natural_project(item)
                     self.cursor.advance(update_id + 1)
