@@ -221,6 +221,11 @@ def _local_result(intent, ack, receipt, known):
 
 
 def turn(host, lane, claim, generation, purpose):
+    from project_scoped_cognition import LANES as SCOPED_LANES, scoped, turn as scoped_turn
+    from gateway_cognition import protected_temporary_decisions
+    if purpose in SCOPED_LANES and (scoped(claim) or getattr(lane,"scoped_exchange",False)
+                                    or protected_temporary_decisions(host)):
+        return scoped_turn(host,lane,claim,generation,purpose)
     if not enabled(host):
         return lane.turn(claim)
     require(not isolated(host), "project_cognition_gateway_denied")
