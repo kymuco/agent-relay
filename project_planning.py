@@ -289,9 +289,9 @@ class PlanningLane:
         except (ValueError,TypeError) as exc:
             raise recovery.classify("response",exc,cid=cid) from None
 
-    def turn_bound(self,c,*,source):
+    def turn_bound(self,c,*,source,send=None):
         from project_bound_planning import turn
-        return turn(self,c,source)
+        return turn(self,c,source,send=send)
 
     def _check_conversation(self,db,cid):
         from cognitive_response_contract import identity
