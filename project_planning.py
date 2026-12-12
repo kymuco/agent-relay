@@ -12,25 +12,27 @@ from project_intent_cognition import digest
 from project_task_graph import normalize
 from project_knowledge import planning_context as knowledge_context
 import project_gateway_planning as scoped_planning
+import project_planning_recovery as recovery
 
 MAX_CONTEXT=100000
 MAX_PENDING=4
 INTENT_LIMIT=8
 
 
-def parse(text,claim):
+def parse(text,claim,*,expected_source_sha=None):
     require(isinstance(text,str) and len(text)<=24000,"planning_format")
     d=strict_object(text)
     fields={"request_sha256","reason","ops"}
     scoped=scoped_planning.required(claim)
     if scoped:
         fields.add("source_sha256")
-    require(set(d)==fields and d["request_sha256"]==claim["request_sha256"],
-            "planning_contract")
+    require(d.get("request_sha256")==claim["request_sha256"],"planning_contract")
     if scoped:
-        sha=d["source_sha256"]
-        require(type(sha) is str and len(sha)==64 and all(x in "0123456789abcdef" for x in sha),
+        sha=d.get("source_sha256")
+        require(type(sha) is str and len(sha)==64 and all(x in "0123456789abcdef" for x in sha)
+                and (expected_source_sha is None or sha==expected_source_sha),
                 "planning_source_digest")
+    require(set(d)==fields,"planning_response_fields")
     reason=clean(d["reason"],1000)
     require(isinstance(d["ops"],list) and len(d["ops"])<=6,"planning_ops")
     ops=[]
@@ -105,6 +107,7 @@ class PlanningLane:
                 request_id TEXT PRIMARY KEY REFERENCES project_planning_requests(id),
                 request_sha256 TEXT NOT NULL, source_sha256 TEXT NOT NULL,
                 body TEXT NOT NULL)""")
+            recovery.install(db)
 
     def _context(self,db,oid,owner,policy):
         o=self.graph._objective(db,oid,owner,policy,writable=True)
@@ -246,53 +249,125 @@ class PlanningLane:
             c["context"]["gateway_scope"],snapshot)==row[1],"planning_source_changed")
 
     def turn(self,c,*,send=None,source=None):
-        if scoped_planning.required(c):
-            sha=scoped_planning.validate_snapshot(c["context"]["gateway_scope"],source)
-            with self.kernel.transaction() as db:
-                self._check_source(db,c,{"source_sha256":sha})
+        sha=None
+        try:
+            if scoped_planning.required(c):
+                sha=scoped_planning.validate_snapshot(c["context"]["gateway_scope"],source)
+                with self.kernel.transaction() as db:
+                    self._check_source(db,c,{"source_sha256":sha})
+            wire=prompt(c,source)
+            if scoped_planning.required(c):
+                from project_agency_admission import _parent
+                from project_opportunities import OpportunityDiscovery
+                ctx=c["context"]
+                origin=c["agency_origin"]
+                with self.kernel.transaction() as db:
+                    base=digest(OpportunityDiscovery._plan_signal(db,ctx["objective_id"],ctx))
+                    if origin["opportunity"]==recovery.retry_op(base):
+                        parent=_parent(db,origin,"plan")
+                        reason=recovery.basis(db,parent[0],ctx,base) if parent else None
+                        require(reason is not None,"planning_source_admission_denied")
+                        wire+=("\nThis is one newly admitted recovery proposal. Previous response "
+                               "was rejected with the fixed validation code "+reason+
+                               ". Return a fresh complete JSON object satisfying all original "
+                               "constraints and exact echoes. Do not repeat the invalid format, "
+                               "expand scope, or assume any previous change was applied.")
+        except (ValueError,TypeError) as exc:
+            raise recovery.classify("source",exc) from None
         sender=self.send if send is None else send
-        result=sender(prompt(c,source),purpose="project.planning",client=self.client,
-            conversation=None,temporary=False,verify_final_text=True)
-        return parse(getattr(result,"text",None),c),response_conversation_id(result)
+        try:
+            result=sender(wire,purpose="project.planning",client=self.client,
+                conversation=None,temporary=False,verify_final_text=True)
+        except Exception as exc:
+            raise recovery.classify("transport",exc) from None
+        try:
+            cid=response_conversation_id(result)
+        except ValueError as exc:
+            raise recovery.classify("identity",exc) from None
+        try:
+            return parse(getattr(result,"text",None),c,expected_source_sha=sha),cid
+        except (ValueError,TypeError) as exc:
+            raise recovery.classify("response",exc,cid=cid) from None
 
-    def finish(self,c,policy,*,decision=None,cid=None,permitted=True):
+    def _check_conversation(self,db,cid):
+        from cwa_decision_receipts import identity
+        known={self.registry.get(lane) for lane in ("mission","coordinator","developer")}
+        known.add(self.registry.main_id)
+        require(identity(cid) and cid not in known,"planning_conversation_identity")
+        require(not db.execute("SELECT 1 FROM project_intent_cognition WHERE conversation_id=?",(cid,)).fetchone()
+            and not db.execute("SELECT 1 FROM project_planning_requests WHERE conversation_id=?",(cid,)).fetchone(),
+            "planning_conversation_identity")
+        from project_consolidation import used_conversation
+        require(not used_conversation(db,cid),"planning_conversation_identity")
+        from project_direction_cognition import used_conversation as used_direction_conversation
+        require(not used_direction_conversation(db,cid),"direction_conversation_identity")
+
+    def finish(self,c,policy,*,decision=None,cid=None,permitted=True,failure=None):
         with self.kernel.transaction(write=True) as db:
             row=db.execute("SELECT state,claim FROM project_planning_requests WHERE id=?",(c["id"],)).fetchone()
             if row!=("claimed",canonical(c)):
                 return False
             state,body,revision,recorded_cid="stale",None,None,None
+            diagnostic=None
+            retry_eligible=False
             if permitted and self._live(db,c,policy):
                 state="failed"
                 if decision is not None:
                     # Roll back the entire graph mutation if validation fails.
                     db.execute("SAVEPOINT planning_patch")
+                    stage="response"
                     try:
                         d=parse(canonical(decision),c)
+                        stage="source"
                         self._check_source(db,c,d)
-                        known={self.registry.get(lane) for lane in ("mission","coordinator","developer")}
-                        known.add(self.registry.main_id)
-                        require(isinstance(cid,str) and 1<=len(cid)<=200 and bool(cid.strip()) and cid not in known,
-                            "planning_conversation_identity")
-                        require(not db.execute("SELECT 1 FROM project_intent_cognition WHERE conversation_id=?",(cid,)).fetchone()
-                            and not db.execute("SELECT 1 FROM project_planning_requests WHERE conversation_id=?",(cid,)).fetchone(),
-                            "planning_conversation_identity")
-                        from project_consolidation import used_conversation
-                        require(not used_conversation(db,cid),"planning_conversation_identity")
-                        from project_direction_cognition import used_conversation as used_direction_conversation
-                        require(not used_direction_conversation(db,cid),"direction_conversation_identity")
+                        stage="identity"
+                        self._check_conversation(db,cid)
+                        stage="settlement"
                         if d["ops"]:
                             patch=dict(base_revision=c["context"]["revision"],ops=d["ops"])
                             revision=self.graph.apply_patch(db,c["context"]["objective_id"],patch,
                                 c["owner"],c["chat"],c["message_id"],int(self.kernel.clock()))
                         body,recorded_cid=canonical(d),cid
                         state="applied" if revision is not None else "no_change"
-                    except (ValueError,TypeError):
+                    except (ValueError,TypeError) as exc:
                         db.execute("ROLLBACK TO planning_patch")
                         revision=None
+                        diagnostic=recovery.classify(stage,exc)
                     finally:
                         db.execute("RELEASE planning_patch")
+                else:
+                    diagnostic=(failure if type(failure) is recovery.Failure else
+                                recovery.Failure("transport","no_response"))
+                    # Recovery requires a returned response rejected by turn(),
+                    # not a synthetic decision passed to finish(), an unknown
+                    # transport outcome, or a failed identity/source proof.
+                    if (diagnostic.stage=="response" and diagnostic.code in recovery.FORMAT
+                            and scoped_planning.required(c)):
+                        try:
+                            self._check_conversation(db,diagnostic.cid)
+                            receipt=db.execute("SELECT source_sha256 FROM project_planning_sources WHERE request_id=?",
+                                               (c["id"],)).fetchone()
+                            require(receipt is not None,"planning_source_receipt")
+                            self._check_source(db,c,{"source_sha256":receipt[0]})
+                            from project_agency_admission import _parent
+                            from project_opportunities import OpportunityDiscovery
+                            from project_standing_authority import is_standing
+                            ctx=c["context"]
+                            origin=c["agency_origin"]
+                            parent=_parent(db,origin,"plan")
+                            base=digest(OpportunityDiscovery._plan_signal(db,ctx["objective_id"],ctx))
+                            if (parent and is_standing(parent[0]) and parent[1][1] is None
+                                    and origin["opportunity"]==base):
+                                retry_eligible=True
+                            # Retain the returned identity even for a rejected
+                            # recovery response so it cannot be reused as fresh.
+                            recorded_cid=diagnostic.cid
+                        except (ValueError,TypeError) as exc:
+                            diagnostic=recovery.classify("settlement",exc)
             db.execute("""UPDATE project_planning_requests SET state=?,decision=?,conversation_id=?,
                 applied_revision=?,ended_at=? WHERE id=?""",(state,body,recorded_cid,revision,int(self.kernel.clock()),c["id"]))
+            if state=="failed" and diagnostic is not None:
+                recovery.record(db,c["id"],diagnostic,eligible=retry_eligible)
             return True
 
     def status(self,rid,*,owner,policy):
@@ -307,7 +382,7 @@ class PlanningLane:
             return dict(id=rid,objective_id=row[0],state=row[1],agency_origin=binding(db,rid),
                 decision=json.loads(row[2]) if row[2] else None,applied_revision=row[3],
                 request_sha256=json.loads(row[4])["request_sha256"] if row[4] else None,
-                execution_authorized=False)
+                failure=recovery.status(db,rid),execution_authorized=False)
 
 
 def command(lane,verb,arg,*,owner,policy,message_id):
@@ -322,4 +397,7 @@ def command(lane,verb,arg,*,owner,policy,message_id):
         +(v["decision"]["reason"]+"\n" if v["decision"] else "")
         +("Source SHA-256: "+v["decision"]["source_sha256"]+"\n"
           if v["decision"] and "source_sha256" in v["decision"] else "")
+        +("Failure: "+v["failure"]["stage"]+" / "+v["failure"]["code"]+"\n"
+          +"Recovery eligible at failure: "+("yes" if v["failure"]["recovery_eligible"] else "no")+"\n"
+          if v["failure"] else "")
         +"No execution authorized")
