@@ -35,7 +35,11 @@ DENIED = frozenset((
 ))
 OTHER = frozenset(("unknown_failure", "response_rejected", "response_identity_unavailable",
                    "transport_or_receipt_unverified", "no_response", "source_unavailable",
-                   "settlement_rejected"))
+                   "settlement_rejected", "gateway_response_envelope_rejected",
+                   "gateway_response_duplicate_key", "gateway_response_nonfinite",
+                   "gateway_response_invalid_utf8", "gateway_response_size",
+                   "gateway_response_invalid_json", "gateway_response_receipt_unverified",
+                   "gateway_response_stopped", "gateway_transport_io"))
 STAGES = frozenset(("source", "transport", "response", "identity", "settlement"))
 CODES = FORMAT | DENIED | OTHER
 
@@ -70,6 +74,31 @@ def classify(stage, exc, *, cid=None):
     if type(exc) is ValueError and len(exc.args) == 1 and type(exc.args[0]) is str and exc.args[0] in DENIED:
         return Failure(stage, exc.args[0])
     return Failure(stage, "source_unavailable" if stage == "source" else "settlement_rejected")
+
+
+def classify_gateway(exc):
+    """Planning-only transport diagnostics; unknown send outcomes never retry."""
+    from cognitive_response_contract import ContractError
+    from cwa_response import ResponseError
+    if type(exc) is ResponseError:
+        code={
+            "JSON_OBJECT_REQUIRED":"gateway_response_envelope_rejected",
+            "ENVELOPE_END":"gateway_response_envelope_rejected",
+            "DUPLICATE_KEY":"gateway_response_duplicate_key",
+            "NONFINITE_JSON":"gateway_response_nonfinite",
+            "INVALID_UTF8":"gateway_response_invalid_utf8",
+            "RESPONSE_SIZE":"gateway_response_size",
+            "INVALID_JSON":"gateway_response_invalid_json",
+        }.get(str(exc),"transport_or_receipt_unverified")
+        return Failure("transport",code)
+    if type(exc) is ContractError:
+        code=("gateway_response_stopped" if str(exc) in (
+            "gateway_cwa_stopped","gateway_cwa_shutdown","gateway_cwa_claim_stale")
+            else "gateway_response_receipt_unverified")
+        return Failure("transport",code)
+    if isinstance(exc,OSError):
+        return Failure("transport","gateway_transport_io")
+    return Failure("transport","transport_or_receipt_unverified")
 
 
 def install(db):
