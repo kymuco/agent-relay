@@ -8,18 +8,24 @@ import json
 import sqlite3
 
 from capability_gateway import paths_valid
-from cognitive_response_contract import (
-    Intent, DispatchAck, canonical as wire_canonical, identity, restore_receipt, sha,
-)
-from cwa_decision_receipts import render_prompt, syntax_only
-from cwa_response import parse_json, ResponseError
+from cognitive_response_contract import identity, sha
+from cwa_decision_receipts import render_prompt
+from gateway_cwa_receipts import verified_text as verified_gateway_text
 from github_work import strict_object
 from project_gateway_planning import required, validate_snapshot
 from project_intent_cognition import digest
-from project_kernel import canonical, require
+from project_kernel import canonical, ident, require
 from project_planning_recovery import Failure, classify
 
 SCHEMA="project.planning.semantic.v2"
+SCOPED_PROTOCOL="gateway.scoped.v1"
+
+
+def attempt_id(c):
+    require(c.get("cognition_protocol")==SCOPED_PROTOCOL and required(c),
+            "planning_source_route_denied")
+    return "project-planning-"+ident(c["id"])
+
 FIELDS={"op","title","description","criteria","priority","depends_on","gateway_paths"}
 
 
@@ -107,35 +113,21 @@ def matching_attempts(db,c,original):
 
 
 def verified_text(db,c,cid,original):
-    """Reload the exact committed Gateway response; never trust caller text."""
+    """Resolve only the Host-selected attempt, never a similar response."""
     try:
-        require(identity(cid),"planning_conversation_identity")
-        owner=db.execute("SELECT attempt_id FROM gateway_cwa_identities WHERE identity=?",(cid,)).fetchone()
-        require(owner is not None,"gateway_response_receipt_unverified")
-        aid=owner[0]
-        require(matching_attempts(db,c,original)==[(aid,)],"gateway_response_receipt_unverified")
-        row=db.execute("SELECT intent,ack,receipt FROM gateway_cwa_turns WHERE id=?",(aid,)).fetchone()
-        require(row is not None and all(type(x) is bytes for x in row),"gateway_response_receipt_unverified")
-        intent=Intent(**json.loads(row[0]))
-        ack=DispatchAck(**json.loads(row[1]))
-        require(wire_canonical(intent.payload())==row[0] and wire_canonical(json.loads(row[1]))==row[1]
-                and intent.mode=="temporary-high","gateway_response_receipt_unverified")
-        intent.verify_binding(attempt_id=aid,purpose="gateway.project_planning",
-            generation=c["generation"],snapshot_bytes=original.encode("utf-8"),
-            wire_prompt=render_prompt(original))
-        receipt=restore_receipt(intent,ack,row[2])
-        obs=receipt.observation
-        require(obs.conversation_id==cid,"gateway_response_receipt_unverified")
-        for value in (obs.conversation_id,obs.user_message_id,obs.assistant_message_id):
-            require(db.execute("SELECT attempt_id FROM gateway_cwa_identities WHERE identity=?",
-                               (value,)).fetchone()==(aid,),"gateway_response_receipt_unverified")
-        text=obs.raw
-        try:
-            text=wire_canonical(parse_json(text,max_bytes=intent.max_bytes)).decode("utf-8")
-        except ResponseError as exc:
-            if not syntax_only(exc):
-                raise
-        return text
+        if "cognition_protocol" in c:
+            aid=attempt_id(c)
+        else:
+            # Historical R3 and explicit legacy compatibility only. A new
+            # scoped claim cannot select this lookup through its return caller.
+            require(identity(cid),"planning_conversation_identity")
+            owner=db.execute("SELECT attempt_id FROM gateway_cwa_identities WHERE identity=?",(cid,)).fetchone()
+            require(owner is not None,"gateway_response_receipt_unverified")
+            aid=owner[0]
+            require(matching_attempts(db,c,original)==[(aid,)],"gateway_response_receipt_unverified")
+        return verified_gateway_text(db,attempt_id=aid,purpose="gateway.project_planning",
+            generation=c["generation"],snapshot=original.encode("utf-8"),
+            wire_prompt=render_prompt(original),conversation_id=cid)
     except (ValueError,TypeError,KeyError,AttributeError,RecursionError,UnicodeError,sqlite3.Error):
         raise Failure("transport","gateway_response_receipt_unverified") from None
 
@@ -172,7 +164,13 @@ def turn(lane,c,source,*,send=None):
             saved,_=saved_source(lane,db,c)
             require(saved==source,"planning_source_changed")
             original=prompt(db,c,saved)
-            require(not matching_attempts(db,c,original),"planning_bound_attempt_exists")
+            if "cognition_protocol" in c:
+                aid=attempt_id(c)
+                require(send is not None,"planning_source_route_denied")
+                require(not db.execute("SELECT 1 FROM gateway_cwa_turns WHERE id=?",(aid,)).fetchone(),
+                        "planning_bound_attempt_exists")
+            else:
+                require(not matching_attempts(db,c,original),"planning_bound_attempt_exists")
     except (ValueError,TypeError,sqlite3.Error) as exc:
         raise classify("source",exc) from None
     try:
