@@ -1759,34 +1759,20 @@ class AgentRelay:
             return 'resume'
         return None
 
-    def process_update(self, update: dict[str, Any], *,
-                       preadvanced: bool = False,
-                       expected_generation: int | None = None,
-                       task_context: str | None = None) -> None:
-        update_id = int(update['update_id'])
-        if not preadvanced:
-            if update_id < self.cursor.offset:
-                return
-            if self._consume_project_intent(update):
-                return
-            self._capture_natural_project(update)
-            self.cursor.advance(update_id + 1)  # at-most-once CWA admission
-        message = update.get('message') or {}
-        from project_private_activity import handle_private_activity
-        if handle_private_activity(self,message):
-            return
-        chat = message.get('chat') or {}
-        if chat.get('id') != self.config.chat_id or chat.get('type') not in ('group', 'supergroup'):
-            return
-        if not trusted_sender(message, self.config.allowed_user_ids, self.config.peers,
-                              self.config.peer_bot_ids, self.bot_id):
-            return
-        control_command = self._control_command(message)
-        if control_command:
-            if control_command == 'stop':
+    def _apply_human_control(self, command, message, update_id, *,
+                             preadvanced=False, acknowledge=True):
+        """Persist authorized human control before consuming its update.
+
+        ControlState is idempotent under replay. A failed local write must
+        not acknowledge this update or allow this Host to admit more work.
+        Delivery of the confirmation is a separate, uncertain network effect.
+        Callers must have checked _control_command on the exact message.
+        """
+        stopped = False
+        try:
+            if command == 'stop':
                 changed = self.control.stop()
-                if self.work is not None and self.work.stop() and self.progress is not None:
-                    self.progress.update(self.work.record['id'], 'stopped')
+                stopped = self.work is not None and self.work.stop()
                 self._stop_peer_reply()
                 self.pending_image_baseline = None
                 with self._image_transfer_lock:
@@ -1796,13 +1782,61 @@ class AgentRelay:
             else:
                 changed = self.control.resume()
                 status = 'Продолжаю работу.' if changed else 'Уже работаю.'
-            LOG.info('Бот приостановлен командой /stop' if control_command == 'stop'
-                     else 'Бот возобновил работу')
+            if not preadvanced:
+                self.cursor.advance(update_id + 1)
+        except Exception as exc:
+            LOG.error('Control persistence failed; shutting down (%s)', type(exc).__name__)
+            try:
+                self.shutdown()
+            except Exception as shutdown_exc:
+                self._shutdown.set()
+                LOG.error('Control shutdown incomplete (%s)', type(shutdown_exc).__name__)
+            raise
+        if not acknowledge:
+            return
+        LOG.info('Бот приостановлен командой /stop' if command == 'stop'
+                 else 'Бот возобновил работу')
+        if stopped and self.progress is not None:
+            try:
+                self.progress.update(self.work.record['id'], 'stopped')
+            except Exception as exc:
+                LOG.warning('Control progress delivery uncertain (%s)', type(exc).__name__)
+        try:
             self.api.call('sendMessage', {
                 'chat_id': self.config.chat_id, 'text': status,
                 'reply_parameters': {'message_id': message['message_id'],
                                      'allow_sending_without_reply': True},
             })
+        except Exception as exc:
+            LOG.warning('Control acknowledgement delivery uncertain; no replay (%s)',
+                        type(exc).__name__)
+
+    def process_update(self, update: dict[str, Any], *,
+                       preadvanced: bool = False,
+                       expected_generation: int | None = None,
+                       task_context: str | None = None) -> None:
+        update_id = int(update['update_id'])
+        if not preadvanced and update_id < self.cursor.offset:
+            return
+        message = update.get('message') or {}
+        control_command = self._control_command(message)
+        if control_command:
+            self._apply_human_control(control_command, message, update_id,
+                                      preadvanced=preadvanced)
+            return
+        if not preadvanced:
+            if self._consume_project_intent(update):
+                return
+            self._capture_natural_project(update)
+            self.cursor.advance(update_id + 1)  # at-most-once CWA admission
+        from project_private_activity import handle_private_activity
+        if handle_private_activity(self,message):
+            return
+        chat = message.get('chat') or {}
+        if chat.get('id') != self.config.chat_id or chat.get('type') not in ('group', 'supergroup'):
+            return
+        if not trusted_sender(message, self.config.allowed_user_ids, self.config.peers,
+                              self.config.peer_bot_ids, self.bot_id):
             return
         if self._handle_collaboration_command(message, expected_generation=expected_generation):
             return
@@ -2554,23 +2588,17 @@ class AgentRelay:
                 if self._consume_project_intent(item, acknowledge=False):
                     continue
                 message = item.get('message') or {}
+                control = self._control_command(message)
+                if control:
+                    # Persist offline human control before advancing. Do not
+                    # respond to each historical command or replay model work.
+                    self._apply_human_control(control, message, update_id,
+                                              acknowledge=False)
+                    continue
                 date=message.get("date")
                 if type(date) is int and date>startup_epoch:
                     self._capture_natural_project(item)
                 self.cursor.advance(update_id + 1)
-                control = self._control_command(message)
-                if control:
-                    # Respect human stop/resume written while offline, but
-                    # do not respond to each historical command.
-                    if control == 'stop':
-                        self.control.stop()
-                        if self.work is not None:
-                            self.work.stop()
-                        self._stop_peer_reply()
-                        self.pending_image_baseline = None
-                    else:
-                        self.control.resume()
-                    continue
                 date = message.get('date')
                 if type(date) is int and date > startup_epoch:
                     fresh.append(item)
@@ -7694,6 +7722,7 @@ class AgentRelay:
                     except queue.Full:
                         LOG.warning('Очередь заполнена: новое сообщение пропущено')
         while not self._shutdown.is_set():
+            phase = 'scheduler'
             try:
                 self._observe_work_events()
                 self._collect_mission_results()
@@ -7727,14 +7756,19 @@ class AgentRelay:
                 self._tick_natural_observation()
                 self._tick_factory_recovery()
                 self._tick_factory_idle_attention()
+                phase = 'telegram_poll'
                 updates = self.api.call('getUpdates', {
                     'offset': self.cursor.offset,
                     'timeout': 30,
                     'allowed_updates': ['message', 'callback_query'],
                 }, timeout=45)
+                phase = 'dispatch'
                 for item in updates:
                     update_id = int(item['update_id'])
                     if update_id < self.cursor.offset:
+                        continue
+                    if self._control_command(item.get('message') or {}):
+                        self.process_update(item)
                         continue
                     if self._consume_project_intent(item):
                         continue
@@ -7750,10 +7784,7 @@ class AgentRelay:
                     if self._handle_progress_callback(item):
                         continue
                     message = item.get('message') or {}
-                    if self._control_command(message):
-                        # A human emergency command outranks a running worker.
-                        self.process_update(item, preadvanced=True)
-                    elif self._handle_collaboration_command(message):
+                    if self._handle_collaboration_command(message):
                         pass  # Owner-only coordination, never native execution.
                     elif self._handle_mission_command(message):
                         pass  # Owner-only grant control, even while paused.
@@ -7788,9 +7819,12 @@ class AgentRelay:
             except KeyboardInterrupt:
                 break
             except Exception as exc:
-                LOG.warning('Нет связи с Telegram (%s), повтор через 3 с',
-                            type(exc).__name__)
-                time.sleep(3)
+                # Do not label internal scheduler/dispatch exceptions as
+                # connectivity failures or emit potentially sensitive detail.
+                LOG.warning('Host loop failure phase=%s (%s), повтор через 3 с',
+                            phase, type(exc).__name__)
+                if not self._shutdown.is_set():
+                    time.sleep(3)
         self.shutdown()
 
 
