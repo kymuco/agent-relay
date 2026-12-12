@@ -5,10 +5,11 @@ receipt for the original Host prompt, source snapshot, claim and generation
 can be converted into the existing strict local planning decision.
 """
 import json
+import sqlite3
 
 from capability_gateway import paths_valid
 from cognitive_response_contract import (
-    Intent, DispatchAck, canonical as wire_canonical, identity, restore_receipt,
+    Intent, DispatchAck, canonical as wire_canonical, identity, restore_receipt, sha,
 )
 from cwa_decision_receipts import render_prompt, syntax_only
 from cwa_response import parse_json, ResponseError
@@ -93,6 +94,18 @@ def decision(text,c,source_sha):
         source_sha256=source_sha,reason=d["reason"],ops=ops)),c,expected_source_sha=source_sha)
 
 
+def matching_attempts(db,c,original):
+    # Includes unresolved intent/ACK-only reservations. An uncertain earlier
+    # send is not a fresh send permit, even when there is no response.
+    return db.execute("""SELECT id FROM gateway_cwa_turns
+        WHERE json_extract(CAST(intent AS TEXT),'$.purpose')='gateway.project_planning'
+        AND json_extract(CAST(intent AS TEXT),'$.generation')=?
+        AND json_extract(CAST(intent AS TEXT),'$.snapshot_sha256')=?
+        AND json_extract(CAST(intent AS TEXT),'$.prompt_sha256')=? LIMIT 2""",
+        (c["generation"],sha(original.encode("utf-8")),
+         sha(render_prompt(original).encode("utf-8")))).fetchall()
+
+
 def verified_text(db,c,cid,original):
     """Reload the exact committed Gateway response; never trust caller text."""
     try:
@@ -100,6 +113,7 @@ def verified_text(db,c,cid,original):
         owner=db.execute("SELECT attempt_id FROM gateway_cwa_identities WHERE identity=?",(cid,)).fetchone()
         require(owner is not None,"gateway_response_receipt_unverified")
         aid=owner[0]
+        require(matching_attempts(db,c,original)==[(aid,)],"gateway_response_receipt_unverified")
         row=db.execute("SELECT intent,ack,receipt FROM gateway_cwa_turns WHERE id=?",(aid,)).fetchone()
         require(row is not None and all(type(x) is bytes for x in row),"gateway_response_receipt_unverified")
         intent=Intent(**json.loads(row[0]))
@@ -122,7 +136,7 @@ def verified_text(db,c,cid,original):
             if not syntax_only(exc):
                 raise
         return text
-    except (ValueError,TypeError,KeyError,AttributeError,RecursionError,UnicodeError) as exc:
+    except (ValueError,TypeError,KeyError,AttributeError,RecursionError,UnicodeError,sqlite3.Error):
         raise Failure("transport","gateway_response_receipt_unverified") from None
 
 
@@ -158,7 +172,8 @@ def turn(lane,c,source):
             saved,_=saved_source(lane,db,c)
             require(saved==source,"planning_source_changed")
             original=prompt(db,c,saved)
-    except (ValueError,TypeError) as exc:
+            require(not matching_attempts(db,c,original),"planning_bound_attempt_exists")
+    except (ValueError,TypeError,sqlite3.Error) as exc:
         raise classify("source",exc) from None
     try:
         result=lane.send(original,purpose="project.planning",client=lane.client,
