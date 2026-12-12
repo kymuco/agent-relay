@@ -11,6 +11,7 @@ from project_task_graph import readiness,validate_graph
 from project_agency import MAX_LIVE,RUNTIME_POLICY,permits_kind
 import project_standing_authority as standing_authority
 import project_adaptive_planning as adaptive_planning
+import project_planning_recovery as recovery
 
 ACTIONABLE=("requirement","direction","prohibition","preference","assignment","unclear")
 
@@ -115,10 +116,15 @@ class OpportunityDiscovery:
             result["reason"]="active_mission_settlement_pending"
             return result
         plan_used=self._used(db,oid,"plan",plan_op)
-        needs_plan=v["eligible"]["plan"] and not plan_used
+        retry_op=recovery.retry_op(plan_op)
+        retry_pending=(adaptive and plan_used and not result["pending_intents"]
+                       and not self._used(db,oid,"plan",retry_op)
+                       and recovery.basis(db,g,ctx,plan_op) is not None)
+        needs_plan=v["eligible"]["plan"] and (not plan_used or retry_pending)
 
         def offer_plan():
-            result.update(reason="new_planning_signal",candidate=dict(kind="plan",opportunity=plan_op,
+            result.update(reason="planning_failure_recovery" if retry_pending else "new_planning_signal",
+                candidate=dict(kind="plan",opportunity=retry_op if retry_pending else plan_op,
                 context_sha256=context_sha,graph_revision=ctx["revision"]))
             return result
 
@@ -144,8 +150,10 @@ class OpportunityDiscovery:
                 JOIN project_agency_plan_bindings b ON b.debit_id=d.id
                 JOIN project_planning_requests p ON p.id=b.request_id
                 WHERE d.objective_id=? AND d.kind='plan' AND d.opportunity=?
-                AND p.state IN ('applied','no_change')""",(oid,plan_op)).fetchone():
-                result["reason"]="continuous_plan_not_admitted"
+                AND p.state IN ('applied','no_change')""",(oid,plan_op)).fetchone() and not (
+                    adaptive and recovery.succeeded(db,g,ctx,plan_op)):
+                result["reason"]=("planning_recovery_capacity_unavailable" if retry_pending
+                                  else "continuous_plan_not_admitted")
                 return result
         # Stored active state can be expired but not refreshed. Read-only
         # discovery conservatively leaves that slot unavailable.
