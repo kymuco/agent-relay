@@ -121,6 +121,18 @@ class UnifiedAssessmentTests(TestCase):
         self.assertIsNone(self.completion())
         self.assertEqual(self.store.latest(self.policy)["used_decisions"],2)
 
+    def test_selected_scoped_lane_defers_review_before_claim(self):
+        self.assertIsNone(self.store.claim_review(self.policy,remote_projects=self.projects,
+                                                  scoped_remote_goal=True))
+        self.assertEqual(self.store.latest(self.policy)["used_decisions"],1)
+        self.claim()
+        self.assertIsNone(self.store.claim_review(self.policy))
+
+    def test_unscoped_review_can_still_be_claimed_before_direct_attempt(self):
+        review=self.store.claim_review(self.policy,remote_projects=self.projects)
+        self.assertIsNotNone(review)
+        self.assertIsNone(self.lane.claim(self.policy,self.projects))
+
     def test_legacy_unreviewed_route_still_requires_review(self):
         self.assertIsNone(RemoteGoal(self.store).claim(self.policy,self.projects))
 

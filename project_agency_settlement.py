@@ -46,15 +46,22 @@ def remote_stopped_reason(m,policy):
     if dispatch.get("state")!="returned" or not m.get("work_result"):
         return None
     review=m.get("review") or {}
-    if review.get("state") in ("failed","interrupted","discarded"):
-        return "agency_remote_review_unavailable"
-    if review.get("state")!="observed":
-        return None
-    action=(review.get("decision") or {}).get("action")
-    if action in ("wait","escalate","propose_task"):
-        return "agency_remote_review_stop"
-    if action!="propose_finish":
-        return None
+    from mission_remote_goal import DIRECT_ASSESSMENT
+    if goal.get("assessment_mode")==DIRECT_ASSESSMENT:
+        # The durable direct claim owns the semantic lane. It does not create
+        # a Review decision, nor can its failure authorize another model call.
+        if review.get("state")!="ready":
+            return None
+    else:
+        if review.get("state") in ("failed","interrupted","discarded"):
+            return "agency_remote_review_unavailable"
+        if review.get("state")!="observed":
+            return None
+        action=(review.get("decision") or {}).get("action")
+        if action in ("wait","escalate","propose_task"):
+            return "agency_remote_review_stop"
+        if action!="propose_finish":
+            return None
     if (m.get("completion_attempt") or {}).get("state") in ("blocked","interrupted"):
         return "agency_remote_completion_unavailable"
     if ev.get("state") in ("unavailable","discarded","interrupted"):

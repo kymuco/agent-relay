@@ -20,6 +20,7 @@ from mission_remote_evidence import read_checkpoint, valid_observation
 SCHEMA="mission.remote_goal.v1"
 SCOPED_PROTOCOL="gateway.scoped.v1"
 SCOPED_PURPOSE="gateway.mission_goal"
+DIRECT_ASSESSMENT="independent_agency_evidence_v1"
 
 
 def attempt_id(request):
@@ -119,7 +120,18 @@ def _build(m,cp,obs,*,version=2):
         return None
 
 
-def read_contract(db,m,*,version=2):
+def _direct_review_ready(m):
+    """Only a never-claimed first review of an independent Gateway child."""
+    from project_gateway_scope import child_contract
+    if child_contract(m) is None:
+        return False
+    ready=dict(state="ready",event_id=None,decision=None,reason=None)
+    ledger=m.get("task_ledger") or []
+    return (m.get("review")==ready and len(ledger)==1
+            and ledger[0].get("review")==dict(ready,claimed_at=None,checkpoint=None))
+
+
+def read_contract(db,m,*,version=2,direct=False):
     """Revalidate the durable acquisition against current Host history.
 
     Caller owns the journal transaction and identity check. This historical
@@ -132,9 +144,11 @@ def read_contract(db,m,*,version=2):
                 or m.get("semantic_repair") or m.get("renewal")
                 or m.get("source_evidence") or m.get("test_evidence") or m.get("scope_evidence")):
             return None
-        ledger=_verified_history(m)
+        if direct and (version!=2 or not _direct_review_ready(m)):
+            return None
+        ledger=_verified_history(m,require_latest_review=not direct)
         if (not ledger or len(ledger)!=1 or not native_admissions_valid(m,ledger)
-                or ledger[0]["review"]["decision"]["action"]!="propose_finish"
+                or (not direct and ledger[0]["review"]["decision"]["action"]!="propose_finish")
                 or any(r["state"] in ("ready","claimed") for r in
                        m.get("recoveries",[])+m.get("verification_recoveries",[]))):
             return None
@@ -152,7 +166,7 @@ def read_contract(db,m,*,version=2):
         return None
 
 
-def candidate(db,m,policy,projects,now,*,version=2):
+def candidate(db,m,policy,projects,now,*,version=2,scoped_exchange=False):
     """Preview only: original active grant and available decision budget.
 
     The future durable claim must repeat this check under ControlState and
@@ -174,7 +188,8 @@ def candidate(db,m,policy,projects,now,*,version=2):
             return None
         if m.get("agency_origin") is not None and version!=2:
             return None
-        c=read_contract(db,m,version=version)
+        direct=scoped_exchange is True and version==2 and _direct_review_ready(m)
+        c=read_contract(db,m,version=version,direct=direct)
         if c is None or projects.get(m["project"])!=(m["repository"],c["remote_basis"]["repository_id"]):
             return None
         req=dict(schema=SCHEMA,mission_id=c["mission_id"],generation=c["generation"],
@@ -183,6 +198,8 @@ def candidate(db,m,policy,projects,now,*,version=2):
             intent_sha256=c["intent_sha256"],remote_basis_sha256=digest(c["remote_basis"]),
             event_id=c["remote_basis"]["event_id"],used_decisions_before=m["used_decisions"],
             max_decisions=m["max_decisions"],execution_authorized=False,formal_finish_authorized=False)
+        if direct:
+            req["assessment_mode"]=DIRECT_ASSESSMENT
         return req,c
     except (ValueError,TypeError,KeyError,AttributeError,RecursionError):
         return None
@@ -196,7 +213,7 @@ def candidate_for_request(db,m,policy,projects,now,request):
     if scoped and request["cognition_protocol"]!=SCOPED_PROTOCOL:
         return None
     for version in (2,1):
-        found=candidate(db,m,policy,projects,now,version=version)
+        found=candidate(db,m,policy,projects,now,version=version,scoped_exchange=scoped)
         if found is not None:
             req,contract=found
             if scoped:

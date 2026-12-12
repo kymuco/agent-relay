@@ -6157,7 +6157,16 @@ class AgentRelay:
             policy=self._mission_policy(generation)
             projects=self._remote_evidence_projects() if isolated(self) else {}
             from mission_cognitive_runtime import claim_or_pending as mission_claim
-            mission = self.control.admit(generation, lambda: mission_claim(self,policy,'mission.review',remote_projects=projects))
+            scoped=False
+            route=getattr(self,"_remote_goal_route",None)
+            if projects and callable(route):
+                from gateway_cwa import GatewayCwaTransport
+                cognition,selected=route()
+                scoped=bool(cognition is not None and selected==projects
+                            and type(cognition._transport) is GatewayCwaTransport)
+            options={"scoped_remote_goal":True} if scoped else {}
+            mission = self.control.admit(generation, lambda: mission_claim(self,policy,'mission.review',
+                remote_projects=projects,**options))
             if mission is None:
                 return
             self._mission_thread = threading.Thread(target=self._run_mission_review,

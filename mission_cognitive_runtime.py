@@ -45,7 +45,7 @@ def _claim_row(db, mission, purpose):
     return row
 
 
-def claim_or_pending(host, policy, purpose, *, remote_projects=None):
+def claim_or_pending(host, policy, purpose, *, remote_projects=None, scoped_remote_goal=False):
     store = host.missions
     if enabled(host):
         require(not isolated(host), "mission_cognition_gateway_denied")
@@ -60,7 +60,11 @@ def claim_or_pending(host, policy, purpose, *, remote_projects=None):
                     return current
     if purpose == "mission.observe":
         return store.claim_cognition(policy)
-    return store.claim_review(policy, remote_projects=remote_projects) if remote_projects else store.claim_review(policy)
+    if remote_projects:
+        if scoped_remote_goal is True:
+            return store.claim_review(policy,remote_projects=remote_projects,scoped_remote_goal=True)
+        return store.claim_review(policy,remote_projects=remote_projects)
+    return store.claim_review(policy)
 
 
 def route_allowed(host, purpose, client, params):
