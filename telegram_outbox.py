@@ -95,7 +95,7 @@ class Outbox:
     def _fresh(self, row, now):
         return row["created_at"] <= now <= row["created_at"] + MAX_AGE
 
-    def enqueue(self, update_id, *, owner, text, control):
+    def enqueue(self, update_id, *, owner, text, control, source_update=None):
         """Persist the answer before any Telegram request. No new authority."""
         self.inbox._owner(owner)
         require(positive(update_id) and type(control) is ControlState, "outbox_enqueue")
@@ -108,6 +108,13 @@ class Outbox:
                 require(source is not None and source["state"] == "claimed"
                         and source["session"] == self.inbox._session
                         and source["generation"] == generation, "outbox_source")
+                if source_update is not None:
+                    body, sha256 = self.inbox._envelope(source_update)
+                    envelope = db.execute("""SELECT body,source_sha256
+                        FROM telegram_inbox_envelopes_v1 WHERE update_id=?""",
+                        (update_id,)).fetchone()
+                    require(envelope is not None and tuple(envelope) == (body, sha256),
+                            "outbox_source_envelope")
                 sha = self._fingerprint(source, text)
                 old = self._row(db, update_id, owner)
                 if old is not None:
@@ -165,6 +172,42 @@ class Outbox:
                     "link_preview_options": {"is_disabled": True}}
                 return result
         return control.admit(generation, reserve)
+
+    def has_capacity(self):
+        with self.inbox._tx() as db:
+            return db.execute("""SELECT count(*) FROM telegram_outbox_v1
+                WHERE state!='delivered'""").fetchone()[0] < self.capacity
+
+    def next_claim(self, *, control):
+        """Select a persisted answer only after local input handling settles."""
+        require(type(control) is ControlState, "outbox_control")
+        generation = control.generation()
+        if control.paused:
+            return None
+        owners = sorted(self.inbox.owners)
+        marks = ",".join("?" for _ in owners)
+        scope = "chat_id=? AND owner IN (" + marks + ")"
+        params = (self.inbox.chat_id, *owners)
+        stale = ("state='queued' AND " + scope
+                 + " AND (generation<>? OR created_at>? OR created_at<?)")
+        now = self._now()
+        with self.inbox._tx() as db:
+            expired = db.execute("SELECT 1 FROM telegram_outbox_v1 WHERE "
+                + stale + " LIMIT 1", (*params,generation,now,now-MAX_AGE)).fetchone()
+        if expired:
+            with self.inbox._tx(write=True) as db:
+                db.execute("UPDATE telegram_outbox_v1 SET state='stale' WHERE "
+                    + stale, (*params,generation,now,now-MAX_AGE))
+        with self.inbox._tx() as db:
+            row = db.execute("""SELECT o.update_id,o.owner FROM telegram_outbox_v1 o
+                JOIN telegram_inbox_v1 i ON i.update_id=o.update_id
+                WHERE o.state='queued' AND o.chat_id=? AND o.owner IN ("""
+                + marks + """) AND o.generation=?
+                AND i.state IN ('handled','unknown')
+                ORDER BY o.update_id LIMIT 1""", (*params,generation)).fetchone()
+        if row is None:
+            return None
+        return self.claim(row["update_id"], owner=row["owner"], control=control)
 
     def finish(self, update_id, *, owner, response):
         """Record exact provider response or uncertainty, not task acceptance.
