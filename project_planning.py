@@ -87,7 +87,9 @@ def prompt(c, source=None):
 
 
 class PlanningLane:
-    def __init__(self,graph,inbox,client,send,registry):
+    def __init__(self,graph,inbox,client,send,registry,*,scoped_exchange=False):
+        require(type(scoped_exchange) is bool,"planning_source_route_denied")
+        self.scoped_exchange=scoped_exchange
         self.graph=graph
         self.inbox=inbox
         self.kernel=graph.kernel
@@ -189,6 +191,9 @@ class PlanningLane:
         elif msg>=1<<62:
             # Internal source slots must never fall back to manual authority.
             return None
+        if self.scoped_exchange and scoped_planning.required(c):
+            from project_bound_planning import SCOPED_PROTOCOL
+            c["cognition_protocol"]=SCOPED_PROTOCOL
         c["request_sha256"]=digest(c)
         return c
 
@@ -251,6 +256,9 @@ class PlanningLane:
     def turn(self,c,*,send=None,source=None):
         sha=None
         try:
+            require("cognition_protocol" not in c and
+                    not (self.scoped_exchange and scoped_planning.required(c)),
+                    "planning_source_route_denied")
             if scoped_planning.required(c):
                 sha=scoped_planning.validate_snapshot(c["context"]["gateway_scope"],source)
                 with self.kernel.transaction() as db:
@@ -311,6 +319,10 @@ class PlanningLane:
             row=db.execute("SELECT state,claim FROM project_planning_requests WHERE id=?",(c["id"],)).fetchone()
             if row!=("claimed",canonical(c)):
                 return False
+            # A protected claim's persisted protocol controls settlement.
+            # Legacy callers can request a stricter check, never downgrade it.
+            bound=bound is True or "cognition_protocol" in c or (
+                self.scoped_exchange and scoped_planning.required(c))
             state,body,revision,recorded_cid="stale",None,None,None
             diagnostic=None
             retry_eligible=False
