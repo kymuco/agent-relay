@@ -145,7 +145,7 @@ def _proof(db, grant, row, op, context):
     """Recheck saved claim, exact binding/debit, parent and source receipt."""
     from project_agency_admission import _parent
     from project_gateway_planning import validate_snapshot
-    from cwa_decision_receipts import identity
+    from cognitive_response_contract import identity
     rid,state,raw,decision,cid,origin_raw,bound_grant,did,debit_grant=row
     claim,origin=json.loads(raw),json.loads(origin_raw)
     old=claim["context"]
@@ -165,7 +165,8 @@ def _proof(db, grant, row, op, context):
             or not identity(cid)):
         return None
     parent=_parent(db,origin,"plan")
-    if parent is None or parent[0]!=grant or parent[1][1] is not None:
+    if (parent is None or parent[0]!=grant or parent[1][1] is not None
+            or claim["message_id"]!=(3<<61)+parent[1][2]):
         return None
     source=db.execute("SELECT request_sha256,source_sha256,body FROM project_planning_sources WHERE request_id=?",
                       (rid,)).fetchone()
