@@ -82,8 +82,8 @@ class ScopedProjectSemanticsTests(TestCase):
                 elif kind=="knowledge":
                     self.assertEqual(x.f.context()["active_notes"],[])
                 else:
-                    self.assertEqual(x.f.peer()["publication"]["state"],"queued")
-                    self.assertEqual(x.f.peer()["active_manifest"],x.f.f.m)
+                    self.assertEqual(x.f.f.peer()["publication"]["state"],"queued")
+                    self.assertEqual(x.f.f.peer()["active_manifest"],x.f.f.f.m)
 
     def test_unbound_legacy_decision_cannot_apply(self):
         for kind in ("intent","knowledge","direction"):
@@ -93,7 +93,7 @@ class ScopedProjectSemanticsTests(TestCase):
                     decision=dict(x.response,request_sha256=x.claim["request_sha256"]),cid="fabricated")
                 self.assertEqual(x.status(),"turn_failed" if kind=="intent" else "failed")
                 if kind=="direction":
-                    self.assertIsNone(x.f.peer()["publication"])
+                    self.assertIsNone(x.f.f.peer()["publication"])
 
     def test_owner_change_before_ack_denies_generation(self):
         for kind in ("intent","knowledge","direction"):
@@ -111,7 +111,7 @@ class ScopedProjectSemanticsTests(TestCase):
                 self.assertIsNotNone(x.p.rows()[0][2])
                 self.assertEqual(x.status(),"stale")
                 if kind=="direction":
-                    self.assertIsNone(x.f.peer()["publication"])
+                    self.assertIsNone(x.f.f.peer()["publication"])
 
     def test_model_cannot_return_technical_digest_or_extra_action(self):
         for kind in ("intent","knowledge","direction"):
