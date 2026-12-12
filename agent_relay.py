@@ -7244,7 +7244,8 @@ class AgentRelay:
         from collaboration_protocol import encode
         scoped=req.get("cognition_protocol")==SCOPED_PROTOCOL
         lane=RemoteGoal(self.missions,scoped_exchange=scoped)
-        text=cid=None
+        text=cid=c=transport=None
+        projects={}
         reason="turn_failed"
         try:
             c,projects=self._remote_goal_route()
@@ -7283,12 +7284,13 @@ class AgentRelay:
             LOG.warning("Remote goal assessment unavailable; no replay")
         finally:
             try:
-                c,projects=self._remote_goal_route()
-                allowed=bool(c is not None and self._run_permitted(generation)
-                             and not self._shutdown.is_set())
-                policy=self._mission_policy(generation)
-                saved=self.control.admit(generation,lambda:lane.finish(req,policy,projects,
-                    text=text,conversation_id=cid,reason=reason,permitted=allowed))
+                def settle():
+                    current,selected=self._remote_goal_route()
+                    allowed=bool(c is not None and current is c and selected==projects
+                        and c._transport is transport and not self._shutdown.is_set())
+                    return lane.finish(req,self._mission_policy(generation),selected,
+                        text=text,conversation_id=cid,reason=reason,permitted=allowed)
+                saved=self.control.admit(generation,settle)
                 if saved is not True:
                     lane.finish(req,self._mission_policy(),{},permitted=False)
                 else:
