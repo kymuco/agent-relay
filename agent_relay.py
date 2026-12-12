@@ -292,6 +292,7 @@ class Config:
     telegram_durable_inbox_enabled: bool = False
     telegram_durable_outbox_enabled: bool = False
     telegram_independent_polling_enabled: bool = False
+    telegram_control_max_silence_seconds: int = 0
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -622,6 +623,7 @@ class Config:
             telegram_durable_inbox_enabled=os.getenv('PROJECT_TELEGRAM_INBOX','off').strip().lower()=='on',
             telegram_durable_outbox_enabled=os.getenv('PROJECT_TELEGRAM_OUTBOX','off').strip().lower()=='on',
             telegram_independent_polling_enabled=os.getenv('PROJECT_TELEGRAM_INDEPENDENT_POLLING','off').strip().lower()=='on',
+            telegram_control_max_silence_seconds=int(os.getenv('PROJECT_TELEGRAM_CONTROL_MAX_SILENCE_SECONDS','0')),
             project_agency_settlement_enabled=os.getenv('PROJECT_AGENCY_SETTLEMENT','off').strip().lower()=='on',
             project_agency_runtime_enabled=os.getenv('PROJECT_AGENCY_RUNTIME','off').strip().lower()=='on',
             project_shared_direction_enabled=os.getenv('PROJECT_SHARED_DIRECTION','off').strip().lower()=='on',
@@ -859,6 +861,15 @@ class AgentRelay:
         if project_cognition_mode(getattr(config,'cwa_collaboration_cognition_mode','legacy')) == 'durable-high' and (
                 self._gateway_cwa_blocked or config.model != 'gpt-6-2-thinking' or config.effort != 'high'):
             raise ValueError('Durable collaboration cognition requires a native GPT-6.2 High profile')
+        silence = getattr(config, "telegram_control_max_silence_seconds", 0)
+        if (type(silence) is not int or (silence != 0 and
+                (not 60 <= silence <= 600 or not getattr(
+                    config, "telegram_independent_polling_enabled", False)))):
+            raise ValueError("Control link silence requires independent polling and 60..600 seconds (or 0 disabled)")
+        self._telegram_control_link = None
+        if silence:
+            from telegram_control_link import ControlLink
+            self._telegram_control_link = ControlLink(silence)
         if getattr(config, "telegram_independent_polling_enabled", False) and not getattr(
                 config, "telegram_durable_outbox_enabled", False):
             raise ValueError("Independent Telegram polling requires durable Outbox")
@@ -1804,6 +1815,7 @@ class AgentRelay:
         Callers must have checked _control_command on the exact message.
         """
         stopped = False
+        resume_blocked = False
         try:
             if command == 'stop':
                 changed = self.control.stop()
@@ -1815,8 +1827,14 @@ class AgentRelay:
                 status = ('Остановлен. Для продолжения отправь /resume.'
                           if changed else 'Уже остановлен. Для продолжения отправь /resume.')
             else:
-                changed = self.control.resume()
-                status = 'Продолжаю работу.' if changed else 'Уже работаю.'
+                resume_blocked = not self._check_control_link()
+                if self._shutdown.is_set():
+                    raise RuntimeError("control_link_host_fenced")
+                if resume_blocked:
+                    status = 'Связь ещё восстанавливается. После восстановления отправь /resume снова.'
+                else:
+                    changed = self.control.resume()
+                    status = 'Продолжаю работу.' if changed else 'Уже работаю.'
             if not preadvanced:
                 self.cursor.advance(update_id + 1)
         except Exception as exc:
@@ -1830,7 +1848,8 @@ class AgentRelay:
         if not acknowledge:
             return
         LOG.info('Бот приостановлен командой /stop' if command == 'stop'
-                 else 'Бот возобновил работу')
+                 else 'Возобновление отклонено: канал управления не восстановлен'
+                 if resume_blocked else 'Бот возобновил работу')
         if stopped and self.progress is not None:
             try:
                 self.progress.update(self.work.record['id'], 'stopped')
@@ -2630,7 +2649,12 @@ class AgentRelay:
                 'offset': self.cursor.offset, 'timeout': 0, 'limit': 100,
                 'allowed_updates': ['message', 'callback_query'],
             }, timeout=15)
+            link = vars(self).get("_telegram_control_link")
+            if link is not None and type(updates) is not list:
+                raise ValueError("invalid Telegram startup updates page")
             if not updates:
+                if link is not None and not self._record_control_page(updates, link.clock()):
+                    raise RuntimeError("control_link_startup_unconfirmed")
                 break
             for item in updates:
                 update_id = int(item['update_id'])
@@ -7889,6 +7913,40 @@ class AgentRelay:
                 except queue.Full:
                     LOG.warning('Очередь заполнена: сообщение пропущено')
 
+    def _check_control_link(self) -> bool:
+        """At serial checkpoints, fence admission after bounded link silence."""
+        link = vars(self).get("_telegram_control_link")
+        if link is None:
+            return True
+        try:
+            if link.current():
+                return True
+            # Startup has no observation yet; historical resume is denied.
+            # There is no scheduler admission before startup completes.
+            if link.last_observed is not None and not self.control.paused:
+                self.control.stop()
+                if self.work is not None:
+                    self.work.stop()
+                LOG.warning("Control link expired; durable pause; explicit resume required")
+        except Exception as exc:
+            self._fence_durable_inbox_failure(exc)
+        return False
+
+    def _record_control_page(self, updates, observed_at) -> bool:
+        link = vars(self).get("_telegram_control_link")
+        if link is None:
+            return True
+        # A late page cannot erase a silence interval that already expired.
+        if link.last_observed is not None:
+            self._check_control_link()
+        if self._shutdown.is_set():
+            return False
+        recovering = link.recovery_required
+        observed = link.observe(updates, observed_at)
+        if observed and recovering:
+            LOG.info("Control link observed; existing pause unchanged")
+        return observed
+
     def _serve_independent_polling(self, work_queue) -> None:
         """One read-only poller, one serial owner of scheduler and controls.
 
@@ -7899,6 +7957,7 @@ class AgentRelay:
         """
         pages = queue.Queue(maxsize=1)
         poll_exited = threading.Event()
+        link = vars(self).get("_telegram_control_link")
 
         def poll():
             try:
@@ -7911,6 +7970,7 @@ class AgentRelay:
                         }, timeout=45)
                         if type(updates) is not list:
                             raise ValueError("invalid Telegram updates page")
+                        observed_at = link.clock() if link is not None else None
                     except Exception as exc:
                         LOG.warning("Host loop failure phase=telegram_poll (%s), retry in 3 s",
                                     type(exc).__name__)
@@ -7919,7 +7979,7 @@ class AgentRelay:
                     if self._shutdown.is_set():
                         return
                     consumed = threading.Event()
-                    pages.put_nowait((updates, consumed))
+                    pages.put_nowait((updates, consumed, observed_at))
                     while not self._shutdown.is_set() and not consumed.wait(0.1):
                         pass
             except KeyboardInterrupt:
@@ -7934,13 +7994,20 @@ class AgentRelay:
             self._start_managed_thread(threading.Thread(
                 target=poll, name="AgentRelayTelegramPoll", daemon=True))
             while not self._shutdown.is_set() and not poll_exited.is_set():
+                self._check_control_link()
+                if self._shutdown.is_set():
+                    break
                 try:
-                    updates, consumed = pages.get(timeout=0.1)
+                    updates, consumed, observed_at = pages.get(timeout=0.1)
                 except queue.Empty:
                     pass
                 else:
                     try:
-                        self._dispatch_telegram_page(updates, work_queue)
+                        self._check_control_link()
+                        if not self._shutdown.is_set():
+                            self._dispatch_telegram_page(updates, work_queue)
+                            if not self._shutdown.is_set():
+                                self._record_control_page(updates, observed_at)
                     except Exception as exc:
                         LOG.error("Host loop failure phase=dispatch (%s)", type(exc).__name__)
                         self._fence_durable_inbox_failure(exc)
@@ -7948,7 +8015,7 @@ class AgentRelay:
                         consumed.set()
                 if self._shutdown.is_set() or poll_exited.is_set():
                     break
-                if time.monotonic() < next_tick:
+                if not self._check_control_link() or time.monotonic() < next_tick:
                     continue
                 try:
                     self._scheduler_cycle()
