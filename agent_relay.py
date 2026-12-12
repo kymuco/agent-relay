@@ -288,6 +288,7 @@ class Config:
     cwa_goal_cognition_mode: str = 'legacy'
     cwa_mission_cognition_mode: str = 'legacy'
     cwa_collaboration_cognition_mode: str = 'legacy'
+    project_private_activity_enabled: bool = False
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -614,6 +615,7 @@ class Config:
             project_knowledge_enabled=os.getenv('PROJECT_KNOWLEDGE','off').strip().lower()=='on',
             project_consolidation_enabled=os.getenv('PROJECT_CONSOLIDATION','off').strip().lower()=='on',
             project_agency_enabled=os.getenv('PROJECT_AGENCY','off').strip().lower()=='on',
+            project_private_activity_enabled=os.getenv('PROJECT_PRIVATE_ACTIVITY','off').strip().lower()=='on',
             project_agency_settlement_enabled=os.getenv('PROJECT_AGENCY_SETTLEMENT','off').strip().lower()=='on',
             project_agency_runtime_enabled=os.getenv('PROJECT_AGENCY_RUNTIME','off').strip().lower()=='on',
             project_shared_direction_enabled=os.getenv('PROJECT_SHARED_DIRECTION','off').strip().lower()=='on',
@@ -1062,6 +1064,8 @@ class AgentRelay:
                 and getattr(config,'project_planning_enabled',False)
                 and getattr(config,'project_knowledge_enabled',False)):
             raise ValueError('Project Agency requires Mission Fence, Planning and Knowledge')
+        if getattr(config,'project_private_activity_enabled',False) and not getattr(config,'project_agency_enabled',False):
+            raise ValueError('Private Activity requires Project Agency')
         if getattr(config,'project_agency_settlement_enabled',False) and not (
                 getattr(config,'project_agency_enabled',False) and config.mission_execution_enabled
                 and config.mission_cognition_enabled and config.action_mode=='execute'):
@@ -1768,6 +1772,9 @@ class AgentRelay:
             self._capture_natural_project(update)
             self.cursor.advance(update_id + 1)  # at-most-once CWA admission
         message = update.get('message') or {}
+        from project_private_activity import handle_private_activity
+        if handle_private_activity(self,message):
+            return
         chat = message.get('chat') or {}
         if chat.get('id') != self.config.chat_id or chat.get('type') not in ('group', 'supergroup'):
             return
@@ -2698,6 +2705,9 @@ class AgentRelay:
 
     def _handle_project_command(self,message,*,expected_generation=None):
         """Owner-scoped metadata only; no model, mission or worker dispatch."""
+        from project_private_activity import handle_private_activity
+        if handle_private_activity(self,message):
+            return True
         raw=message.get("text")
         words=raw.strip().split(maxsplit=2) if isinstance(raw,str) else []
         if not words or words[0].lower()!=f"/project@{self.bot_username}".lower():

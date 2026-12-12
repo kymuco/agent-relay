@@ -67,8 +67,15 @@ def _status(v,code,*,candidate=None,automatic=False):
 
 def _assessment(item):
     a=item.get("assessment")
-    if not a or a.get("state")!="observed":
+    if a is None:
         return "unassessed"
+    state=a.get("state")
+    if state in ("failed","discarded","interrupted"):
+        return state
+    if state in ("ready","claimed"):
+        return "pending"
+    if state!="observed":
+        return "unknown"
     statuses={x.get("status") for x in a.get("criteria",[])}
     if not statuses or not statuses<={"satisfied","unsatisfied","partial","unknown"}:
         return "unknown"
