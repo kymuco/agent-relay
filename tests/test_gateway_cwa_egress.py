@@ -124,6 +124,7 @@ class ActualEgressTests(TestCase):
         from types import SimpleNamespace
         import test_project_gateway_planning as fixture
         s=fixture.ScopedPlanningTests()
+        s.scoped_exchange=True
         self.addCleanup(s.doCleanups)
         s.setUp()
         self.journal=s.f.j
@@ -240,6 +241,7 @@ class HostScopedExchangeTests(TestCase):
         from test_gateway_cwa import ProtectedCwaTests
         import test_project_gateway_planning as fixture
         self.s=fixture.ScopedPlanningTests()
+        self.s.scoped_exchange=True
         self.addCleanup(self.s.doCleanups)
         self.s.setUp()
         self.p=ProtectedCwaTests()
@@ -285,5 +287,41 @@ class HostScopedExchangeTests(TestCase):
         self.run_host(after_ack=revoke)
         self.assertEqual(len(self.p.calls),1)
         self.assertIsNotNone(self.p.rows()[0][2])
+        self.assertEqual(self.s.view()["revision"],0)
+        self.assertIsNone(self.s.a.tick())
+
+    def test_claim_chooses_protocol_not_model_or_finish_caller(self):
+        self.assertEqual(self.s.c.get("cognition_protocol"),"gateway.scoped.v1")
+        self.s.save()
+        self.assertTrue(self.s.f.l.finish(self.s.c,self.s.f.p,
+            decision=self.s.decision([__import__("test_project_gateway_planning").op("first","a.py")]),
+            cid="fabricated",bound=False))
+        self.assertEqual(self.s.view()["revision"],0)
+        self.assertIsNone(self.s.a.tick())
+
+    def test_unverified_format_failure_cannot_buy_new_attempt(self):
+        self.s.save()
+        failure=Failure("response","task_priority",cid="fabricated")
+        self.assertTrue(self.s.f.l.finish(self.s.c,self.s.f.p,failure=failure))
+        v=self.s.f.l.status(self.s.c["id"],owner=10,policy=self.s.f.p)
+        self.assertFalse(v["failure"]["recovery_eligible"])
+        self.assertIsNone(self.s.a.tick())
+
+    def test_valid_receipt_for_wrong_attempt_cannot_apply(self):
+        from project_bound_planning import prompt,decision
+        from test_project_bound_planning import semantic
+        self.s.save()
+        with self.s.f.k.transaction() as db:
+            original=prompt(db,self.s.c,self.s.source)
+        response=json.dumps(dict(schema="project.planning.semantic.v2",reason="Correct defect",
+                                  ops=[semantic("a.py")]))
+        with self.p.send(response):
+            # Same bytes and generation, different durable attempt.
+            reply=self.p.transport.scoped_turn(original,purpose="gateway.project_planning",
+                attempt_id="foreign-attempt",snapshot=original.encode("utf-8"),
+                generation=self.s.c["generation"],live=lambda db:True)
+        d=decision(response,self.s.c,self.s.sha)
+        self.assertTrue(self.s.f.l.finish(self.s.c,self.s.f.p,decision=d,
+                                         cid=reply.conversation_id,bound=True))
         self.assertEqual(self.s.view()["revision"],0)
         self.assertIsNone(self.s.a.tick())
