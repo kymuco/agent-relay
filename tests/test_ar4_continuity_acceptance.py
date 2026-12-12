@@ -39,6 +39,7 @@ class ContinuityAcceptanceTests(TestCase):
         f=lifecycle.AgencyLoopFixture()
         self.addCleanup(f.doCleanups)
         f.existing_agency=self.a
+        f.expect_direct_task=True
         f.work_id=42+self.cycle
         f.setUp()
         return f
