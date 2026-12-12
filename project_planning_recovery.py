@@ -32,6 +32,7 @@ DENIED = frozenset((
     "direction_conversation_identity", "task_key_used", "task_not_open",
     "task_stale_revision", "task_capacity", "task_missing_or_self_dependency",
     "task_cycle", "task_patch", "task_revision", "task_ops",
+    "planning_bound_attempt_exists", "planning_bound_decision_changed", "planning_bound_failure_changed",
 ))
 OTHER = frozenset(("unknown_failure", "response_rejected", "response_identity_unavailable",
                    "transport_or_receipt_unverified", "no_response", "source_unavailable",
