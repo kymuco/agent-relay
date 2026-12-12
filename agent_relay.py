@@ -5910,7 +5910,8 @@ class AgentRelay:
                     transport=route.propose
                     cognition=getattr(self,"_gateway_cognition",None)
                     require(type(transport) is GatewayCwaTransport and
-                            type(cognition) is GatewayCognition and cognition._transport is transport,
+                            type(cognition) is GatewayCognition and cognition._transport is transport
+                            and transport._journal is lane.kernel.journal and transport._control is self.control,
                             "planning_source_route_denied")
                     # This callback runs under the existing transport journal
                     # transaction and ControlState admission. No nested write or
