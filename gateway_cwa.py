@@ -174,7 +174,8 @@ class GatewayCwaTransport:
         dispatch-admission point; an admitted send may still be in flight.
         """
         try:
-            require(purpose in ("gateway.project_planning","gateway.mission_goal")
+            require(purpose in ("gateway.project_planning","gateway.mission_goal",
+                                "gateway.project_intent","gateway.project_knowledge","gateway.project_direction")
                     and identity(attempt_id)
                     and type(snapshot) is bytes and bool(snapshot)
                     and type(generation) is int and generation>=0 and callable(live),
