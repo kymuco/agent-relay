@@ -119,3 +119,56 @@ class ScopedProjectSemanticsTests(TestCase):
                 x=self.fixture(kind)
                 x.execute(dict(x.response,request_sha256=x.claim["request_sha256"]))
                 self.assertEqual(x.status(),"turn_failed" if kind=="intent" else "failed")
+
+    def test_foreign_attempt_and_changed_decision_rejected(self):
+        from project_scoped_cognition import snapshot,wire_purpose,attempt_id
+        from importlib import import_module
+        modules={"intent":"project_intent_cognition","knowledge":"project_consolidation",
+                 "direction":"project_direction_cognition"}
+        for kind in modules:
+            for foreign in (True,False):
+                with self.subTest(kind=kind,foreign=foreign):
+                    x=self.fixture(kind)
+                    mod=import_module(modules[kind])
+                    purpose="project."+kind
+                    original=mod.prompt(x.claim,semantic=True)
+                    with x.p.send(json.dumps(x.response)):
+                        reply=x.p.transport.scoped_turn(original,purpose=wire_purpose(purpose),
+                            attempt_id="foreign-attempt" if foreign else attempt_id(x.claim,purpose),
+                            snapshot=snapshot(x.claim),generation=x.policy.generation,
+                            live=lambda db:True)
+                    decision=dict(x.response,request_sha256=x.claim["request_sha256"])
+                    if not foreign:
+                        if kind=="intent":
+                            decision["summary"]="Different claim"
+                        elif kind=="knowledge":
+                            decision["notes"]=[]
+                        else:
+                            decision["action"]="defer"
+                    x.lane.finish(x.claim,x.policy,decision=decision,cid=reply.conversation_id)
+                    self.assertEqual(x.status(),"turn_failed" if kind=="intent" else "failed")
+                    if kind=="direction":
+                        self.assertIsNone(x.f.f.peer()["publication"])
+
+    def test_legacy_turn_and_restart_cannot_replay(self):
+        for kind in ("intent","knowledge","direction"):
+            with self.subTest(kind=kind):
+                x=self.fixture(kind)
+                with self.assertRaises(ValueError):
+                    x.lane.turn(x.claim)
+                x.lane.recover()
+                self.assertEqual(x.status(),"interrupted")
+                self.assertIsNone(x.lane.claim(x.policy))
+                self.assertFalse(x.lane.finish(x.claim,x.policy,
+                    decision=dict(x.response,request_sha256=x.claim["request_sha256"]),cid="fake"))
+                self.assertEqual(x.p.rows(),[])
+
+    def test_advisory_no_change_and_direction_defer(self):
+        x=self.fixture("knowledge")
+        x.execute(dict(notes=[]))
+        self.assertEqual(x.status(),"no_change")
+        self.assertEqual(x.f.context()["active_notes"],[])
+        x=self.fixture("direction")
+        x.execute(dict(action="defer",reason="Not enough evidence"))
+        self.assertEqual(x.status(),"defer")
+        self.assertIsNone(x.f.f.peer()["publication"])
