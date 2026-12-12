@@ -59,7 +59,9 @@ def factory_parallel_lanes(raw):
 
 
 def factory_from_env(env,config):
-    mode=env.get("GATEWAY_MODE","off").strip().lower()
+    from execution_mode import gateway_mode
+    mode=gateway_mode(env,work_enabled=getattr(config,"work_enabled",False),
+                      work_executor=getattr(config,"work_executor",None))
     agency_ack=env.get("GATEWAY_AGENCY_ACK","off").strip().lower()
     if agency_ack not in ("off","on"):
         raise ValueError("gateway_agency_ack_invalid")
