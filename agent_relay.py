@@ -1183,7 +1183,8 @@ class AgentRelay:
         self._planning_thread = None
         if getattr(config,'project_planning_enabled',False):
             from project_planning import PlanningLane
-            self.project_planning = PlanningLane(self.project_task_graph,self.project_intents,intent_client,self._cwa_send,registry)
+            self.project_planning = PlanningLane(self.project_task_graph,self.project_intents,intent_client,self._cwa_send,registry,
+                scoped_exchange=self._gateway_cwa_blocked)
             from project_cognitive_runtime import recover_lane
             recover_lane(self,self.project_planning,"project.planning")
         self.project_consolidation = None
@@ -5877,7 +5878,6 @@ class AgentRelay:
         lane=self.project_planning
         from project_planning_recovery import classify
         decision=cid=failure=None
-        bound=False
         stage="source"
         try:
             if self._run_permitted(generation) and lane.live(claim,self._mission_policy(generation)):
@@ -5902,8 +5902,39 @@ class AgentRelay:
                         raise ValueError("planning_source_admission_denied")
                     LOG.info("Scoped project planning source verified · %s files",len(source["files"]))
                     stage="transport"
-                    bound=True
-                    decision,cid=lane.turn_bound(claim,source=source)
+                    from gateway_cwa import GatewayCwaTransport
+                    from gateway_cognition import GatewayCognition,TextResult,LocalTurn
+                    from project_bound_planning import saved_source,prompt as bound_prompt,attempt_id
+                    from project_kernel import require
+                    transport=route.propose
+                    cognition=getattr(self,"_gateway_cognition",None)
+                    require(type(transport) is GatewayCwaTransport and
+                            type(cognition) is GatewayCognition and cognition._transport is transport
+                            and transport._journal is lane.kernel.journal and transport._control is self.control,
+                            "planning_source_route_denied")
+                    aid=attempt_id(claim)
+                    # This callback runs under the existing transport journal
+                    # transaction and ControlState admission. No nested write or
+                    # ControlState acquisition. Owner revoke shares that journal.
+                    def send_scoped(original,*,purpose,client,**params):
+                        require(purpose=="project.planning" and params==dict(
+                            conversation=None,temporary=False,verify_final_text=True),
+                            "planning_source_route_denied")
+                        def live(db):
+                            if (self._shutdown.is_set() or self._gateway_runtime is not route
+                                    or getattr(self,"_gateway_cognition",None) is not cognition
+                                    or route.propose is not transport or not route.bridge.agency_enabled):
+                                return False
+                            policy=self._mission_policy(generation)
+                            if not lane._live(db,claim,policy):
+                                return False
+                            observed,_=saved_source(lane,db,claim)
+                            return observed==source and bound_prompt(db,claim,observed)==original
+                        result=transport.scoped_turn(original,purpose="gateway.project_planning",
+                            attempt_id=aid,snapshot=original.encode("utf-8"),
+                            generation=generation,live=live)
+                        return TextResult(result.text,LocalTurn(result.conversation_id))
+                    decision,cid=lane.turn_bound(claim,source=source,send=send_scoped)
                 else:
                     stage="transport"
                     decision,cid=turn(self,lane,claim,generation,"project.planning")
@@ -5913,7 +5944,7 @@ class AgentRelay:
         try:
             if not self._shutdown.is_set():
                 saved=self.control.admit(generation,lambda:lane.finish(claim,self._mission_policy(generation),
-                    decision=decision,cid=cid,failure=failure,bound=bound))
+                    decision=decision,cid=cid,failure=failure))
                 if saved is not None:
                     return
             lane.finish(claim,self._mission_policy(),permitted=False)

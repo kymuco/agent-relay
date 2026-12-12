@@ -23,6 +23,7 @@ class ScopedPlanningTests(TestCase):
         self.addCleanup(self.a.doCleanups)
         self.a.setUp()
         self.f=self.a.f
+        self.f.l.scoped_exchange=getattr(self,"scoped_exchange",False)
         self.oid=self.f.k.objective(self.f.pid,"Improve source",["Preserve behavior"],
                                     owner=10,policy=self.f.p,message_id=20)
         self.gid=self.f.a.start_standing(self.oid,self.a.sha,owner=10,policy=self.f.p,
