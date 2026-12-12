@@ -5875,7 +5875,9 @@ class AgentRelay:
 
     def _run_project_planning(self,claim,generation):
         lane=self.project_planning
-        decision=cid=None
+        from project_planning_recovery import classify
+        decision=cid=failure=None
+        stage="source"
         try:
             if self._run_permitted(generation) and lane.live(claim,self._mission_policy(generation)):
                 from project_cognitive_runtime import turn, enabled as durable_project
@@ -5898,15 +5900,18 @@ class AgentRelay:
                     if saved is not True or not permitted():
                         raise ValueError("planning_source_admission_denied")
                     LOG.info("Scoped project planning source verified · %s files",len(source["files"]))
+                    stage="transport"
                     decision,cid=lane.turn(claim,source=source)
                 else:
+                    stage="transport"
                     decision,cid=turn(self,lane,claim,generation,"project.planning")
         except Exception as exc:
-            LOG.warning("Project planning failed (%s)",type(exc).__name__)
+            failure=classify(stage,exc)
+            LOG.warning("Project planning failed (%s / %s)",failure.stage,failure.code)
         try:
             if not self._shutdown.is_set():
                 saved=self.control.admit(generation,lambda:lane.finish(claim,self._mission_policy(generation),
-                    decision=decision,cid=cid))
+                    decision=decision,cid=cid,failure=failure))
                 if saved is not None:
                     return
             lane.finish(claim,self._mission_policy(),permitted=False)
