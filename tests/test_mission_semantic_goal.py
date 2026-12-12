@@ -108,3 +108,76 @@ class SemanticGoalTests(TestCase):
         self.assertEqual(self.status()["state"],"observed")
         self.assertIsNone(self.f.store.claim_completion(self.policy,idle=True,mode="automatic",
                                                          remote_projects=self.f.projects))
+
+    def test_same_prompt_foreign_attempt_never_settles(self):
+        from collaboration_protocol import encode
+        from mission_remote_goal import SCOPED_PURPOSE
+        original=self.lane.prompt_for(self.req,self.policy,self.f.projects)
+        with self.p.send(json.dumps(self.response())):
+            reply=self.p.transport.scoped_turn(original,purpose=SCOPED_PURPOSE,
+                attempt_id="foreign-goal",snapshot=encode(self.req),
+                generation=self.req["generation"],live=lambda db:True)
+        self.assertTrue(self.lane.finish(self.req,self.policy,self.f.projects,
+            conversation_id=reply.conversation_id,permitted=True))
+        self.assertEqual(self.status()["state"],"failed")
+        self.assertEqual(self.status()["reason"],"receipt_unverified")
+
+    def test_corrupt_receipt_never_settles(self):
+        from collaboration_protocol import encode
+        from mission_remote_goal import SCOPED_PURPOSE,attempt_id
+        from contextlib import closing
+        original=self.lane.prompt_for(self.req,self.policy,self.f.projects)
+        with self.p.send(json.dumps(self.response())):
+            reply=self.p.transport.scoped_turn(original,purpose=SCOPED_PURPOSE,
+                attempt_id=attempt_id(self.req),snapshot=encode(self.req),
+                generation=self.req["generation"],live=lambda db:
+                    self.lane.dispatch_live(db,self.req,self.policy,self.f.projects,original))
+        with closing(self.f.store.journal._connect()) as db,db:
+            db.execute("UPDATE gateway_cwa_turns SET receipt=x'7b7d' WHERE id=?",
+                       (attempt_id(self.req),))
+        self.assertTrue(self.lane.finish(self.req,self.policy,self.f.projects,
+            conversation_id=reply.conversation_id,permitted=True))
+        self.assertEqual(self.status()["state"],"failed")
+        self.assertEqual(self.status()["reason"],"receipt_unverified")
+
+    def test_protocol_rejects_technical_echo_or_completion_field(self):
+        response=dict(self.response(),formal_finish_authorized=True)
+        self.run_host(response)
+        self.assertEqual(self.status()["state"],"failed")
+        self.assertEqual(self.status()["reason"],"format_fields")
+
+    def test_semantic_and_legacy_normalize_to_identical_assessment(self):
+        from mission_remote_goal import parse
+        c=self.f.goal_contract
+        semantic=self.response()
+        legacy=dict(semantic,schema_version=1,manifest_sha256=c["manifest_sha256"],
+                    contract_sha256=c["contract_sha256"])
+        self.assertEqual(parse(json.dumps(semantic),c,semantic=True),
+                         parse(json.dumps(legacy),c))
+        p=self.lane.prompt_for(self.req,self.policy,self.f.projects)
+        self.assertIn("schema_version (2) and criteria",p)
+        self.assertNotIn("Use exact digest strings",p)
+
+    def test_restart_claim_has_no_replay_or_refund(self):
+        restarted=RemoteGoal(MissionStore(self.f.store.journal,clock=self.f.store.clock),
+                             scoped_exchange=True)
+        self.assertEqual(restarted.recover(),1)
+        self.assertIsNone(restarted.claim(self.policy,self.f.projects))
+        self.assertIsNone(restarted.prompt_for(self.req,self.policy,self.f.projects))
+        self.assertFalse(restarted.finish(self.req,self.policy,self.f.projects,
+                                         conversation_id="fabricated",permitted=True))
+        self.assertEqual(self.status()["state"],"interrupted")
+        self.assertEqual(self.f.store.latest(self.f.policy)["used_decisions"],3)
+        self.assertEqual(self.p.rows(),[])
+
+    def test_route_replaced_after_return_cannot_apply(self):
+        original=self.p.transport.scoped_turn
+        def replace_route(*a,**kw):
+            reply=original(*a,**kw)
+            other=GatewayCognition(self.p.transport)
+            self.host._remote_goal_route=lambda:(other,self.f.projects)
+            return reply
+        with patch.object(self.p.transport,"scoped_turn",side_effect=replace_route):
+            self.run_host(self.response())
+        self.assertIsNotNone(self.p.rows()[0][2])
+        self.assertEqual(self.status()["state"],"discarded")
