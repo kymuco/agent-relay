@@ -289,6 +289,10 @@ class PlanningLane:
         except (ValueError,TypeError) as exc:
             raise recovery.classify("response",exc,cid=cid) from None
 
+    def turn_bound(self,c,*,source):
+        from project_bound_planning import turn
+        return turn(self,c,source)
+
     def _check_conversation(self,db,cid):
         from cognitive_response_contract import identity
         known={self.registry.get(lane) for lane in ("mission","coordinator","developer")}
@@ -302,7 +306,7 @@ class PlanningLane:
         from project_direction_cognition import used_conversation as used_direction_conversation
         require(not used_direction_conversation(db,cid),"direction_conversation_identity")
 
-    def finish(self,c,policy,*,decision=None,cid=None,permitted=True,failure=None):
+    def finish(self,c,policy,*,decision=None,cid=None,permitted=True,failure=None,bound=False):
         with self.kernel.transaction(write=True) as db:
             row=db.execute("SELECT state,claim FROM project_planning_requests WHERE id=?",(c["id"],)).fetchone()
             if row!=("claimed",canonical(c)):
@@ -317,6 +321,9 @@ class PlanningLane:
                     db.execute("SAVEPOINT planning_patch")
                     stage="response"
                     try:
+                        if bound:
+                            from project_bound_planning import resolve
+                            require(resolve(self,db,c,cid)==decision,"planning_bound_decision_changed")
                         d=parse(canonical(decision),c)
                         stage="source"
                         self._check_source(db,c,d)
@@ -344,6 +351,16 @@ class PlanningLane:
                     if (diagnostic.stage=="response" and diagnostic.code in recovery.FORMAT
                             and scoped_planning.required(c)):
                         try:
+                            if bound:
+                                from project_bound_planning import resolve
+                                try:
+                                    resolve(self,db,c,diagnostic.cid)
+                                except recovery.Failure as observed:
+                                    require((observed.stage,observed.code,observed.cid)==
+                                        (diagnostic.stage,diagnostic.code,diagnostic.cid),
+                                        "planning_bound_failure_changed")
+                                else:
+                                    raise ValueError("planning_bound_failure_changed")
                             self._check_conversation(db,diagnostic.cid)
                             receipt=db.execute("SELECT source_sha256 FROM project_planning_sources WHERE request_id=?",
                                                (c["id"],)).fetchone()
