@@ -94,6 +94,46 @@ def accept_completed(db,m,checksum,policy,now):
     return TaskGraph.apply_patch(db,oid,patch,grant["owner_user_id"],grant["chat_id"],grant["message_id"],now)
 
 
+def requires_reconciliation(db,oid,gateway):
+    """A prior possible commit effect on the same frozen root is not a retry permit.
+
+    Use the complete local operation history, not the bounded planner
+    projection or a model-authored task description. Denial is conservative:
+    even an unresolved submission needs reconciliation. The original paths
+    are the maximum possible affected set. No new effect or acceptance.
+    """
+    from project_gateway_scope import child_contract
+    if not exists(db,"gateway_operations"):
+        return False
+    rows=db.execute("""SELECT DISTINCT m.mission_id,m.grant_body,b.task_key,b.fingerprint
+        FROM project_task_mission_bindings b JOIN missions m ON m.mission_id=b.mission_id
+        JOIN gateway_operations o ON o.authority_id=m.mission_id
+        WHERE b.objective_id=? AND m.status!='active'
+        AND o.operation='commit_files' AND o.state IN ('submitted','observed','uncertain')
+        LIMIT 257""",(oid,)).fetchall()
+    if len(rows)>256:
+        return True
+    for mid,raw,key,fp in rows:
+        try:
+            m=json.loads(raw)
+            old=child_contract(m)
+            origin=m.get("agency_origin") or {}
+            if (old is None or m["mission_id"]!=mid
+                    or (origin.get("objective_id"),origin.get("task_key"),origin.get("fingerprint"))
+                    !=(oid,key,fp)
+                    or db.execute("SELECT objective_id FROM project_mission_links WHERE mission_id=?",
+                                  (mid,)).fetchone()!=(oid,)):
+                return True
+            if (old["repository_id"]==gateway["repository_id"]
+                    and old["base"]["sha"]==gateway["base"]["sha"]
+                    and old["base_tree"]==gateway["base_tree"]
+                    and set(old["paths"]) & set(gateway["paths"])):
+                return True
+        except (ValueError,TypeError,KeyError,AttributeError,RecursionError):
+            return True
+    return False
+
+
 def historical_artifact(db,*,mission_id,objective_id,task_key,fingerprint_value):
     """Project exact, previously observed Gateway evidence, not live authority.
 
