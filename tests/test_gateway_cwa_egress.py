@@ -153,3 +153,78 @@ class ActualEgressTests(TestCase):
         self.assertEqual(s.view()["revision"],0)
         self.assertIsNone(s.a.tick())
         self.assertEqual(posts,[],"revocation before ACK must prevent main generation")
+
+
+class ScopedExchangeTests(TestCase):
+    def setUp(self):
+        from test_gateway_cwa import ProtectedCwaTests
+        self.p=ProtectedCwaTests()
+        self.addCleanup(self.p.doCleanups)
+        self.p.setUp()
+        self.transport=self.p.transport
+        with self.transport._transaction() as db:
+            db.execute("CREATE TABLE fixture_authority(live INTEGER NOT NULL)")
+            db.execute("INSERT INTO fixture_authority VALUES (1)")
+
+    def live(self,db):
+        self.assertTrue(db.in_transaction)
+        return db.execute("SELECT live FROM fixture_authority").fetchone()==(1,)
+
+    def revoke(self):
+        with self.transport._transaction() as db:
+            db.execute("UPDATE fixture_authority SET live=0")
+
+    def turn(self,transport=None,**changes):
+        args=dict(purpose="gateway.project_planning",attempt_id="planning-claim-one",
+                  snapshot=b"exact claim",generation=0,live=self.live)
+        args.update(changes)
+        return (transport or self.transport).scoped_turn("synthetic prompt",**args)
+
+    def test_revoked_before_reserve_does_not_call_provider(self):
+        self.revoke()
+        with patch.object(cwa.BrowserlessHTTPClient,"send") as send:
+            with self.assertRaises(Failure):
+                self.turn()
+            send.assert_not_called()
+        self.assertEqual(self.p.rows(),[])
+
+    def test_revoked_after_ack_retains_receipt_but_withholds_result(self):
+        with self.p.send('{"ops":[]}',after_ack=self.revoke):
+            with self.assertRaises(Failure) as e:
+                self.turn()
+        self.assertEqual(e.exception.code,"gateway_response_stopped")
+        self.assertEqual(len(self.p.rows()),1)
+        self.assertIsNotNone(self.p.rows()[0][1])
+        self.assertIsNotNone(self.p.rows()[0][2])
+        self.assertEqual(len(self.p.calls),1)
+
+    def test_same_claim_concurrent_transports_dispatch_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        other=GatewayCwaTransport(self.p.client,self.p.journal,self.p.control)
+        barrier=Barrier(2,timeout=10)
+        def attempt(t):
+            barrier.wait()
+            try:
+                return self.turn(t)
+            except Failure:
+                return None
+        with self.p.send('{"ops":[]}'), ThreadPoolExecutor(max_workers=2) as pool:
+            futures=[pool.submit(attempt,t) for t in (self.transport,other)]
+            result=[f.result(timeout=15) for f in futures]
+        self.assertEqual(sum(r is not None for r in result),1)
+        self.assertEqual(len(self.p.calls),1)
+        self.assertEqual(len(self.p.rows()),1)
+        with patch.object(cwa.BrowserlessHTTPClient,"send") as send:
+            with self.assertRaises(Failure):
+                self.turn(other,snapshot=b"changed snapshot")
+            send.assert_not_called()
+
+    def test_unsupported_purpose_or_wrong_generation_never_reserves(self):
+        with patch.object(cwa.BrowserlessHTTPClient,"send") as send:
+            for change in (dict(purpose="gateway.main"),dict(generation=1),
+                           dict(attempt_id=""),dict(snapshot=b""),dict(live=None)):
+                with self.subTest(change=change),self.assertRaises(Failure):
+                    self.turn(**change)
+            send.assert_not_called()
+        self.assertEqual(self.p.rows(),[])
