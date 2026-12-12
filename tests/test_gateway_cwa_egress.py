@@ -113,3 +113,43 @@ class ActualEgressTests(TestCase):
                 self.assertEqual(e.exception.code,"gateway_response_stopped")
                 self.assertEqual(posts,[])
                 self.control.resume()
+
+    def test_owner_revoked_plan_before_ack_cannot_reach_generation(self):
+        """Actual production planning path and real journal, not just global stop."""
+        from agent_relay import AgentRelay
+        from gateway_runtime import GatewayRuntime
+        from gateway_cognition import GatewayCognition
+        from github_gateway_mutation import GitHubMutationAdapter
+        from threading import Event
+        from types import SimpleNamespace
+        import test_project_gateway_planning as fixture
+        s=fixture.ScopedPlanningTests()
+        self.addCleanup(s.doCleanups)
+        s.setUp()
+        self.journal=s.f.j
+        self.transport=GatewayCwaTransport(self.client,self.journal,self.control)
+        route=object.__new__(GatewayRuntime)
+        route.adapter=object.__new__(GitHubMutationAdapter)
+        route.bridge=SimpleNamespace(agency_enabled=True)
+        route.propose=self.transport
+        cognition=GatewayCognition(self.transport)
+        host=SimpleNamespace(project_planning=s.f.l,_gateway_runtime=route,
+            _gateway_cognition=cognition,_gateway_cwa_blocked=True,
+            config=SimpleNamespace(cwa_project_cognition_mode="legacy"),
+            control=self.control,_shutdown=Event(),
+            _run_permitted=lambda gen:self.control.permits(gen),
+            _mission_policy=lambda gen=None:s.f.p)
+        s.f.l.send=lambda prompt,*,purpose,client,**kw:cognition.collaboration(
+            prompt,purpose=purpose,**kw)
+        def revoke():
+            s.f.a.revoke(s.gid,owner=10,policy=s.f.p,message_id=80)
+        posts=[]
+        def intercept(*a,**kw):
+            posts.append(1)
+            raise OSError("unexpected generation")
+        with patch("project_gateway_planning.observe",return_value=s.source):
+            with self.hooks(prepared=True,before_ack=revoke,on_post=intercept):
+                AgentRelay._run_project_planning(host,s.c,s.f.p.generation)
+        self.assertEqual(s.view()["revision"],0)
+        self.assertIsNone(s.a.tick())
+        self.assertEqual(posts,[],"revocation before ACK must prevent main generation")
