@@ -255,3 +255,11 @@ class RecoveryTests(TestCase):
             self.assertEqual(db.total_changes,before)
         self.assertEqual(len(provider.calls),1)
         self.assertIsNone(self.s.a.tick())
+
+    def test_actual_json_syntax_has_only_one_recovery_candidate(self):
+        diagnostic=self.reject(text='{"reason":}')
+        self.assertEqual(diagnostic,dict(stage="response",code="response_json_syntax",
+                                         recovery_eligible=True))
+        c=self.claim_retry()
+        self.assertFalse(self.reject(claim=c,text='{"reason":}',cid="second-invalid-json")["recovery_eligible"])
+        self.assertIsNone(self.s.a.tick())
