@@ -1743,6 +1743,16 @@ class AgentRelay:
 
     def _control_command(self, message: dict[str, Any]) -> str | None:
         """Control authority belongs only to allowed humans in this group."""
+        words = str(message.get('text') or '').strip().split(maxsplit=1)
+        first = words[0].lower() if words else ''
+        if first in ('/stop', f'/stop@{self.bot_username}'.lower()):
+            command = 'stop'
+        elif first in ('/resume', f'/resume@{self.bot_username}'.lower()):
+            command = 'resume'
+        else:
+            return None
+        # Non-control messages must not depend on the control lane's
+        # configuration. Actual control commands retain every authority check.
         chat = message.get('chat') or {}
         if chat.get('id') != self.config.chat_id or chat.get('type') not in ('group', 'supergroup'):
             return None
@@ -1751,13 +1761,7 @@ class AgentRelay:
             return None
         if (message.get('from') or {}).get('is_bot'):
             return None
-        words = str(message.get('text') or '').strip().split(maxsplit=1)
-        first = words[0].lower() if words else ''
-        if first in ('/stop', f'/stop@{self.bot_username}'.lower()):
-            return 'stop'
-        if first in ('/resume', f'/resume@{self.bot_username}'.lower()):
-            return 'resume'
-        return None
+        return command
 
     def _apply_human_control(self, command, message, update_id, *,
                              preadvanced=False, acknowledge=True):
