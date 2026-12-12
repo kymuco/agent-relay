@@ -1176,7 +1176,9 @@ class AgentRelay:
         self._intent_next_poll = 0.0
         if getattr(config,'project_intent_cognition',False):
             from project_intent_cognition import IntentCognition
-            self.intent_cognition = IntentCognition(self.project_intents, intent_client, self._cwa_send, registry)
+            from gateway_cognition import protected_temporary_decisions
+            self.intent_cognition = IntentCognition(self.project_intents, intent_client, self._cwa_send, registry,
+                scoped_exchange=protected_temporary_decisions(self))
             from project_cognitive_runtime import recover_lane
             recover_lane(self,self.intent_cognition,"project.intent")
         self.project_planning = None
@@ -1192,7 +1194,9 @@ class AgentRelay:
         self._consolidation_next_poll = 0.0
         if getattr(config,'project_consolidation_enabled',False):
             from project_consolidation import Consolidation
-            self.project_consolidation = Consolidation(self.project_knowledge,intent_client,self._cwa_send,registry)
+            from gateway_cognition import protected_temporary_decisions
+            self.project_consolidation = Consolidation(self.project_knowledge,intent_client,self._cwa_send,registry,
+                scoped_exchange=protected_temporary_decisions(self))
             from project_cognitive_runtime import recover_lane
             recover_lane(self,self.project_consolidation,"project.knowledge")
         self.project_agency = None
@@ -1350,7 +1354,9 @@ class AgentRelay:
         self._direction_cognition_next_poll = 0.0
         if getattr(config,'project_direction_cognition_enabled',False):
             from project_direction_cognition import DirectionCognition
-            self.project_direction_cognition = DirectionCognition(self.project_shared_direction,self.project_planning)
+            from gateway_cognition import protected_temporary_decisions
+            self.project_direction_cognition = DirectionCognition(self.project_shared_direction,self.project_planning,
+                scoped_exchange=protected_temporary_decisions(self))
             from project_cognitive_runtime import recover_lane
             recover_lane(self,self.project_direction_cognition,"project.direction")
         if self.missions is not None:
