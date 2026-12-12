@@ -5877,6 +5877,7 @@ class AgentRelay:
         lane=self.project_planning
         from project_planning_recovery import classify
         decision=cid=failure=None
+        bound=False
         stage="source"
         try:
             if self._run_permitted(generation) and lane.live(claim,self._mission_policy(generation)):
@@ -5901,7 +5902,8 @@ class AgentRelay:
                         raise ValueError("planning_source_admission_denied")
                     LOG.info("Scoped project planning source verified · %s files",len(source["files"]))
                     stage="transport"
-                    decision,cid=lane.turn(claim,source=source)
+                    bound=True
+                    decision,cid=lane.turn_bound(claim,source=source)
                 else:
                     stage="transport"
                     decision,cid=turn(self,lane,claim,generation,"project.planning")
@@ -5911,7 +5913,7 @@ class AgentRelay:
         try:
             if not self._shutdown.is_set():
                 saved=self.control.admit(generation,lambda:lane.finish(claim,self._mission_policy(generation),
-                    decision=decision,cid=cid,failure=failure))
+                    decision=decision,cid=cid,failure=failure,bound=bound))
                 if saved is not None:
                     return
             lane.finish(claim,self._mission_policy(),permitted=False)
