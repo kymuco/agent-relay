@@ -291,6 +291,7 @@ class Config:
     project_private_activity_enabled: bool = False
     telegram_durable_inbox_enabled: bool = False
     telegram_durable_outbox_enabled: bool = False
+    telegram_independent_polling_enabled: bool = False
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -620,6 +621,7 @@ class Config:
             project_private_activity_enabled=os.getenv('PROJECT_PRIVATE_ACTIVITY','off').strip().lower()=='on',
             telegram_durable_inbox_enabled=os.getenv('PROJECT_TELEGRAM_INBOX','off').strip().lower()=='on',
             telegram_durable_outbox_enabled=os.getenv('PROJECT_TELEGRAM_OUTBOX','off').strip().lower()=='on',
+            telegram_independent_polling_enabled=os.getenv('PROJECT_TELEGRAM_INDEPENDENT_POLLING','off').strip().lower()=='on',
             project_agency_settlement_enabled=os.getenv('PROJECT_AGENCY_SETTLEMENT','off').strip().lower()=='on',
             project_agency_runtime_enabled=os.getenv('PROJECT_AGENCY_RUNTIME','off').strip().lower()=='on',
             project_shared_direction_enabled=os.getenv('PROJECT_SHARED_DIRECTION','off').strip().lower()=='on',
@@ -857,6 +859,9 @@ class AgentRelay:
         if project_cognition_mode(getattr(config,'cwa_collaboration_cognition_mode','legacy')) == 'durable-high' and (
                 self._gateway_cwa_blocked or config.model != 'gpt-6-2-thinking' or config.effort != 'high'):
             raise ValueError('Durable collaboration cognition requires a native GPT-6.2 High profile')
+        if getattr(config, "telegram_independent_polling_enabled", False) and not getattr(
+                config, "telegram_durable_outbox_enabled", False):
+            raise ValueError("Independent Telegram polling requires durable Outbox")
         if getattr(config, "telegram_durable_outbox_enabled", False) and not getattr(
                 config, "telegram_durable_inbox_enabled", False):
             raise ValueError("Durable Telegram Outbox requires durable Inbox")
@@ -7789,6 +7794,180 @@ class AgentRelay:
             self._fence_durable_inbox_failure(exc)
             raise
 
+    def _scheduler_cycle(self) -> None:
+        """Existing scheduler order; only the serial Host owner calls it."""
+        self._observe_work_events()
+        self._collect_mission_results()
+        if self.missions is not None:
+            try:
+                self.missions.latest(self._mission_policy())
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                LOG.warning('NA-07.3 refresh deferred (%s)', type(exc).__name__)
+        self._tick_project_intent()
+        self._tick_project_planning()
+        self._tick_project_consolidation()
+        self._tick_direction_cognition()
+        self._tick_mission_cognition()
+        self._tick_mission_admission()
+        self._tick_mission_dispatch()
+        self._tick_regression()
+        self._tick_snapshot()
+        self._tick_remote_evidence()
+        self._tick_mission_review()
+        self._tick_mission_recovery()
+        self._tick_continuation_preview()
+        self._tick_verification_recovery()
+        self._tick_second_task()
+        self._tick_accumulated_review()
+        self._tick_auto_evidence()
+        self._tick_goal_evaluation()
+        self._tick_mission_completion()
+        self._tick_agency_settlement()
+        self._tick_agency_runtime()
+        self._tick_collaboration()
+        self._tick_natural_observation()
+        self._tick_factory_recovery()
+        self._tick_factory_idle_attention()
+
+    def _dispatch_telegram_page(self, updates, work_queue) -> None:
+        """Existing dispatch order; only the serial Host owner advances cursor."""
+        for item in updates:
+            if self._shutdown.is_set():
+                break
+            update_id = int(item['update_id'])
+            if update_id < self.cursor.offset:
+                continue
+            if self._control_command(item.get('message') or {}):
+                self.process_update(item)
+                continue
+            if self._consume_project_intent(item):
+                continue
+            if self._capture_durable_telegram(item):
+                continue
+            natural_captured=self._capture_natural_project(item)
+            self.cursor.advance(update_id + 1)
+            if natural_captured:
+                if not self.control.paused:
+                    try:
+                        work_queue.put_nowait((item,self.control.generation()))
+                    except queue.Full:
+                        LOG.warning("Natural owner message recorded but queue full; no replay")
+                continue
+            if self._handle_progress_callback(item):
+                continue
+            message = item.get('message') or {}
+            if self._handle_collaboration_command(message):
+                pass  # Owner-only coordination, never native execution.
+            elif self._handle_mission_command(message):
+                pass  # Owner-only grant control, even while paused.
+            elif self._handle_project_command(message):
+                pass  # Owner-scoped project metadata, never execution.
+            elif self._is_explicit_action(message):
+                self.process_update(item, preadvanced=True)
+            elif self._handle_work_command(message, work_queue):
+                pass  # Explicit work control bypasses CWA worker.
+            elif self._handle_task_reply(message, work_queue, update=item):
+                pass  # Exact task Reply: amendments or read-only conversation.
+            elif self._handle_natural_work(message, work_queue):
+                pass  # Human's explicit natural imperative admitted by Host.
+            elif self._manual_catchup_command(message):
+                if (self.config.catchup_mode == 'smart' and not self.control.paused
+                        and not self._catchup_replied and self._catchup_history):
+                    try:
+                        work_queue.put_nowait(({'_catchup_batch': self._catchup_history},
+                                               self.control.generation()))
+                    except queue.Full:
+                        LOG.warning('Очередь заполнена: восстановление пропущено')
+                else:
+                    self.api.call('sendMessage', {
+                        'chat_id': self.config.chat_id,
+                        'text': 'Нет необработанной пропущенной беседы для восстановления.',
+                    })
+            elif not self.control.paused:
+                try:
+                    work_queue.put_nowait((item, self.control.generation()))
+                except queue.Full:
+                    LOG.warning('Очередь заполнена: сообщение пропущено')
+
+    def _serve_independent_polling(self, work_queue) -> None:
+        """One read-only poller, one serial owner of scheduler and controls.
+
+        No scheduler/command concurrency is introduced. The poller owns no
+        mutable project state and cannot fetch another page until the owner
+        finishes the current one. Startup history has already been consumed.
+        This does not guarantee control delivery across a network partition.
+        """
+        pages = queue.Queue(maxsize=1)
+        poll_exited = threading.Event()
+
+        def poll():
+            try:
+                while not self._shutdown.is_set():
+                    try:
+                        updates = self.api.call('getUpdates', {
+                            'offset': self.cursor.offset,
+                            'timeout': 30,
+                            'allowed_updates': ['message', 'callback_query'],
+                        }, timeout=45)
+                        if type(updates) is not list:
+                            raise ValueError("invalid Telegram updates page")
+                    except Exception as exc:
+                        LOG.warning("Host loop failure phase=telegram_poll (%s), retry in 3 s",
+                                    type(exc).__name__)
+                        self._shutdown.wait(3)
+                        continue
+                    if self._shutdown.is_set():
+                        return
+                    consumed = threading.Event()
+                    pages.put_nowait((updates, consumed))
+                    while not self._shutdown.is_set() and not consumed.wait(0.1):
+                        pass
+            except KeyboardInterrupt:
+                pass
+            except Exception as exc:
+                LOG.error("Telegram poll worker terminated (%s)", type(exc).__name__)
+            finally:
+                poll_exited.set()
+
+        next_tick = 0.0
+        try:
+            self._start_managed_thread(threading.Thread(
+                target=poll, name="AgentRelayTelegramPoll", daemon=True))
+            while not self._shutdown.is_set() and not poll_exited.is_set():
+                try:
+                    updates, consumed = pages.get(timeout=0.1)
+                except queue.Empty:
+                    pass
+                else:
+                    try:
+                        self._dispatch_telegram_page(updates, work_queue)
+                    except Exception as exc:
+                        LOG.error("Host loop failure phase=dispatch (%s)", type(exc).__name__)
+                        self._fence_durable_inbox_failure(exc)
+                    finally:
+                        consumed.set()
+                if self._shutdown.is_set() or poll_exited.is_set():
+                    break
+                if time.monotonic() < next_tick:
+                    continue
+                try:
+                    self._scheduler_cycle()
+                except Exception as exc:
+                    LOG.warning("Host loop failure phase=scheduler (%s); pausing admission",
+                                type(exc).__name__)
+                    try:
+                        self._fence_intent_storage_failure()
+                    except Exception as fence_exc:
+                        LOG.error("Scheduler pause not confirmed (%s)", type(fence_exc).__name__)
+                        self._fence_durable_inbox_failure(fence_exc)
+                    next_tick = time.monotonic() + 3.0
+                else:
+                    next_tick = time.monotonic() + 1.0
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.shutdown()
+
     def serve(self) -> None:
         if (self.progress is not None and self.work is not None and
                 self.work.record.get('status') == 'interrupted'):
@@ -7875,41 +8054,13 @@ class AgentRelay:
                         return
             self._start_managed_thread(threading.Thread(
                 target=deliver_replies, name="AgentRelayOutbox", daemon=True))
+        if getattr(self.config, "telegram_independent_polling_enabled", False):
+            self._serve_independent_polling(work_queue)
+            return
         while not self._shutdown.is_set():
             phase = 'scheduler'
             try:
-                self._observe_work_events()
-                self._collect_mission_results()
-                if self.missions is not None:
-                    try:
-                        self.missions.latest(self._mission_policy())
-                    except (OSError, sqlite3.Error, ValueError) as exc:
-                        LOG.warning('NA-07.3 refresh deferred (%s)', type(exc).__name__)
-                self._tick_project_intent()
-                self._tick_project_planning()
-                self._tick_project_consolidation()
-                self._tick_direction_cognition()
-                self._tick_mission_cognition()
-                self._tick_mission_admission()
-                self._tick_mission_dispatch()
-                self._tick_regression()
-                self._tick_snapshot()
-                self._tick_remote_evidence()
-                self._tick_mission_review()
-                self._tick_mission_recovery()
-                self._tick_continuation_preview()
-                self._tick_verification_recovery()
-                self._tick_second_task()
-                self._tick_accumulated_review()
-                self._tick_auto_evidence()
-                self._tick_goal_evaluation()
-                self._tick_mission_completion()
-                self._tick_agency_settlement()
-                self._tick_agency_runtime()
-                self._tick_collaboration()
-                self._tick_natural_observation()
-                self._tick_factory_recovery()
-                self._tick_factory_idle_attention()
+                self._scheduler_cycle()
                 phase = 'telegram_poll'
                 updates = self.api.call('getUpdates', {
                     'offset': self.cursor.offset,
@@ -7917,63 +8068,7 @@ class AgentRelay:
                     'allowed_updates': ['message', 'callback_query'],
                 }, timeout=45)
                 phase = 'dispatch'
-                for item in updates:
-                    if self._shutdown.is_set():
-                        break
-                    update_id = int(item['update_id'])
-                    if update_id < self.cursor.offset:
-                        continue
-                    if self._control_command(item.get('message') or {}):
-                        self.process_update(item)
-                        continue
-                    if self._consume_project_intent(item):
-                        continue
-                    if self._capture_durable_telegram(item):
-                        continue
-                    natural_captured=self._capture_natural_project(item)
-                    self.cursor.advance(update_id + 1)
-                    if natural_captured:
-                        if not self.control.paused:
-                            try:
-                                work_queue.put_nowait((item,self.control.generation()))
-                            except queue.Full:
-                                LOG.warning("Natural owner message recorded but queue full; no replay")
-                        continue
-                    if self._handle_progress_callback(item):
-                        continue
-                    message = item.get('message') or {}
-                    if self._handle_collaboration_command(message):
-                        pass  # Owner-only coordination, never native execution.
-                    elif self._handle_mission_command(message):
-                        pass  # Owner-only grant control, even while paused.
-                    elif self._handle_project_command(message):
-                        pass  # Owner-scoped project metadata, never execution.
-                    elif self._is_explicit_action(message):
-                        self.process_update(item, preadvanced=True)
-                    elif self._handle_work_command(message, work_queue):
-                        pass  # Explicit work control bypasses CWA worker.
-                    elif self._handle_task_reply(message, work_queue, update=item):
-                        pass  # Exact task Reply: amendments or read-only conversation.
-                    elif self._handle_natural_work(message, work_queue):
-                        pass  # Human's explicit natural imperative admitted by Host.
-                    elif self._manual_catchup_command(message):
-                        if (self.config.catchup_mode == 'smart' and not self.control.paused
-                                and not self._catchup_replied and self._catchup_history):
-                            try:
-                                work_queue.put_nowait(({'_catchup_batch': self._catchup_history},
-                                                       self.control.generation()))
-                            except queue.Full:
-                                LOG.warning('Очередь заполнена: восстановление пропущено')
-                        else:
-                            self.api.call('sendMessage', {
-                                'chat_id': self.config.chat_id,
-                                'text': 'Нет необработанной пропущенной беседы для восстановления.',
-                            })
-                    elif not self.control.paused:
-                        try:
-                            work_queue.put_nowait((item, self.control.generation()))
-                        except queue.Full:
-                            LOG.warning('Очередь заполнена: сообщение пропущено')
+                self._dispatch_telegram_page(updates, work_queue)
             except KeyboardInterrupt:
                 break
             except Exception as exc:
