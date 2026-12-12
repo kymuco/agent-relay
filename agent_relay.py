@@ -290,6 +290,7 @@ class Config:
     cwa_collaboration_cognition_mode: str = 'legacy'
     project_private_activity_enabled: bool = False
     telegram_durable_inbox_enabled: bool = False
+    telegram_durable_outbox_enabled: bool = False
 
     @classmethod
     def from_env(cls) -> 'Config':
@@ -618,6 +619,7 @@ class Config:
             project_agency_enabled=os.getenv('PROJECT_AGENCY','off').strip().lower()=='on',
             project_private_activity_enabled=os.getenv('PROJECT_PRIVATE_ACTIVITY','off').strip().lower()=='on',
             telegram_durable_inbox_enabled=os.getenv('PROJECT_TELEGRAM_INBOX','off').strip().lower()=='on',
+            telegram_durable_outbox_enabled=os.getenv('PROJECT_TELEGRAM_OUTBOX','off').strip().lower()=='on',
             project_agency_settlement_enabled=os.getenv('PROJECT_AGENCY_SETTLEMENT','off').strip().lower()=='on',
             project_agency_runtime_enabled=os.getenv('PROJECT_AGENCY_RUNTIME','off').strip().lower()=='on',
             project_shared_direction_enabled=os.getenv('PROJECT_SHARED_DIRECTION','off').strip().lower()=='on',
@@ -855,6 +857,9 @@ class AgentRelay:
         if project_cognition_mode(getattr(config,'cwa_collaboration_cognition_mode','legacy')) == 'durable-high' and (
                 self._gateway_cwa_blocked or config.model != 'gpt-6-2-thinking' or config.effort != 'high'):
             raise ValueError('Durable collaboration cognition requires a native GPT-6.2 High profile')
+        if getattr(config, "telegram_durable_outbox_enabled", False) and not getattr(
+                config, "telegram_durable_inbox_enabled", False):
+            raise ValueError("Durable Telegram Outbox requires durable Inbox")
         if getattr(config, "telegram_durable_inbox_enabled", False) and (
                 not self._gateway_cwa_blocked or not config.agent_profile
                 or not config.work_enabled or not config.mission_allowed_user_ids
@@ -887,6 +892,11 @@ class AgentRelay:
                     bot_username=self.bot_username, chat_id=self.config.chat_id,
                     owners=self.config.mission_allowed_user_ids)
                 self.telegram_inbox.recover()
+            self.telegram_outbox = None
+            if config.telegram_durable_outbox_enabled:
+                from telegram_outbox import Outbox
+                self.telegram_outbox = Outbox(self.telegram_inbox)
+                self.telegram_outbox.recover()
             if getattr(config,"collaboration_factory_contextual",False):
                 workers=getattr(self._gateway_runtime,"native_workers",None)
                 if (workers is None or not workers.factory_enabled or self.collaboration is None
@@ -2505,6 +2515,19 @@ class AgentRelay:
                     history=self.group_context.recent_text(exclude_message_id=message.get("message_id")))
             if not self._run_permitted(generation):
                 return
+            outbox = vars(self).get("telegram_outbox")
+            if outbox is not None:
+                source = {"update_id": update_id, "message": message}
+                if outbox.inbox.accepts(source):
+                    try:
+                        outbox.enqueue(update_id, owner=message["from"]["id"],
+                            text=text, control=self.control, source_update=source)
+                    except Exception as exc:
+                        if self._run_permitted(generation):
+                            self._fence_durable_inbox_failure(exc)
+                        return
+                    LOG.info("Reply saved for delivery update=%s", update_id)
+                    return True  # durable local handling, not delivery
             payload=dict(chat_id=self.config.chat_id,text=text,
                 reply_parameters=dict(message_id=message["message_id"],allow_sending_without_reply=True),
                 link_preview_options=dict(is_disabled=True))
@@ -7722,6 +7745,9 @@ class AgentRelay:
         if time.monotonic() - self.last_send_time < self.config.min_interval_seconds:
             return False
         try:
+            outbox = vars(self).get("telegram_outbox")
+            if outbox is not None and not outbox.has_capacity():
+                return False
             claim = inbox.next_claim(through_offset=self.cursor.offset, control=self.control)
             if claim is None:
                 return False
@@ -7733,6 +7759,31 @@ class AgentRelay:
             except Exception as exc:
                 LOG.warning("Inbox handler outcome unknown; no replay (%s)", type(exc).__name__)
             inbox.finish(claim["update_id"], owner=claim["owner"], handled=handled)
+            return True
+        except Exception as exc:
+            self._fence_durable_inbox_failure(exc)
+            raise
+
+    def _drain_durable_outbox(self):
+        outbox = vars(self).get("telegram_outbox")
+        if outbox is None or self._shutdown.is_set():
+            return False
+        try:
+            claim = outbox.next_claim(control=self.control)
+            if claim is None:
+                return False
+            response = None
+            if self._run_permitted(claim["generation"]):
+                try:
+                    response = self.api.call("sendMessage", claim["payload"])
+                except Exception as exc:
+                    LOG.warning("Reply delivery uncertain update=%s (%s); no replay",
+                                claim["update_id"], type(exc).__name__)
+            outbox.finish(claim["update_id"], owner=claim["owner"], response=response)
+            row = outbox.get(claim["update_id"], owner=claim["owner"])
+            LOG.info("Reply delivery update=%s state=%s", claim["update_id"], row["state"])
+            if row["state"] == "delivered" and self._run_permitted(claim["generation"]):
+                self.group_context.remember_own_reply(self.bot_username, claim["payload"]["text"])
             return True
         except Exception as exc:
             self._fence_durable_inbox_failure(exc)
@@ -7811,6 +7862,19 @@ class AgentRelay:
                         work_queue.put_nowait((update, self.control.generation()))
                     except queue.Full:
                         LOG.warning('Очередь заполнена: новое сообщение пропущено')
+        # Recovery of queued output must wait until historical owner
+        # controls have been consumed. No model calls in this sender.
+        if vars(self).get("telegram_outbox") is not None and not self._shutdown.is_set():
+            def deliver_replies():
+                while not self._shutdown.is_set():
+                    try:
+                        if not self._drain_durable_outbox():
+                            self._shutdown.wait(0.2)
+                    except Exception as exc:
+                        LOG.error("Outbox worker fenced (%s)", type(exc).__name__)
+                        return
+            self._start_managed_thread(threading.Thread(
+                target=deliver_replies, name="AgentRelayOutbox", daemon=True))
         while not self._shutdown.is_set():
             phase = 'scheduler'
             try:
