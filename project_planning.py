@@ -290,7 +290,7 @@ class PlanningLane:
             raise recovery.classify("response",exc,cid=cid) from None
 
     def _check_conversation(self,db,cid):
-        from cwa_decision_receipts import identity
+        from cognitive_response_contract import identity
         known={self.registry.get(lane) for lane in ("mission","coordinator","developer")}
         known.add(self.registry.main_id)
         require(identity(cid) and cid not in known,"planning_conversation_identity")
