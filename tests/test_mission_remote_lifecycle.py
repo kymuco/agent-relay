@@ -111,6 +111,9 @@ class RemoteLifecycleTests(TestCase):
             self.assertEqual(read_checkpoint(db,m),cp)
             c=read_contract(db,m)
         self.assertIsNotNone(c,"real remote goal contract did not derive")
+        self.goal_contract=c
+        if getattr(self,"defer_goal",False):
+            return
         lane=RemoteGoal(self.store)
         req=lane.claim(self.policy,self.projects)
         self.assertIsNotNone(req)
