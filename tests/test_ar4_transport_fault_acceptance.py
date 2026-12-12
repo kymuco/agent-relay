@@ -156,6 +156,45 @@ class TransportFaultAcceptanceTests(TestCase):
         self.assertEqual(saved.generation(),2)
         self.assertFalse(saved.permits(0))
 
+    def test_recovery_drains_without_long_poll_and_keeps_pause(self):
+        calls=[]
+        states=[]
+        def provider(method,*args,**kwargs):
+            if method=="getWebhookInfo":
+                return {"url":""}
+            if method=="sendMessage":
+                return self.ack(args[0]["reply_parameters"]["message_id"],args[0]["text"])
+            if method!="getUpdates":
+                raise AssertionError("unexpected provider method")
+            calls.append((args[0]["offset"],args[0]["timeout"],kwargs["timeout"]))
+            states.append((self.app.control.paused,self.app.control.generation()))
+            n=len(calls)
+            if n==1:
+                return []
+            if n==2:
+                self.clock+=60
+                return [self.update(100,"/resume@RagnaBot")]
+            if n==3:
+                return [self.update(101,"/resume@RagnaBot")]
+            if n==4:
+                return []
+            if n==5:
+                return [self.update(102,"/resume@RagnaBot")]
+            raise KeyboardInterrupt()
+
+        self.f.api.call.side_effect=provider
+        with patch.object(GatewayCognition,"main_text") as model:
+            self.app.serve()
+            model.assert_not_called()
+        self.assertEqual([x[:2] for x in calls],
+                         [(0,0),(0,30),(101,0),(102,0),(102,30),(103,30)])
+        self.assertEqual([x[2] for x in calls],[15,45,15,15,45,45])
+        self.assertEqual(states,[(False,0),(False,0),(True,1),
+                                 (True,1),(True,1),(False,2)])
+        self.assertEqual(Cursor(self.app.config.state_file).offset,103)
+        self.assertFalse(self.app.control.paused)
+        self.assertEqual(self.app.control.generation(),2)
+
     def test_receipt_commit_then_cursor_failure_and_restart(self):
         item=self.update(100)
         with patch.object(self.app.cursor,"advance",side_effect=OSError("disk")):

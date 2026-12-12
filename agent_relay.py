@@ -7963,11 +7963,14 @@ class AgentRelay:
             try:
                 while not self._shutdown.is_set():
                     try:
+                        # Read-only policy projection; the serial owner still
+                        # admits link observations after dispatch and cursor commit.
+                        recovering = link is not None and link.recovery_required
                         updates = self.api.call('getUpdates', {
                             'offset': self.cursor.offset,
-                            'timeout': 30,
+                            'timeout': 0 if recovering else 30,
                             'allowed_updates': ['message', 'callback_query'],
-                        }, timeout=45)
+                        }, timeout=15 if recovering else 45)
                         if type(updates) is not list:
                             raise ValueError("invalid Telegram updates page")
                         observed_at = link.clock() if link is not None else None
