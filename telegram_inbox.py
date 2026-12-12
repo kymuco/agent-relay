@@ -86,12 +86,12 @@ class Inbox:
     def _tx(self, *, write=False):
         require(not self.journal.path.is_symlink(), "inbox_journal_path")
         with closing(self.journal._connect()) as db, db:
-            db.row_factory = sqlite3.Row
             require(db.execute("PRAGMA synchronous").fetchone()[0] >= 2
                     and db.execute("PRAGMA journal_mode").fetchone()[0] in
                     ("delete", "truncate", "persist", "wal"), "inbox_durability")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             self.journal._check_identity(db)
+            db.row_factory = sqlite3.Row
             yield db
 
     def _now(self):
