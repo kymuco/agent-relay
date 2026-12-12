@@ -166,6 +166,7 @@ class OpportunityDiscovery:
         ordered=sorted(tasks.values(),key=lambda t:(-t["priority"],t["created_revision"],t["key"]))
         ready=0
         gateway_pending=0
+        reconciliation=[]
         for t in ordered:
             if readiness(t,tasks,holds)!="ready":
                 continue
@@ -199,6 +200,11 @@ class OpportunityDiscovery:
                 # Metadata-only revisions do not justify repeating the same
                 # exact goal and criteria. This is not semantic equivalence.
                 continue
+            if gateway is not None:
+                from project_task_results import requires_reconciliation
+                if requires_reconciliation(db,oid,gateway):
+                    reconciliation.append(t["key"])
+                    continue
             result.update(reason="ready_task_continuation" if carry else "ready_task",
                 candidate=dict(kind="mission",opportunity=op,
                 task_key=t["key"],fingerprint=fp,graph_revision=rev,context_sha256=context_sha))
@@ -210,6 +216,10 @@ class OpportunityDiscovery:
             if needs_plan:
                 return offer_plan()
             result["reason"]="settled_replanning_capacity_unavailable"
+            return result
+        if reconciliation:
+            result["reason"]="historical_effect_reconciliation_required"
+            result["reconciliation_tasks"]=reconciliation
             return result
         result["reason"]=("gateway_task_route_not_admitted" if gateway_pending else
             "ready_tasks_already_attempted" if ready else "no_ready_tasks")
@@ -255,6 +265,9 @@ def command(discovery,arg,*,owner,policy):
     lines=["Opportunity preview · no dispatch",v["reason"],
         f'Plans remaining {v["remaining"]["plan"]} · missions remaining {v["remaining"]["mission"]}',
         "Unresolved project intents "+(str(v["pending_intents"]) if v["pending_intents"] is not None else "not evaluated")]
+    if v.get("reconciliation_tasks"):
+        lines.append("Existing work requires reconciliation before another change: "+
+                     ", ".join(v["reconciliation_tasks"]))
     if c:
         lines.extend([c["kind"]+(" · "+c["task_key"] if "task_key" in c else ""),
             "Opportunity SHA-256: "+c["opportunity"],"Context SHA-256: "+c["context_sha256"]])
