@@ -1,0 +1,131 @@
+# Execution modes: native-first, managed when needed
+
+Status: proposed product and architecture decision (documentation only).
+This describes the intended product, not a claim that every route is implemented.
+Baseline: 5081045076702500758b6490cf3f3216fa40110b.
+
+## Product rule
+
+AgentRelay is infrastructure for continuous activity, not a replacement for
+the intelligence or tools of the connected environment. Give an intelligent
+worker an intention, relevant context and an authorized scope; let it decide
+how to work. Do not require a separate Host/model exchange for every file,
+search or reasoning step when the selected environment can perform those
+actions itself. Prefer useful, professional, timely results over orchestrator
+complexity.
+
+## Two first-class modes
+
+**Native Chat** delegates a meaningful unit of work to a capable chat with
+its own tools, connectors, research, analysis and coding environment. Let the
+chat investigate, choose a strategy, execute authorized actions and return
+results with evidence and limitations. A final structured receipt may bind
+the result to an activity; it is not a per-tool instruction protocol.
+Users with only a supported chat transport must be able to use AgentRelay
+without a separate model API subscription or mandatory managed proposal lane.
+
+**Managed Gateway** supplies tools and controls to models that lack a suitable
+native environment, including API and local models, or to tasks explicitly
+requiring technically enforced operation limits. Reuse the existing
+Capability Gateway, scope checks and journals. This mode must be usable
+without an external agentic chat, given a supported model adapter and required
+tool credentials. Avoid redundant orchestration where an API already offers
+suitable capabilities.
+
+Chat versus API is a common configuration distinction, not a universal
+capability or trust classification. Availability must be established for
+the actual environment, identity, configured tools and task.
+
+## User choice, not mandatory routing
+
+Target user-facing preference: Native Chat, Managed Gateway, or Auto.
+Native-only and Managed-only are complete supported configurations to achieve,
+not temporary degradations or promises about the current release. A chat-first
+operator may explicitly choose Native Chat and keep it as the preferred route.
+No automatic conversion to Managed merely because it exists. Auto is optional
+for operators who enable it; choose once per meaningful work unit using actual
+capabilities, permissions and task needs, not model branding or each tool call.
+Avoid introducing an additional router model or a third runtime unless
+measured need justifies it. If no eligible route exists, explain the missing
+capability. A route switch cannot widen authority, bypass a protected scope,
+or repeat a possibly executed effect; reconcile ambiguous results first.
+Never silently switch an explicitly selected mode.
+
+## Shared activity lifecycle
+
+Both modes should share existing activity identity, goal/context, admission,
+result observation, settlement, cancellation and continuation semantics.
+Keep route-specific tool mechanics behind the activity boundary. Preserve
+history and distinguish worker reports from independently observed facts.
+The user should see the outcome, unresolved issues and whether intervention
+is required; technical routing and verification details are secondary.
+
+## Authority without micromanagement
+
+Native Chat relies on the actual permissions of the connected account and
+tools, the user's explicit delegation, and the provider's approval controls.
+A prompt is not a technical sandbox. Trust professional judgment without
+claiming it eliminates mistakes, prompt injection or unexpected effects.
+Use least-privilege accounts and repository isolation where available.
+Do not expose a protected repository through an unrestricted native route.
+Require additional authority for effects outside the original scope or for
+actions requiring approval under existing policy. Do not require repeated
+owner confirmations for routine actions already authorized.
+
+Managed Gateway remains available for enforceable narrow operation scope.
+Retain protected-route fences; never fall back around them. Host stop/revoke
+prevents further admitted work; cancellation of an already submitted native
+operation is not guaranteed. Record ambiguous effects and reconcile rather
+than replaying. No automatic merge or expansion of repository scope in the
+planned comparison experiment.
+
+Independent verification should be proportionate to consequence and user
+criteria. A native worker may inspect CI and report evidence itself. A Host
+or other independent observer may verify exact commit/run identities and
+required evidence when acceptance depends on it. AR4e should enhance this
+boundary, not recreate the developer's native tools or require a second
+model to rubber-stamp every action. Missing evidence remains unknown; CI
+success alone is not proof of semantic correctness or a specific test.
+
+## Existing implementation and gaps
+
+- github_work.py developer_prompt enables native connector work with a
+  structured final report; the report is not itself independent verification.
+- gateway_trusted_workers.py supports native work and Factory activity, but
+  its routing is explicitly not connector sandboxing.
+- mission_gateway_loop.py uses bounded proposal-only JSON actions and forbids
+  native tools; this is suitable for the managed route, not the universal
+  definition of intelligence.
+- gateway_runtime.py prohibits overlap between managed and native repository
+  configurations. gateway_isolation.py disables opaque clients in protected
+  profiles. agent_relay.py currently admits the tested Agency Gateway lane
+  through the protected proposal route. Do not remove these checks to
+  simulate native-only support.
+- The managed AR4c LIVE trial observed two sequential commits and passing CI
+  under one standing allowance; both semantic acceptances remained partial
+  due to missing named-test evidence. It is not a native-versus-managed
+  benchmark. PR #88 adds an isolated CI identity validator, not full evidence
+  acquisition or acceptance.
+
+## Next validation: Native Cognitive Delegation
+
+Use fresh, separately authorized equivalent sandbox fixtures at fixed bases.
+First verify actual native tool availability/account and standalone native
+configuration; then compare the same bounded goal, test contracts and
+deliverables with the existing managed route. Preserve the protected fixture
+and old grants; no cross-route reuse of a live grant. Do not assume equal
+provider capability or speed. Record model/effort, environment, observed
+model submissions (not logical worker turns), native tool calls when visible,
+elapsed time, observable costs/usage, accepted results, changed scope,
+unresolved effects, intervention count and evidence completeness. Unknown
+metrics remain unknown. Repetitions and order balancing are needed before
+generalizing performance. A single paired smoke can establish feasibility.
+Separate raw execution quality from acceptance evidence; use equivalent
+independent checks for both modes. Evaluate continuity after execution,
+not just whether one chat produced a commit.
+
+Keep AR4e's independent evidence work; prioritize the native standalone
+capability and comparison before widening the managed action loop.
+Only then consolidate the shared activity interface and optional routing
+using proven existing components. No runtime, security setting, existing
+grant, or mission state changes are authorized by this document.
