@@ -785,6 +785,31 @@ def split_for_telegram(text: str, limit: int = 3900) -> list[str]:
     return parts
 
 
+def telegram_delivery_error_kind(exc: Exception) -> str:
+    """Bounded diagnostic label, never evidence that a POST did not happen."""
+    import socket
+    import ssl
+    from urllib.error import HTTPError, URLError
+
+    wrapped = isinstance(exc, URLError)
+    if isinstance(exc, HTTPError):
+        code = exc.code
+        return f"http_{code}" if type(code) is int and 400 <= code <= 599 else "http_other"
+    reason = exc.reason if wrapped else exc
+    for cls, label in (
+        (ssl.SSLCertVerificationError, "tls_certificate"),
+        (ssl.SSLError, "tls"),
+        (socket.gaierror, "dns"),
+        (ConnectionRefusedError, "connection_refused"),
+        (ConnectionResetError, "connection_reset"),
+        (TimeoutError, "timeout"),
+        (ConnectionAbortedError, "connection_aborted"),
+    ):
+        if isinstance(reason, cls):
+            return label
+    return "url_other" if wrapped else "other"
+
+
 class Telegram:
     def __init__(self, token: str):
         self._endpoint = 'https://api.telegram.org/bot' + token + '/'
@@ -7806,8 +7831,9 @@ class AgentRelay:
                 try:
                     response = self.api.call("sendMessage", claim["payload"])
                 except Exception as exc:
-                    LOG.warning("Reply delivery uncertain update=%s (%s); no replay",
-                                claim["update_id"], type(exc).__name__)
+                    LOG.warning("Reply delivery uncertain update=%s (%s) reason=%s; no replay",
+                                claim["update_id"], type(exc).__name__,
+                                telegram_delivery_error_kind(exc))
             outbox.finish(claim["update_id"], owner=claim["owner"], response=response)
             row = outbox.get(claim["update_id"], owner=claim["owner"])
             LOG.info("Reply delivery update=%s state=%s", claim["update_id"], row["state"])
