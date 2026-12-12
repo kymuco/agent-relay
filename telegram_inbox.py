@@ -18,6 +18,7 @@ from agent_events import EventJournal
 
 MAX_AGE = 900
 MAX_TEXT = 4096
+MAX_ENVELOPE_BYTES = 32768
 MESSAGE_FIELDS = frozenset(("message_id", "date", "chat", "from", "text", "entities"))
 
 
@@ -81,6 +82,11 @@ class Inbox:
                 UNIQUE(chat_id,message_id),
                 CHECK((state IN ('received','claimed') AND text IS NOT NULL)
                    OR (state IN ('handled','unknown','stale') AND text IS NULL)))""")
+            # Separate table keeps pre-envelope receipts readable but unable
+            # to gain a new dispatchable source on replay/migration.
+            db.execute("""CREATE TABLE IF NOT EXISTS telegram_inbox_envelopes_v1(
+                update_id INTEGER PRIMARY KEY REFERENCES telegram_inbox_v1(update_id),
+                source_sha256 TEXT NOT NULL, body TEXT)""")
 
     @contextmanager
     def _tx(self, *, write=False):
@@ -89,6 +95,7 @@ class Inbox:
             require(db.execute("PRAGMA synchronous").fetchone()[0] >= 2
                     and db.execute("PRAGMA journal_mode").fetchone()[0] in
                     ("delete", "truncate", "persist", "wal"), "inbox_durability")
+            db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             self.journal._check_identity(db)
             db.row_factory = sqlite3.Row
@@ -135,6 +142,34 @@ class Inbox:
             chat_id=self.chat_id, owner=owner, message_id=message["message_id"],
             message_date=message["date"], text=text)
 
+    @staticmethod
+    def _envelope(update):
+        try:
+            body = json.dumps(update, sort_keys=True, ensure_ascii=False,
+                              separators=(",", ":"), allow_nan=False)
+            raw = body.encode("utf-8")
+            require(len(raw) <= MAX_ENVELOPE_BYTES and json.loads(body) == update,
+                    "inbox_envelope")
+        except (TypeError, ValueError, UnicodeError, OverflowError, RecursionError):
+            raise ValueError("inbox_envelope") from None
+        return body, hashlib.sha256(raw).hexdigest()
+
+    def accepts(self, update):
+        """Pure scope check; storage failures must not fall back to legacy."""
+        try:
+            self._project(update)
+            self._envelope(update)
+        except ValueError:
+            return False
+        return True
+
+    @staticmethod
+    def _redact_envelopes(db):
+        db.execute("""UPDATE telegram_inbox_envelopes_v1 SET body=NULL
+            WHERE body IS NOT NULL AND update_id IN
+            (SELECT update_id FROM telegram_inbox_v1
+             WHERE state IN ('handled','unknown','stale'))""")
+
     def _view(self, row, *, payload=False):
         out = {k: row[k] for k in ("update_id", "chat_id", "owner", "message_id",
             "message_date", "generation", "received_at", "source_sha256", "state")}
@@ -148,11 +183,12 @@ class Inbox:
             WHERE update_id=? AND chat_id=? AND owner=?""",
             (update_id, self.chat_id, owner)).fetchone()
 
-    def receive(self, update, *, generation):
-        """Record before cursor. Duplicate cannot refresh age or authority."""
-        require(generation_valid(generation), "inbox_generation")
+    def receive(self, update, *, generation, historical=False):
+        """Record exact source before cursor; historical is never runnable."""
+        require(generation_valid(generation) and type(historical) is bool, "inbox_generation")
         source = self._project(update)
         fingerprint = digest(source)
+        envelope, envelope_sha = self._envelope(update)
         uid, mid, owner = source["update_id"], source["message_id"], source["owner"]
         with self._tx(write=True) as db:
             old = db.execute("""SELECT * FROM telegram_inbox_v1
@@ -162,6 +198,11 @@ class Inbox:
                 require(len(old) == 1 and old[0]["update_id"] == uid
                         and old[0]["source_sha256"] == fingerprint,
                         "inbox_source_conflict")
+                prior = db.execute("""SELECT source_sha256 FROM telegram_inbox_envelopes_v1
+                    WHERE update_id=?""", (uid,)).fetchone()
+                require((prior is not None and prior[0] == envelope_sha)
+                        or (prior is None and old[0]["session"] != self._session),
+                        "inbox_envelope_conflict")
                 return self._view(old[0])
             now = self._now()
             fresh = self._fresh(source["message_date"], now, now)
@@ -173,8 +214,10 @@ class Inbox:
                  received_at,session,source_sha256,text,state)
                  VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (uid, self.chat_id, owner, mid, source["message_date"], generation,
-                 now, self._session, fingerprint, source["text"] if fresh else None,
-                 "received" if fresh else "stale"))
+                 now, "" if historical else self._session, fingerprint,
+                 source["text"] if fresh else None, "received" if fresh else "stale"))
+            db.execute("INSERT INTO telegram_inbox_envelopes_v1 VALUES (?,?,?)",
+                (uid, envelope_sha, envelope if fresh else None))
             return self._view(self._row(db, uid, owner))
 
     def get(self, update_id, *, owner):
@@ -206,13 +249,61 @@ class Inbox:
                     "message_id", "message_date", "text")}
                 source["bot_id"] = self.bot_id
                 require(digest(source) == row["source_sha256"], "inbox_source_changed")
+                envelope = db.execute("""SELECT source_sha256,body
+                    FROM telegram_inbox_envelopes_v1 WHERE update_id=?""",
+                    (update_id,)).fetchone()
+                require(envelope is not None and type(envelope["body"]) is str,
+                        "inbox_envelope_missing")
+                update = json.loads(envelope["body"])
+                require(self._envelope(update) == (envelope["body"], envelope["source_sha256"])
+                        and self._project(update) == source, "inbox_envelope_changed")
                 changed = db.execute("""UPDATE telegram_inbox_v1 SET state='claimed'
                     WHERE update_id=? AND state='received' AND session=?""",
                     (update_id, self._session)).rowcount
                 require(changed == 1, "inbox_claim_conflict")
-                return self._view(self._row(db, update_id, owner), payload=True)
+                return {**self._view(self._row(db, update_id, owner), payload=True),
+                        "update": update}
 
         return control.admit(generation, reserve)
+
+    def next_claim(self, *, through_offset, control):
+        """Drain only original-session receipts behind a persisted cursor.
+
+        No historical replay. An old generation or expired body becomes
+        stale, never eligible merely because the current Host is running.
+        """
+        require(generation_valid(through_offset) and type(control) is ControlState,
+                "inbox_cursor")
+        generation = control.generation()
+        stale = """state='received' AND
+            (message_date>received_at OR received_at>? OR message_date<?
+             OR (session=? AND generation<?))"""
+        with self._tx() as db:
+            now = self._now()
+            expired = db.execute("SELECT 1 FROM telegram_inbox_v1 WHERE " + stale + " LIMIT 1",
+                (now, now - MAX_AGE, self._session, generation)).fetchone()
+        if expired:
+            with self._tx(write=True) as db:
+                now = self._now()
+                db.execute("UPDATE telegram_inbox_v1 SET state='stale',text=NULL WHERE " + stale,
+                    (now, now - MAX_AGE, self._session, generation))
+                self._redact_envelopes(db)
+        if control.paused:
+            return None
+        owners = sorted(self.owners)
+        marks = ",".join("?" for _ in owners)
+        with self._tx() as db:
+            now = self._now()
+            row = db.execute("""SELECT update_id,owner FROM telegram_inbox_v1
+                WHERE state='received' AND session=? AND generation=?
+                  AND update_id<? AND chat_id=? AND owner IN (""" + marks + """)
+                  AND message_date<=received_at AND received_at<=? AND message_date>=?
+                ORDER BY update_id LIMIT 1""",
+                (self._session, generation, through_offset, self.chat_id, *owners,
+                 now, now-MAX_AGE)).fetchone()
+        if row is None:
+            return None
+        return self.claim(row["update_id"], owner=row["owner"], control=control)
 
     def finish(self, update_id, *, owner, handled):
         """Record local handling observation, not result acceptance/delivery."""
@@ -225,6 +316,7 @@ class Inbox:
                 ("handled" if handled else "unknown", update_id, self.chat_id,
                  owner, self._session)).rowcount
             require(changed == 1, "inbox_finish_conflict")
+            self._redact_envelopes(db)
 
     def recover(self):
         """Under exclusive profile lease: no rebind or auto-execution."""
@@ -236,3 +328,4 @@ class Inbox:
                 WHERE state='received' AND
                 (message_date>received_at OR received_at>? OR message_date<?)""",
                 (now, now - MAX_AGE))
+            self._redact_envelopes(db)
