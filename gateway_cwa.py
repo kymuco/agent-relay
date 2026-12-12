@@ -14,7 +14,7 @@ from uuid import uuid4
 from chatgpt_web_adapter import BrowserlessHTTPClient
 from cognitive_response_contract import (
     MODES, bind_intent, bind_dispatch, capture_receipt, restore_receipt,
-    encode_receipt, canonical, require, Observation, DispatchAck,
+    encode_receipt, canonical, require, Observation, DispatchAck, identity,
 )
 from cwa_decision_receipts import render_prompt, syntax_only
 from cwa_response import parse_json, ResponseError
@@ -165,8 +165,31 @@ class GatewayCwaTransport:
                 raise classify_gateway(exc) from None
             raise ValueError("gateway_model_response_unavailable") from None
 
+    def scoped_turn(self, prompt, *, purpose, attempt_id, snapshot, generation, live):
+        """Host-scoped proposal. The guard reads the SAME journal transaction.
+
+        The caller supplies an already-admitted claim, not a new authority.
+        'live(db)' must be a local read-only predicate and must not reacquire
+        ControlState or open a nested write transaction. Durable ACK is the
+        dispatch-admission point; an admitted send may still be in flight.
+        """
+        try:
+            require(purpose=="gateway.project_planning" and identity(attempt_id)
+                    and type(snapshot) is bytes and bool(snapshot)
+                    and type(generation) is int and generation>=0 and callable(live),
+                    "gateway_cwa_scoped_binding")
+            require(type(prompt) is str and bool(prompt.strip())
+                    and len(prompt.encode("utf-8"))<=MAX_PROMPT_BYTES,
+                    "gateway_cwa_prompt_size")
+            with self._lock:
+                return self._turn(prompt,purpose,generation,attempt_id=attempt_id,
+                                  snapshot=snapshot,claim_live=live)
+        except Exception as exc:
+            from project_planning_recovery import classify_gateway
+            raise classify_gateway(exc) from None
+
     def _turn(self, prompt, purpose, generation, *, attempt_id=None, snapshot=None,
-              live=lambda: True):
+              live=lambda: True, claim_live=None):
         mode = "temporary-high"
         model, effort, _, _ = MODES[mode]
         plain = purpose == "gateway.main"
@@ -179,8 +202,13 @@ class GatewayCwaTransport:
         record = canonical(intent.payload())
         known = set(self._forbidden())
 
+        def check_claim(db):
+            require(claim_live is None or claim_live(db) is True,
+                    "gateway_cwa_claim_stale")
+
         def reserve():
             with self._transaction() as db:
+                check_claim(db)
                 db.execute("INSERT INTO gateway_cwa_turns(id,intent) VALUES (?,?)",
                            (intent.attempt_id, record))
             return True
@@ -218,6 +246,7 @@ class GatewayCwaTransport:
             ack = bind_dispatch(intent, prepared, forbidden_ids=known | set(self._forbidden()))
             def commit():
                 with self._transaction() as db:
+                    check_claim(db)
                     require(not db.execute("SELECT 1 FROM gateway_cwa_identities WHERE identity=?",
                         (ack.parent_message_id,)).fetchone(), "gateway_cwa_parent_reused")
                     db.execute("INSERT INTO gateway_cwa_identities VALUES (?,?)",
@@ -270,6 +299,12 @@ class GatewayCwaTransport:
             raw = db.execute("SELECT receipt FROM gateway_cwa_turns WHERE id=?",
                              (intent.attempt_id,)).fetchone()[0]
             receipt = restore_receipt(intent, ack, raw, forbidden_ids=known)
+        if claim_live is not None:
+            def confirm_live():
+                with self._transaction() as db:
+                    check_claim(db)
+                return True
+            self._admit(generation,confirm_live)
         require(live() is True and not self._shutting_down()
                 and self._control.permits(generation), "gateway_cwa_stopped")
         text = receipt.observation.raw
