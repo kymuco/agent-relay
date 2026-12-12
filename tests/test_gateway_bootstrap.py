@@ -102,6 +102,16 @@ class BootstrapTests(TestCase):
             with self.assertRaises(ValueError):
                 factory_from_env({**self.env,name:"off"},self.config)
 
+    def test_explicit_native_bootstrap_preserves_existing_gates(self):
+        native={"AGENTRELAY_EXECUTION_MODE":"native"}
+        with patch.object(BrowserlessHTTPClient,"__init__") as init:
+            self.assertIsNone(factory_from_env(native,self.config))
+            with self.assertRaisesRegex(ValueError,"native_execution_gateway_conflict"):
+                factory_from_env({**self.env,**native},self.config)
+            with self.assertRaisesRegex(ValueError,"gateway_agency_requires_cwa_gateway"):
+                factory_from_env({**native,"GATEWAY_AGENCY_ACK":"on"},self.config)
+            init.assert_not_called()
+
     def test_configured_runtime_no_network(self):
         with patch.object(BrowserlessHTTPClient,"__init__",return_value=None) as init, \
                 patch.object(BrowserlessHTTPClient,"send") as send:
