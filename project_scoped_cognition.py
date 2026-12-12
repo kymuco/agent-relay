@@ -5,6 +5,7 @@ The original lane owns semantic validation, grants and any allowed effect.
 No extra ledger, retries, task scheduling, or owner interpretation.
 """
 from importlib import import_module
+import sqlite3
 
 from github_work import strict_object
 from project_kernel import canonical, require
@@ -60,11 +61,14 @@ def semantic_parse(raw,claim,parser):
 def checked_decision(db,lane,purpose,claim,decision,cid,parser,prompt):
     checked=parser(canonical(decision),claim)
     if scoped(claim) or lane.scoped_exchange:
-        original=prompt(claim,semantic=True)
-        raw=verified_text(db,attempt_id=attempt_id(claim,purpose),
-            purpose=wire_purpose(purpose),generation=generation(claim,purpose),
-            snapshot=snapshot(claim),wire_prompt=render_prompt(original),conversation_id=cid)
-        require(semantic_parse(raw,claim,parser)==checked,"project_scoped_decision_changed")
+        try:
+            original=prompt(claim,semantic=True)
+            raw=verified_text(db,attempt_id=attempt_id(claim,purpose),
+                purpose=wire_purpose(purpose),generation=generation(claim,purpose),
+                snapshot=snapshot(claim),wire_prompt=render_prompt(original),conversation_id=cid)
+            require(semantic_parse(raw,claim,parser)==checked,"project_scoped_decision_changed")
+        except (ValueError,TypeError,KeyError,AttributeError,RecursionError,UnicodeError,sqlite3.Error):
+            raise ValueError("project_scoped_receipt_unverified") from None
     return checked
 
 
