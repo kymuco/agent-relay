@@ -60,3 +60,18 @@ class ReconcileBeforeRepeatTests(TestCase):
                        "WHERE authority_id=? AND operation='commit_files'",(self.mid,))
         self.replan()
         self.assertEqual(self.preview()["candidate"]["task_key"],"first")
+
+    def test_only_overlapping_work_left_explains_block_without_debit(self):
+        f=self.a.f
+        # Owner cancels the independent task; the model then rephrases first.
+        f.g.revise(self.s.oid,dict(base_revision=self.s.view()["revision"],
+            ops=[dict(op="cancel",key="second",reason="Not needed")]),
+            owner=10,policy=f.p,message_id=100)
+        self.replan()
+        v=self.preview()
+        self.assertIsNone(v["candidate"])
+        self.assertEqual(v["reason"],"historical_effect_reconciliation_required")
+        self.assertEqual(v["reconciliation_tasks"],["first"])
+        self.assertIsNone(self.a.tick())
+        self.assertEqual(self.used(),{"plan":2,"mission":1})
+        self.assertEqual(self.s.view()["tasks"][0]["state"],"open")
