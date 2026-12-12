@@ -261,11 +261,11 @@ class HostScopedExchangeTests(TestCase):
             _mission_policy=lambda gen=None:self.s.f.p)
         self.s.f.l.send=lambda *a,**kw:self.fail("legacy sender must not execute")
 
-    def run_host(self,after_ack=None):
+    def run_host(self,after_ack=None,ops=None):
         from agent_relay import AgentRelay
         from test_project_bound_planning import semantic
         response=json.dumps(dict(schema="project.planning.semantic.v2",reason="Correct defect",
-                                  ops=[semantic("a.py")]))
+                                  ops=[semantic("a.py")] if ops is None else ops))
         with patch("project_gateway_planning.observe",return_value=self.s.source):
             with self.p.send(response,after_ack=after_ack):
                 AgentRelay._run_project_planning(self.host,self.s.c,self.s.f.p.generation)
@@ -325,3 +325,45 @@ class HostScopedExchangeTests(TestCase):
                                          cid=reply.conversation_id,bound=True))
         self.assertEqual(self.s.view()["revision"],0)
         self.assertIsNone(self.s.a.tick())
+
+    def test_scoped_claim_cannot_use_legacy_senders(self):
+        self.s.save()
+        with self.assertRaises(Failure) as e:
+            self.s.f.l.turn(self.s.c,source=self.s.source)
+        self.assertEqual(e.exception.code,"planning_source_route_denied")
+        with self.assertRaises(Failure) as e:
+            self.s.f.l.turn_bound(self.s.c,source=self.s.source)
+        self.assertEqual(e.exception.code,"planning_source_route_denied")
+        self.assertEqual(self.p.rows(),[])
+        self.assertEqual(self.s.view()["revision"],0)
+
+    def test_actual_host_format_recovery_uses_new_claim_and_attempt(self):
+        from test_project_bound_planning import semantic
+        self.run_host(ops=[dict(semantic("a.py"),priority="high")])
+        first=self.s.c["id"]
+        status=self.s.f.l.status(first,owner=10,policy=self.s.f.p)
+        self.assertEqual(status["failure"]["code"],"task_priority")
+        self.assertTrue(status["failure"]["recovery_eligible"])
+        self.assertEqual(self.s.a.tick()["kind"],"plan")
+        self.s.c=self.s.f.l.claim(self.s.f.p)
+        self.assertNotEqual(first,self.s.c["id"])
+        self.assertEqual(self.s.c["cognition_protocol"],"gateway.scoped.v1")
+        self.run_host(ops=[semantic("a.py"),semantic("src/b.py")])
+        self.assertEqual(self.s.view()["revision"],1)
+        self.assertEqual(len(self.s.view()["tasks"]),2)
+        self.assertEqual(len(self.p.calls),2)
+        self.assertEqual([json.loads(row[0])["attempt_id"] for row in self.p.rows()],
+                         ["project-planning-"+first,"project-planning-"+self.s.c["id"]])
+        self.assertEqual(self.s.f.a.show(self.s.gid,owner=10,policy=self.s.f.p)["used"],
+                         dict(plan=2,mission=0))
+        self.assertEqual(self.s.a.tick()["kind"],"mission")
+
+    def test_restart_invalidates_claim_without_replaying_attempt(self):
+        self.s.save()
+        self.s.f.l.recover()
+        self.assertFalse(self.s.f.l.finish(self.s.c,self.s.f.p,
+            decision=self.s.decision([]),cid="fabricated",bound=False))
+        self.assertFalse(self.s.f.l.live(self.s.c,self.s.f.p))
+        self.assertEqual(self.s.view()["revision"],0)
+        self.assertIsNone(self.s.a.tick())
+        self.assertEqual(self.p.calls,[])
