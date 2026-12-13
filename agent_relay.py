@@ -968,6 +968,12 @@ class AgentRelay:
                 raise ValueError('native_activity_contexts_requires_goal_assessment')
             if getattr(config,'native_successor',False) is True and not getattr(config,'native_activity_contexts',False) is True:
                 raise ValueError('native_successor_requires_activity_contexts')
+            if (getattr(config,'project_private_activity_enabled',False) is True
+                    and not getattr(config,'project_agency_enabled',False)):
+                from native_worker_route import standalone_workers
+                if (standalone_workers(self) is None or self._assessment_waits is None
+                        or getattr(config,'native_activity_contexts',False) is not True):
+                    raise ValueError('Private Activity requires standalone Native activity contexts')
             self.telegram_inbox = None
             if config.telegram_durable_inbox_enabled:
                 from telegram_inbox import Inbox
@@ -1173,8 +1179,10 @@ class AgentRelay:
                 and getattr(config,'project_planning_enabled',False)
                 and getattr(config,'project_knowledge_enabled',False)):
             raise ValueError('Project Agency requires Mission Fence, Planning and Knowledge')
-        if getattr(config,'project_private_activity_enabled',False) and not getattr(config,'project_agency_enabled',False):
-            raise ValueError('Private Activity requires Project Agency')
+        if (getattr(config,'project_private_activity_enabled',False)
+                and not getattr(config,'project_agency_enabled',False)
+                and not getattr(config,'native_activity_contexts',False)):
+            raise ValueError('Private Activity requires Project Agency or Native activity contexts')
         if getattr(config,'project_agency_settlement_enabled',False) and not (
                 getattr(config,'project_agency_enabled',False) and config.mission_execution_enabled
                 and config.mission_cognition_enabled and config.action_mode=='execute'):
