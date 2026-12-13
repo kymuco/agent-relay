@@ -153,6 +153,41 @@ completion or conversation resumption is implied by ready CI evidence.
 The first implementation does not auto-notify Telegram on observation
 completion; it logs the outcome and retains the durable ready record.
 
+## NCD-03c: return to the original goal for assessment (candidate)
+
+For an explicitly admitted standalone Native direct task, additionally
+set `NATIVE_GOAL_ASSESS_ACK=on` with `NATIVE_CI_WAIT_ACK=on`. This
+opt-in is off by default. Only newly armed waits are eligible; existing
+historical waits are not upgraded. If no human amendments were applied
+or left pending, save the original owner request and digest, original
+dispatch claim identifiers, exact retained work snapshot digest, selected
+account name and Developer conversation identity alongside the wait.
+These are local profile data and include the full original request.
+
+When the reserved Host observation records terminal CI, the existing
+scheduler may reserve one semantic assessment of the result. It checks
+the current owner, project, group, control generation, original action
+claim, unchanged work snapshot and conversation identity. It must
+acquire the existing Native worker lock. If a later task has replaced
+the original work context, leave the observation ready for review and
+do not automatically send it to the reused Developer chat. This is not
+multi-activity conversation isolation or verification of external edits
+to the provider conversation.
+
+The same authenticated Developer conversation receives the original
+request as historical context and the observed CI, not a new owner
+command. It is instructed to assess the result without tools or further
+work. The existing verified CWA response transport and JSON parser are
+reused. This instruction is not a technical sandbox for provider tools.
+The result is a separate Developer-reported judgment (satisfied,
+not_satisfied or uncertain), not semantic certification, independent
+verification, renewed write authority or a change to the historical
+task status. A reservation is consumed before dispatch. Ambiguous
+transport, crash, invalid report or revoked generation never causes
+an automatic retry. The local assessment projection records returned
+or unknown; the fixed outcome is logged. No automatic repair, Telegram
+delivery of private assessment text, or new activity dispatch is added.
+
 ## Shared activity lifecycle
 
 Both modes should share existing activity identity, goal/context, admission,
