@@ -98,6 +98,29 @@ def _record(status: str, sha: str, ids: list[int]) -> dict:
             "run_ids": ids, "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
 
+def _rate_limit(exc: HTTPError) -> tuple[bool, int | None]:
+    """Classify only explicit exhaustion; retain no provider text or credentials."""
+    headers = exc.headers or {}
+    if exc.code not in (403, 429) or headers.get("X-RateLimit-Remaining") != "0":
+        return False, None
+    reset = headers.get("X-RateLimit-Reset")
+    now = time.time()
+    if not isinstance(reset, str) or not re.fullmatch(r"[0-9]{1,10}", reset):
+        return True, None
+    target = int(reset) + 1  # Do not retry at the reset boundary itself.
+    if not now < target <= 9999999999 or int(reset) < now:
+        return True, None
+    retry_after = headers.get("Retry-After")
+    if retry_after is not None:
+        if not isinstance(retry_after, str) or not re.fullmatch(r"[0-9]{1,9}", retry_after):
+            return True, None
+        # Round up so fractional wall time never shortens Retry-After.
+        target = max(target, int(now) + 1 + int(retry_after))
+        if target > 9999999999:
+            return True, None
+    return True, target
+
+
 def observe_ci(repo: str, branch: str, sha: str, *, wait_seconds: int,
                permitted: Callable[[], bool]) -> dict | None:
     """Return bounded evidence; None means stopped. No external writes."""
@@ -107,7 +130,8 @@ def observe_ci(repo: str, branch: str, sha: str, *, wait_seconds: int,
         raise ValueError("invalid CI wait")
     deadline = time.monotonic() + wait_seconds
     # At least one observation, at most 61; socket reads have a separate timeout.
-    for _ in range(61):
+    retried_limit = False
+    for attempt in range(61):
         if not permitted():
             return None
         try:
@@ -126,8 +150,28 @@ def observe_ci(repo: str, branch: str, sha: str, *, wait_seconds: int,
             if not permitted():
                 return None
         except HTTPError as exc:
+            limited, retry_at = _rate_limit(exc)
             exc.close()
-            return _record("unavailable", sha, []) if permitted() else None
+            if not permitted():
+                return None
+            if not limited:
+                return _record("unavailable", sha, [])
+            result = dict(_record("unavailable", sha, []),
+                          unavailable_reason="rate_limit_exhausted", retry_not_before=retry_at)
+            # Reobserve only within the existing bounded wait budget, once.
+            # A long/unknown reset is deferred evidence, not failed development.
+            delay = retry_at - time.time() if retry_at is not None else -1
+            until = time.monotonic() + delay
+            if retried_limit or attempt == 60 or delay <= 0 or until >= deadline:
+                return result
+            retried_limit = True
+            while time.monotonic() < until:
+                if not permitted():
+                    return None
+                time.sleep(min(.25, max(0, until - time.monotonic())))
+            if time.time() < retry_at or time.monotonic() >= deadline:
+                return result if permitted() else None
+            continue
         except (OSError, ValueError, TypeError, RecursionError):
             return _record("unavailable", sha, []) if permitted() else None
         if state not in ("pending", "not_run") or time.monotonic() >= deadline:
@@ -159,13 +203,23 @@ def ci_record(data: Any, sha: str) -> dict | None:
             return None
     except ValueError:
         return None
-    return {"status": data["status"], "commit_sha": sha, "run_count": count,
-            "run_ids": list(ids), "observed_at": observed.isoformat(timespec="seconds")}
+    result = {"status": data["status"], "commit_sha": sha, "run_count": count,
+              "run_ids": list(ids), "observed_at": observed.isoformat(timespec="seconds")}
+    if "unavailable_reason" in data or "retry_not_before" in data:
+        reset = data.get("retry_not_before")
+        if (data["status"] != "unavailable" or data.get("unavailable_reason") != "rate_limit_exhausted"
+                or "retry_not_before" not in data
+                or (reset is not None and (type(reset) is not int or not 0 < reset <= 9999999999))):
+            return None
+        result.update(unavailable_reason="rate_limit_exhausted", retry_not_before=reset)
+    return result
 
 
 def ci_label(data: Any, sha: str) -> str:
     value = ci_record(data, sha)
     if value is None:
         return ""
+    if value.get("unavailable_reason") == "rate_limit_exhausted":
+        return "GitHub CI: исчерпан лимит запросов; требуется повторная проверка"
     return "GitHub CI: " + _LABELS[value["status"]] + (
         f" ({value['run_count']} запусков)" if value["run_count"] else "")
