@@ -7,6 +7,7 @@ not an OS power cut. No actual GitHub mission execution is claimed.
 """
 from dataclasses import replace
 import time
+import threading
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -73,7 +74,28 @@ class TransportFaultAcceptanceTests(TestCase):
         snapshots={}
         timeouts=[]
         ticks=[]
+        fences=[]
+        provider_read_errors=[]
         original_tick=self.app._observe_work_events
+        original_fence=self.app._fence_durable_inbox_failure
+
+        def error_identity(exc):
+            # Fixed exception type and SQLite code, no prompt or credential.
+            return (type(exc).__name__,getattr(exc,"sqlite_errorname",None))
+
+        def fence(exc):
+            fences.append((error_identity(exc),threading.current_thread().name))
+            return original_fence(exc)
+
+        def diagnostic():
+            link=self.app._telegram_control_link
+            return dict(offsets=offsets,snapshots=snapshots,timeouts=timeouts,
+                ticks=ticks[-12:],attempt_ids=[uid for uid,_ in attempts],
+                fences=fences,provider_read_errors=provider_read_errors,
+                cursor=self.app.cursor.offset,paused=self.app.control.paused,
+                generation=self.app.control.generation(),
+                link_last_observed=link.last_observed,
+                recovery_required=link.recovery_required)
 
         def tick():
             ticks.append((self.clock,self.app.control.generation()))
@@ -82,7 +104,14 @@ class TransportFaultAcceptanceTests(TestCase):
         def wait_state(uid, expected):
             deadline=time.monotonic()+8
             while time.monotonic()<deadline:
-                if self.state(uid)==expected:
+                try:
+                    state=self.state(uid)
+                except Exception as exc:
+                    # The poller catches ordinary provider exceptions. Retain
+                    # the simulated provider's local read error before re-raising.
+                    provider_read_errors.append((uid,error_identity(exc)))
+                    raise
+                if state==expected:
                     return
                 time.sleep(.02)
             timeouts.append((uid,expected,self.state(uid)))
@@ -136,11 +165,12 @@ class TransportFaultAcceptanceTests(TestCase):
 
         self.f.api.call.side_effect=provider
         with patch.object(GatewayCognition,"main_text",return_value="Saved answer") as model, \
-             patch.object(self.app,"_observe_work_events",side_effect=tick):
+             patch.object(self.app,"_observe_work_events",side_effect=tick), \
+             patch.object(self.app,"_fence_durable_inbox_failure",side_effect=fence):
             self.app.serve()
-            self.assertEqual(model.call_count,3)
-        self.assertEqual(timeouts,[])
-        self.assertEqual(offsets,[0,0,101,101,102,103,103,104,105])
+            self.assertEqual(model.call_count,3,diagnostic())
+        self.assertEqual(timeouts,[],diagnostic())
+        self.assertEqual(offsets,[0,0,101,101,102,103,103,104,105],diagnostic())
         self.assertEqual(snapshots,{"short":(False,0),"expired":(True,1),
                                     "reconnected":(True,1),"resumed":(False,2)})
         self.assertTrue(any(clock==1010 and gen==0 for clock,gen in ticks))
