@@ -221,6 +221,35 @@ wake a model. Conversation ownership is never recycled or automatically
 deleted by this slice. No automatic repair, cross-agent event delivery,
 shared memory implementation, new scheduler or user-facing activity list.
 
+## NCD-03e: semantic successor proposal (candidate)
+
+In the opt-in isolated activity context mode, the existing goal-assessment
+turn also proposes one semantic next step. No additional model turn or
+configuration flag is required. The original owner request and verified
+historical CI observation remain the context. The response contains
+`next_step` with a disposition (finish, continue, wait or ask_owner),
+a bounded natural-language description and success condition. A satisfied
+goal must recommend finish with empty description and success condition;
+other assessments must not recommend successful completion. The legacy
+shared Developer assessment contract is unchanged.
+
+The proposal is Developer-reported data, not an executable command, a
+permission grant, independently certified completion, or a subscription to
+an external event. It is saved with the existing one-shot assessment and
+cannot cause automatic dispatch or modification of work history. Invalid
+or contradictory proposals are rejected without automatic retry. The
+model is instructed not to call tools; this is not a provider sandbox.
+
+A local operator can read the saved projection using the existing
+`work_ci_reobservation.py` command with `--goal-result` in place of
+`--output` or `--receipt`, specifying the exact profile, work ID, repository
+and commit. This mode binds the historical event in a read-only SQLite
+transaction and returns the existing assessment projection, without model
+calls, network requests or journal writes. Free text in the report is
+untrusted and may contain sensitive material; no automatic Telegram
+publication is added. Actual successor admission and execution require
+a separate bounded lifecycle with current authority and effect checks.
+
 ## Shared activity lifecycle
 
 Both modes should share existing activity identity, goal/context, admission,
