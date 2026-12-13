@@ -418,6 +418,123 @@ class NativeDirectHostTests(TestCase):
         self.assertEqual(app.work.feedback_snapshot(1),snap)
         self.assertFalse(app._native_worker_lock.locked())
 
+    def saved_child_closure(self, status='pending'):
+        from datetime import datetime, timedelta
+        app,binding,snap=self.ready_assessment(repair=True)
+        waits=app._assessment_waits
+        generation=app.control.generation()
+        root=waits.reserve_assessment(generation,app._native_goal_assessment_scope)
+        self.assertIsNotNone(root)
+        self.assertTrue(waits.finish_assessment(root,dict(event_id=binding['event_id'],
+            commit_sha=binding['commit_sha'],goal_state='not_satisfied',
+            reason='CI failed.',provenance='developer_reported_only',
+            next_step=dict(decision='continue',description='Repair the source boundary.',
+                           success_condition='Original tests pass.'))))
+        repair=waits.reserve_successor(generation,app._native_successor_scope)
+        self.assertIsNotNone(repair)
+        child='d'*40
+        stamp=(datetime.fromisoformat(root['ci']['observed_at'])+
+               timedelta(seconds=1)).isoformat(timespec='seconds')
+        ci=dict(status=status,commit_sha=child,run_count=1,run_ids=[43],observed_at=stamp)
+        self.assertTrue(waits.finish_successor(repair,dict(status='verified_commit',
+                                                           commit_sha=child,ci=ci)))
+        return app,binding,snap,ci
+
+    def test_child_ci_resumes_original_native_activity_after_restart(self):
+        import json
+        import time
+        from datetime import datetime, timedelta
+        from types import SimpleNamespace
+        app,binding,snap,pending=self.saved_child_closure()
+        self.assertTrue(app.shutdown())
+        app=self.start(replace(self.cfg,native_ci_wait=True,native_goal_assess=True,
+                               native_activity_contexts=True,native_successor=True,
+                               work_ci_wait_seconds=0))
+        app._start_managed_thread=lambda thread:thread.run()
+        workers=standalone_workers(app)
+        child=pending['commit_sha']
+        terminal=dict(pending,status='passed',observed_at=(
+            datetime.fromisoformat(pending['observed_at'])+
+            timedelta(seconds=1)).isoformat(timespec='seconds'))
+        calls=[]
+        def answer(client,prompt,**kw):
+            calls.append(prompt)
+            self.assertIs(client,workers.developer)
+            cid=kw['conversation']
+            self.assertEqual(cid,'native-developer-test')
+            self.assertIn(binding['commit_sha'],prompt)
+            self.assertIn(child,prompt)
+            self.assertIn('fix the fixture',prompt)
+            self.assertIn('Do not call tools',prompt)
+            self.assertNotIn('ONE repair turn only',prompt)
+            kw['on_dispatch_identity'](dict(conversation_id=cid,parent_message_id='parent',
+                user_message_id='closure-user',temporary=False))
+            body=dict(event_id=binding['event_id'],commit_sha=child,goal_state='satisfied',
+                      reason='Child CI supports the original criterion.',
+                      next_step=dict(decision='finish',description='',success_condition=''))
+            return SimpleNamespace(text=json.dumps(body),submitted_user_message_id='closure-user',
+                request=SimpleNamespace(conversation_id=cid,parent_message_id='parent',
+                    requested_model='gpt-6-2-thinking',sent_model='gpt-6-2-thinking',
+                    observed_model='gpt-6-2-thinking',requested_reasoning_effort='high',
+                    sent_reasoning_effort='extended',observed_reasoning_effort='extended',
+                    temporary=False,is_continuation=True,has_media=False,handoff_recovery_mode=None),
+                conversation=SimpleNamespace(conversation_id=cid,message_id='closure-assistant',
+                                             finish_reason='stop'))
+        with patch.object(BrowserlessHTTPClient,'send',answer), \
+             patch('agent_relay.observe_ci',return_value=terminal) as observe, \
+             patch('agent_relay.time.time',return_value=time.time()+120):
+            app._tick_native_goal_assessment()
+            self.assertEqual(calls,[])
+            app._tick_native_ci_wait()
+            observe.assert_called_once()
+            self.assertEqual(observe.call_args.args[:3],
+                             (binding['repository'],binding['branch'],child))
+            self.assertEqual(calls,[])
+            self.assertFalse(app._native_worker_lock.locked())
+            app._tick_native_goal_assessment()
+            app._tick_native_goal_assessment()
+            app._tick_native_successor()
+            app._tick_native_ci_wait()
+            self.assertEqual(observe.call_count,1)
+        self.assertEqual(len(calls),1)
+        result=app._assessment_waits.assessment_result(binding)
+        self.assertEqual(result['report']['goal_state'],'not_satisfied')
+        self.assertEqual(result['successor']['result']['ci'],pending)
+        self.assertEqual(result['successor']['closure']['report']['commit_sha'],child)
+        self.assertEqual(result['successor']['closure']['report']['goal_state'],'satisfied')
+        self.assertFalse(result['semantic_certification'])
+        self.assertFalse(result['execution_authorized'])
+        self.assertFalse(result['task_status_changed'])
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+
+    def test_child_assessment_ambiguous_transport_is_not_replayed(self):
+        app,binding,snap,terminal=self.saved_child_closure('passed')
+        with patch.object(BrowserlessHTTPClient,'send',side_effect=OSError('ambiguous')) as send, \
+             patch('agent_relay.observe_ci') as observe:
+            app._tick_native_goal_assessment()
+            app._tick_native_goal_assessment()
+            app._tick_native_successor()
+            send.assert_called_once()
+            observe.assert_not_called()
+        result=app._assessment_waits.assessment_result(binding)
+        self.assertEqual(result['successor']['closure']['phase'],'unknown')
+        self.assertIsNone(result['successor']['closure']['report'])
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+        self.assertFalse(app._native_worker_lock.locked())
+
+    def test_child_closure_stop_prevents_poll_and_assessment(self):
+        app,binding,snap,ci=self.saved_child_closure()
+        self.assertTrue(app.control.stop())
+        with patch.object(BrowserlessHTTPClient,'send') as send, \
+             patch('agent_relay.observe_ci') as observe:
+            app._tick_native_ci_wait()
+            app._tick_native_goal_assessment()
+            app._tick_native_successor()
+            send.assert_not_called()
+            observe.assert_not_called()
+        self.assertEqual(app._assessment_waits.assessment_result(binding)
+                         ['successor']['result']['ci'],ci)
+
     def test_native_successor_requires_activity_context_opt_in(self):
         with self.assertRaisesRegex(ValueError,'native_successor_requires_activity_contexts'):
             self.start(replace(self.cfg,native_successor=True))
