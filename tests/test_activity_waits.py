@@ -132,6 +132,57 @@ class AssessmentWaitTests(unittest.TestCase):
         self.assertIsNone(w.claim(self.binding, GEN))
         self.assertFalse(w.revoke(self.binding, GEN))
 
+    def poll(self, at=1000):
+        return dict(project='demo', owner_id=10, chat_id=-123, next_at=at)
+
+    def test_poll_reservation_persists_and_latches_terminal_evidence(self):
+        w = self.waits()
+        self.assertTrue(w.arm(self.binding, GEN, poll=self.poll()))
+        self.assertIsNone(w.reserve_poll(GEN, 999, lambda _: True))
+        claim = w.reserve_poll(GEN, 1000, lambda _: True)
+        self.assertEqual(claim['attempt'], 1)
+        self.assertEqual(claim['owner_id'], 10)
+        self.assertEqual(claim['binding'], self.binding)
+        w = self.waits()
+        self.assertIsNone(w.reserve_poll(GEN, 1059, lambda _: True))
+        self.assertTrue(w.finish_poll(claim, observation(), 1001))
+        self.assertFalse(w.finish_poll(claim, observation('failed'), 1002))
+        self.assertIsNone(w.reserve_poll(GEN, 2000, lambda _: True))
+        self.assertEqual(w.read(self.binding)['phase'], 'ready')
+        self.assertEqual(w.read(self.binding)['ci'], observation())
+
+    def test_poll_rate_limit_defers_and_stale_claim_cannot_settle(self):
+        w = self.waits()
+        w.arm(self.binding, GEN, poll=self.poll())
+        claim = w.reserve_poll(GEN, 1000, lambda _: True)
+        limited = dict(observation('unavailable'),
+                       unavailable_reason='rate_limit_exhausted', retry_not_before=5000)
+        self.assertTrue(w.finish_poll(claim, limited, 1001))
+        self.assertIsNone(w.reserve_poll(GEN, 4999, lambda _: True))
+        next_claim = w.reserve_poll(GEN, 5000, lambda _: True)
+        self.assertEqual(next_claim['attempt'], 2)
+        self.assertFalse(w.finish_poll(claim, observation(), 5001))
+        self.assertTrue(w.finish_poll(next_claim, observation(), 5001))
+
+    def test_poll_budget_and_restart_never_repeat_consumed_attempt(self):
+        w = self.waits()
+        w.arm(self.binding, GEN, poll=self.poll())
+        for n in range(8):
+            w = self.waits()
+            claim = w.reserve_poll(GEN, 1000+60*n, lambda _: True)
+            self.assertEqual(claim['attempt'], n+1)
+        self.assertIsNone(w.reserve_poll(GEN, 99999, lambda _: True))
+        self.assertEqual(w.read(self.binding)['phase'], 'waiting')
+
+    def test_poll_generation_and_owner_scope(self):
+        w = self.waits()
+        w.arm(self.binding, GEN, poll=self.poll())
+        self.assertIsNone(w.reserve_poll(GEN+1, 1000, lambda _: True))
+        self.assertIsNone(w.reserve_poll(GEN, 1000, lambda _: False))
+        self.assertIsNone(w.reserve_poll(GEN, 2000, lambda _: True))
+        self.assertEqual(w.read(self.binding)['phase'], 'revoked')
+
+
 
 if __name__ == '__main__':
     unittest.main()
