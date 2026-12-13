@@ -84,6 +84,26 @@ def explicit_write(text: str, bot_username: str) -> Observation | None:
     return Observation("", "proposed", True, action, args)
 
 
+def proposal_identity(source: Source, action, arguments, *, project, repository,
+                      work_id, executor, delegation) -> str:
+    """Reconstruct policy v1 identity, not a decision or execution grant."""
+    identity = {
+        "version": POLICY_VERSION,
+        "source": vars(source),
+        "action": action,
+        "arguments": arguments,
+        "project": project,
+        "repository": repository,
+        "work_id": work_id,
+        "executor": executor,
+        "delegation": delegation,
+    }
+    return hashlib.sha256(
+        json.dumps(identity, sort_keys=True, ensure_ascii=False,
+                   separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 def evaluate(
     observation: Observation,
     *,
@@ -111,21 +131,9 @@ def evaluate(
     delegation = None
 
     def result(decision: str, reason: str) -> Decision:
-        identity = {
-            "version": POLICY_VERSION,
-            "source": vars(source),
-            "action": action,
-            "arguments": args,
-            "project": project,
-            "repository": repository,
-            "work_id": work_id,
-            "executor": executor,
-            "delegation": delegation,
-        }
-        digest = hashlib.sha256(
-            json.dumps(identity, sort_keys=True, ensure_ascii=False,
-                       separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
+        digest = proposal_identity(source, action, args, project=project,
+                                   repository=repository, work_id=work_id,
+                                   executor=executor, delegation=delegation)
         return Decision(decision, reason, digest, project, repository, work_id, executor, delegation)
 
     if not authorized:

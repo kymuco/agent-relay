@@ -12,3 +12,10 @@ Review subject: 8f192a1b48f84278ac11c90a0fa19f66a6a46c7e. Manual bounded source 
 ## Regression test plan
 
 Four new Host tests exercise owner receipt consistency (expected RED), generation change during actual read, alias/repository scope, and malformed child CI. Run on the current production implementation before changing it; then run identical tests on the minimal correction. Existing tests and CI remain unchanged. No merge or deployment. Prior intermittent Telegram recovery failure remains undiagnosed.
+
+
+## Observed RED and correction candidate
+
+Pinned RED b05a8c312d85634b596ee7aa0778c5f69e532308, workflow 49092042724, jobs 151010544397 (3.11 selected) and 151010544546 (3.14 selected): each ran 2054 tests, exactly one failure, test_native_private_owner_must_match_original_admission at line 648. The altered routing owner received the pending child activity label and CI status despite the unchanged original admission. All other tests, including three new guards, passed in both jobs. This is a controlled local receipt inconsistency, not a remotely demonstrated attack.
+
+The correction extracts the unchanged policy v1 SHA-256 identity calculation into a shared pure helper and uses it in _native_goal_assessment_scope to reconstruct the original Source (including owner_id), exact parsed start_work, project/repository, pre-reservation work_id=None, github executor and direct delegation. Compare against both context and durable action_claim. No new policy evaluation, authority, mutation, schema or stored format. This fence is reused by the Native private view, root goal assessment and successor assessment/repair; root CI-only polling retains its separate existing read scope. The hash is a consistency check, not a MAC or protection against arbitrary coordinated local database tampering. Candidate CI pending; no completion or release claim. Existing tests unchanged.

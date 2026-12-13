@@ -8094,7 +8094,7 @@ class AgentRelay:
         from contextlib import closing
         from native_worker_route import standalone_workers
         from native_goal_assessment import context_valid,snapshot_digest
-        from action_policy import explicit_write
+        from action_policy import Source, explicit_write, proposal_identity
         try:
             if (getattr(self.config,'native_goal_assess',False) is not True
                     or not self._native_ci_poll_scope(claim)):
@@ -8121,12 +8121,24 @@ class AgentRelay:
                     or command.arguments['project']!=claim['project']
                     or command.arguments['delegation']!='direct'):
                 return False
+            # The routing owner in assessment_polls is not itself evidence
+            # of the original admission. Reconstruct its exact policy identity.
+            # start_work proposals have no assigned work_id before reservation.
+            source=Source(bot_id=self.bot_id,chat_id=claim['chat_id'],
+                          update_id=ctx['update_id'],message_id=ctx['message_id'],
+                          user_id=claim['owner_id'],generation=claim['generation'],
+                          request_sha256=ctx['request_sha256'])
+            expected=proposal_identity(source,command.action,command.arguments,
+                project=claim['project'],repository=binding['repository'],
+                work_id=None,executor='github',delegation='direct')
+            if expected!=ctx['proposal_id']:
+                return False
             with closing(sqlite3.connect(Path(self.action_claims.path).resolve().as_uri()+'?mode=ro',
                                          uri=True,timeout=.1)) as db:
                 row=db.execute("""SELECT update_id,proposal_id,generation FROM action_claims
                     WHERE bot_id=? AND chat_id=? AND message_id=?""",
                     (self.bot_id,claim['chat_id'],ctx['message_id'])).fetchone()
-            return row==(ctx['update_id'],ctx['proposal_id'],claim['generation'])
+            return row==(ctx['update_id'],expected,claim['generation'])
         except (OSError,sqlite3.Error,ValueError,KeyError,TypeError):
             return False
 
