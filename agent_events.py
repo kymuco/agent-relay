@@ -184,6 +184,20 @@ class AssessmentWaits:
         except (ValueError, TypeError, KeyError):
             return False
 
+    @staticmethod
+    def _pending_observations(db,generation):
+        """Count root and child waits in the same admission transaction."""
+        count=db.execute("""SELECT COUNT(*) FROM assessment_polls p
+            JOIN assessment_waits w USING(event_id)
+            WHERE w.phase='waiting' AND w.generation=? AND p.attempts<8""",
+                         (generation,)).fetchone()[0]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_successor_closures'").fetchone():
+            count+=db.execute("""SELECT COUNT(*) FROM native_successor_closures s
+                JOIN assessment_waits w USING(event_id)
+                WHERE w.phase='claimed' AND w.generation=? AND s.phase='waiting'
+                AND s.attempts<8""",(generation,)).fetchone()[0]
+        return count
+
     def arm(self, binding, generation, *, poll=None, context=None, max_pending=1):
         """Explicitly retain a waiting condition; duplicate registration is a no-op."""
         if type(max_pending) is not int or max_pending not in (1,4):
@@ -221,10 +235,7 @@ class AssessmentWaits:
                     settled INTEGER NOT NULL DEFAULT 0)""")
                 # Bound outstanding automatic observations, not the number of
                 # distinct historical conversations owned by this profile.
-                if db.execute("""SELECT COUNT(*) FROM assessment_polls p
-                    JOIN assessment_waits w USING(event_id)
-                    WHERE w.phase='waiting' AND w.generation=? AND p.attempts<8""",
-                              (generation,)).fetchone()[0]>=max_pending:
+                if self._pending_observations(db,generation)>=max_pending:
                     return False
                 db.execute('INSERT INTO assessment_polls VALUES (?,?,?,?,?,0,0)',
                            (binding['event_id'], poll['project'], poll['owner_id'],
@@ -490,6 +501,13 @@ class AssessmentWaits:
             db.execute('BEGIN IMMEDIATE')
             self.journal._check_identity(db)
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assessment_contexts'").fetchone():
+                return None
+            # Native successors require isolated activity contexts (four slots).
+            # Host holds its single native worker lock from this reservation
+            # through settlement; the same lock covers initial work and arm().
+            # Other pollers can release slots, not add them. Unknown repair
+            # reservations after a crash are not outstanding observations.
+            if self._pending_observations(db,generation)>=4:
                 return None
             db.execute("""CREATE TABLE IF NOT EXISTS native_successors (
                 event_id TEXT PRIMARY KEY, result TEXT)""")

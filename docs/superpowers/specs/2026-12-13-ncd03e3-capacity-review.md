@@ -18,3 +18,9 @@ The fix must preserve a verified receipt even if capacity changes during an in-f
 ## Release gate
 
 Still open: capacity race tests, scope change and stop during I/O, privacy-safe user projection, transport recovery diagnosis, pinned full CI, exact stacked integration, isolated live acceptance and comparative utility evidence. Native tool instructions do not constitute a technical sandbox. No merge, deployment, or production acceptance follows from this review.
+
+## RED evidence and candidate correction
+
+Workflow 49090249205, Linux 3.11 default, job 151004872073, ran 2045 tests with exactly two failures: test_child_and_root_waits_share_capacity_and_release (line 461, arm unexpectedly returned True) and test_repair_not_reserved_while_all_four_observation_slots_occupied (line 473, reserve unexpectedly returned a claim). The three additional guard tests passed. Other configurations were still running when this job was inspected.
+
+The correction counts root and child pending observations in the same SQLite transaction and defers repair reservation when all four isolated slots are occupied. No change to the existing tests or CI. It relies on the existing exclusive Host native worker lock: initial Native work holds it through _run_github_work and _arm_native_ci_wait, and _tick_native_successor holds it through finish_successor. The separate CI poller only settles/releases existing slots. A repair with unknown outcome is not counted indefinitely as a pending observation. This is a Host-level invariant, not a guarantee for arbitrary concurrent external callers of the journal methods; direct uncoordinated use is unsupported. No new grant or schema migration. Candidate validation pending. Transport recovery root cause remains open.
