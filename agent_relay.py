@@ -185,6 +185,7 @@ class Config:
     work_ci_verify: bool = False
     native_ci_fallback: bool = False
     native_ci_wait: bool = False
+    native_goal_assess: bool = False
     work_ci_wait_seconds: int = 60
     work_workspace_root: str = ''
     work_local_tests: str = ''
@@ -543,6 +544,7 @@ class Config:
             work_ci_verify=work_ci_verify,
             native_ci_fallback=os.getenv('NATIVE_CI_FALLBACK_ACK', 'off').strip().lower() == 'on',
             native_ci_wait=os.getenv('NATIVE_CI_WAIT_ACK', 'off').strip().lower() == 'on',
+            native_goal_assess=os.getenv('NATIVE_GOAL_ASSESS_ACK', 'off').strip().lower() == 'on',
             work_ci_wait_seconds=work_ci_wait,
             work_workspace_root=os.getenv('WORK_WORKSPACE_ROOT', '').strip(),
             work_local_tests=os.getenv('WORK_LOCAL_TESTS', '').strip(),
@@ -955,6 +957,8 @@ class AgentRelay:
                 if standalone_workers(self) is None or not config.work_ci_verify:
                     raise ValueError('native_ci_wait_requires_standalone_workers')
                 self._assessment_waits = AssessmentWaits(self.events)
+            if getattr(config,'native_goal_assess',False) is True and self._assessment_waits is None:
+                raise ValueError('native_goal_assess_requires_native_ci_wait')
             self.telegram_inbox = None
             if config.telegram_durable_inbox_enabled:
                 from telegram_inbox import Inbox
@@ -5656,7 +5660,8 @@ class AgentRelay:
                     and verification and verification['route'] == 'cloud'
                     and verification['admission'] == 'admitted' and ci
                     and ci['status'] in ('pending', 'unavailable', 'not_run')
-                    and self._arm_native_ci_wait(work_id, project, report, ci, native_admission, generation)):
+                    and self._arm_native_ci_wait(work_id, project, report, ci, native_admission, generation,
+                                                 assess=not authorized_amendments)):
                 title = 'Коммит подтверждён; ожидание CI сохранено, исполнитель свободен.'
                 if native_label:
                     title += ' ' + native_label
@@ -7957,7 +7962,7 @@ class AgentRelay:
                 and binding['agent_id'] == 'bot-' + str(self.bot_id)
                 and workers.allowed(self,reservation['project'],binding['repository']))
 
-    def _arm_native_ci_wait(self, work_id, project, report, ci, admission, generation):
+    def _arm_native_ci_wait(self, work_id, project, report, ci, admission, generation, *, assess=False):
         """Register only the just-finalized, explicitly admitted Native result."""
         waits = getattr(self, '_assessment_waits', None)
         if waits is None or not self._run_permitted(generation):
@@ -7976,7 +7981,22 @@ class AgentRelay:
                 next_at = max(next_at,ci.get('retry_not_before') or now+3600)
             poll = dict(project=project, owner_id=admission.source.user_id,
                         chat_id=admission.source.chat_id,next_at=next_at)
-            armed = self.control.admit(generation,lambda: waits.arm(binding,generation,poll=poll)
+            context = None
+            if assess and getattr(self.config,'native_goal_assess',False) is True:
+                from native_worker_route import standalone_workers
+                from native_goal_assessment import context_valid,snapshot_digest
+                workers=standalone_workers(self)
+                snapshot=self.work.feedback_snapshot(work_id)
+                if workers is not None and snapshot is not None and snapshot['pending_count']==0:
+                    src=admission.source
+                    candidate=dict(conversation_id=workers.registry.get('developer'),
+                        request=admission.request,request_sha256=src.request_sha256,
+                        snapshot_sha256=snapshot_digest(snapshot),
+                        proposal_id=admission.decision.proposal_id,message_id=src.message_id,
+                        update_id=src.update_id,github_login=self.config.work_github_login)
+                    if context_valid(candidate):
+                        context=candidate
+            armed = self.control.admit(generation,lambda: waits.arm(binding,generation,poll=poll,context=context)
                 if self._native_ci_poll_scope(dict(binding=binding,**poll)) else False)
             if armed:
                 LOG.info('Native CI wait armed · work #%s',work_id)
@@ -8031,11 +8051,97 @@ class AgentRelay:
             if not handed_off:
                 self._assessment_poll_lock.release()
 
+    def _native_goal_assessment_scope(self,claim):
+        """No control or network calls: usable inside a durable reservation."""
+        from contextlib import closing
+        from native_worker_route import standalone_workers
+        from native_goal_assessment import context_valid,snapshot_digest
+        from action_policy import explicit_write
+        try:
+            if (getattr(self.config,'native_goal_assess',False) is not True
+                    or not self._native_ci_poll_scope(claim)):
+                return False
+            workers=standalone_workers(self)
+            ctx=claim['context']
+            binding=claim['binding']
+            work_id=binding['work_id']
+            if (not context_valid(ctx) or ctx['github_login']!=self.config.work_github_login
+                    or workers.registry.get('developer')!=ctx['conversation_id']
+                    or workers.ids['developer']!=ctx['conversation_id']
+                    or self.work.admission_snapshot()['id']!=work_id):
+                return False
+            snapshot=self.work.feedback_snapshot(work_id)
+            if (snapshot is None or snapshot['status']!='needs_review'
+                    or snapshot['delegation']!='direct' or snapshot['pending_count']
+                    or snapshot_digest(snapshot)!=ctx['snapshot_sha256']):
+                return False
+            command=explicit_write(ctx['request'],self.bot_username)
+            if (command is None or command.action!='start_work'
+                    or command.arguments['project']!=claim['project']
+                    or command.arguments['delegation']!='direct'):
+                return False
+            with closing(sqlite3.connect(self.action_claims.path,timeout=.1)) as db:
+                row=db.execute("""SELECT update_id,proposal_id,generation FROM action_claims
+                    WHERE bot_id=? AND chat_id=? AND message_id=?""",
+                    (self.bot_id,claim['chat_id'],ctx['message_id'])).fetchone()
+            return row==(ctx['update_id'],ctx['proposal_id'],claim['generation'])
+        except (OSError,sqlite3.Error,ValueError,KeyError,TypeError):
+            return False
+
+    def _tick_native_goal_assessment(self):
+        """Resume the still-current context once; no renewed work authority."""
+        waits=getattr(self,'_assessment_waits',None)
+        if (waits is None or not getattr(self.config,'native_goal_assess',False)
+                or self.control.paused or self._shutdown.is_set()):
+            return
+        if not self._native_worker_lock.acquire(blocking=False):
+            return
+        handed_off=False
+        try:
+            generation=self.control.generation()
+            claim=self.control.admit(generation,lambda: waits.reserve_assessment(
+                generation,self._native_goal_assessment_scope))
+            if claim is None:
+                return
+            from native_worker_route import standalone_workers
+            workers=standalone_workers(self)
+            def live():
+                return (self._run_permitted(generation)
+                        and standalone_workers(self) is workers
+                        and self._native_goal_assessment_scope(claim))
+
+            def run():
+                try:
+                    if not live():
+                        return
+                    snapshot=self.work.feedback_snapshot(claim['binding']['work_id'])
+                    report=workers.assess_saved_goal(self,claim,snapshot,live=live)
+                    if report is not None and live():
+                        saved=self.control.admit(generation,lambda: waits.finish_assessment(claim,report)
+                            if self._native_goal_assessment_scope(claim) else False)
+                        if saved:
+                            LOG.info('Native goal assessment · work #%s · %s (reported only)',
+                                     claim['binding']['work_id'],report['goal_state'])
+                except Exception as exc:
+                    LOG.warning('Native goal assessment unknown (%s); no replay',type(exc).__name__)
+                finally:
+                    self._native_worker_lock.release()
+
+            self._start_managed_thread(threading.Thread(target=run,daemon=True,
+                name='AgentRelayNativeGoalAssessment'))
+            handed_off=True
+        except (OSError,sqlite3.Error,ValueError,KeyError,TypeError,RuntimeError) as exc:
+            LOG.warning('Native goal assessment deferred (%s)',type(exc).__name__)
+        finally:
+            if not handed_off:
+                self._native_worker_lock.release()
+
     def _scheduler_cycle(self) -> None:
         """Existing scheduler order; only the serial Host owner calls it."""
         self._observe_work_events()
         if getattr(self, '_assessment_waits', None) is not None:
             self._tick_native_ci_wait()
+            self._tick_native_goal_assessment()
         self._collect_mission_results()
         if self.missions is not None:
             try:
