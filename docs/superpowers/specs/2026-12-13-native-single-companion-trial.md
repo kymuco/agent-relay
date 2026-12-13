@@ -41,7 +41,7 @@ WORK_ARTIFACT_PROJECTS=
 ACTION_MODE=execute
 ACTION_EXECUTE_ACK=on
 ACTION_OBSERVE_READ_ONLY_ACK=on
-WORK_PROJECTS=demo
+WORK_PROJECTS=demo=D:\approved-native-fixture
 WORK_REPOS=demo=OWNER/APPROVED-TEST-REPO
 ACTION_AUTO_PROJECTS=demo
 NATURAL_WORK_ENABLED=off
@@ -52,7 +52,7 @@ PROJECT_KERNEL=off
 PROJECT_AGENCY=off
 PROJECT_INTENT=off
 PROJECT_INTENT_COGNITION=off
-PROJECT_NATURAL_CONTROL=off
+PROJECT_NATURAL_CONTROL_ACK=off
 PROJECT_TELEGRAM_INBOX=off
 PROJECT_TELEGRAM_OUTBOX=off
 PROJECT_TELEGRAM_INDEPENDENT_POLLING=off
@@ -68,7 +68,7 @@ NATIVE_SUCCESSOR_ACK=on
 PROJECT_PRIVATE_ACTIVITY=on
 ```
 
-All Factory flags must be off and autonomous contribution grants empty. Use matching explicit owner IDs in ALLOWED_USER_IDS, WORK_ALLOWED_USER_IDS and MISSION_ALLOWED_USER_IDS; configure named AGENT_PROFILE, WORK_GITHUB_LOGIN, separate developer auth if available, actual Telegram group and bot, and main CWA conversation. Do not paste their real values in the report. The previous protected durable Telegram inbox/outbox features are not compatible with this Native profile (they require a protected Gateway profile). No claim of equivalent transport recovery.
+The example path must be replaced with an existing absolute, dedicated local directory (not a filesystem root); the remote-only Native route still requires this alias mapping. Keep local execution, materialization and feedback disabled. The directory mapping is not proof of repository identity or permission. All Factory flags must be off and autonomous contribution grants empty. Use matching explicit owner IDs in ALLOWED_USER_IDS, WORK_ALLOWED_USER_IDS and MISSION_ALLOWED_USER_IDS; configure named AGENT_PROFILE, WORK_GITHUB_LOGIN, separate developer auth if available, actual Telegram group and bot, and main CWA conversation. Do not paste their real values in the report. The previous protected durable Telegram inbox/outbox features are not compatible with this Native profile (they require a protected Gateway profile). No claim of equivalent transport recovery.
 
 In PowerShell from the checkout, select the intended test env and use the existing start.cmd after local dependency setup. Do not launch before the local prerequisites and separate human approval are satisfied.
 
@@ -108,3 +108,5 @@ PASS for first feasibility means one independently verified useful isolated resu
 Quantitative comparison requires at least three matched repetitions per mode, not a single success. If evidence/calls/cost are unavailable, mark unknown. Non-development tasks and peer-triggered continuation remain unsupported in this profile until their capability contracts exist.
 
 No live run has been made in this conversation. The operator's local test setup, approved disposable repository, credentials, actual account privileges, and full Windows/recovery validation remain unresolved.
+
+Correction (source review): local_codex.parse_projects requires unique alias=absolute-path entries, an existing directory, and rejects filesystem roots. Config.from_env reads PROJECT_NATURAL_CONTROL_ACK, not PROJECT_NATURAL_CONTROL. These corrected settings are static source-aligned examples, not a successful local startup. The transport repeatability experiment runs separately; do not select this documentation branch as the tested code candidate.
