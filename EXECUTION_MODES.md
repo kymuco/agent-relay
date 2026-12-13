@@ -68,6 +68,41 @@ Gateway configuration remains unchanged. Native Factory and AR4c continuity
 are not enabled by this selection. Live tool and account verification is
 still required on a separate authorized test repository.
 
+## NCD-01d: standalone explicit Native worker Host (candidate)
+
+Use a separate authorized named profile, repository and chat identity, without
+a protected Gateway history. Keep the original protected profile unchanged.
+In addition to the existing GitHub Native Agency configuration, set:
+
+```ini
+AGENTRELAY_EXECUTION_MODE=native
+GATEWAY_MODE=off
+NATIVE_WORKERS_ACK=on
+```
+
+Use the existing explicit owner command:
+`/execute@BOT start PROJECT direct TASK`. The Host admits the request once,
+then the existing native Developer handles the work using its own tools.
+The Host uses existing commit/CI observation and result handling. No
+managed mutation adapter or additional model router is constructed.
+No new account or repository permission is implied by this switch.
+
+This first slice requires a named GitHub work profile, explicit execute
+acknowledgements, authorized project aliases and owner IDs, verified account
+selection, GPT-6.2 Thinking with the existing high/extended contract and CI
+verification. Disable mission cognition/execution, Project Kernel, legacy
+natural work, autonomous Factory and collaboration settings, and local
+execution/feedback. Existing authentication, repository mapping and CI
+observation setup are still required. Startup fails on protected history
+rather than migrating it. Coordinated, natural-language Factory admission
+and standing activity are not enabled by this slice.
+
+The native worker pool reuses the already constructed coordinator/developer
+clients and durable conversation registry. Provider tools retain their actual
+permissions; this route is not a connector sandbox. Do not turn off the
+Gateway in a protected profile to use it. A new live test is required to
+establish actual developer connector availability and result acceptance.
+
 ## Shared activity lifecycle
 
 Both modes should share existing activity identity, goal/context, admission,
