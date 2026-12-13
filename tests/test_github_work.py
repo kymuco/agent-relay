@@ -161,6 +161,31 @@ class GitHubWorkTests(unittest.TestCase):
             self.assertEqual(registry.get('coordinator'), 'coord-original')
             developer.send.assert_not_called()
 
+    def test_native_developer_reuses_known_json_presentation_envelopes(self):
+        report = {"status": "ready", "repository": "owner/demo",
+                  "branch": "feat/fix", "commit_sha": "a" * 40,
+                  "summary": "Preserve literal <escape>text</escape> and &amp;."}
+        body = json.dumps(report)
+        fence = chr(96) * 3
+        for value in (body, "\ufeff " + body,
+                      "<escape>" + body + "</escape>",
+                      fence + "json\n" + body + "\n" + fence,
+                      '<CodeBlock language="json" id="12345">' + body + "</CodeBlock>",
+                      "<escape>" + fence + "json\n" + body + "\n" + fence + "</escape>"):
+            with self.subTest(value=value[:40]):
+                result = parse_developer(value, expected_repo="owner/demo",
+                                         expected_branch="feat/fix")
+                self.assertEqual(result.summary, report["summary"])
+                self.assertEqual(result.commit_sha, report["commit_sha"])
+        duplicate = body[:-1] + ', "status": "blocked"}'
+        for value in ("prefix " + body, body + " trailing",
+                      "<escape>" + body + body + "</escape>",
+                      "<escape>" + duplicate + "</escape>",
+                      "<escape>" + body.replace("owner/demo", "other/repo") + "</escape>"):
+            with self.subTest(value=value[:40]), self.assertRaises(ValueError):
+                parse_developer(value, expected_repo="owner/demo",
+                                expected_branch="feat/fix")
+
     def test_strict_worker_evidence_prevents_untrusted_repo_or_fake_sha(self):
         good = json.dumps({"status":"ready","repository":"owner/demo",
                            "branch":"feat/fix", "commit_sha":"a"*40,
