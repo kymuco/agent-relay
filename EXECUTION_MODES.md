@@ -121,6 +121,38 @@ It cannot trigger repairs, semantic completion or new authority. The active
 task is not replayed on restart. No historical dispatch or durable scheduling
 is added here; recovery of a pending independent observation remains separate.
 
+## NCD-03b: bounded Host observation after development (candidate)
+
+For a standalone Native direct profile, set `NATIVE_CI_WAIT_ACK=on`
+to retain an automatic observation for a just-finalized owner task whose
+admitted cloud verification is pending, unavailable or not yet run.
+The initial Host observation uses zero polling wait in this mode.
+The original work result remains needs_review; the separate observation
+is waiting, then ready when a matching terminal CI snapshot is recorded.
+The existing Developer lock is released when the original work exits.
+
+The existing serial Host scheduler reserves a read-only observation in
+the local event journal before starting a managed thread. No extra
+scheduler or chat call is needed. One automatic waiting result per
+profile and control generation is supported; additional results remain
+reviewable without automatic scheduling. Up to eight deferred reads per
+wait, spaced at least 60 seconds apart; unavailable responses back off,
+explicit rate limits honor reset hints or defer an hour if unknown.
+Restart preserves the budget and next observation time. A crash can
+consume a read attempt without a result. No development replay.
+
+The original owner, group, configured project, isolated branch and SHA
+are retained and rechecked with current profile scope and generation.
+Global /stop fences observation; /resume does not reauthorize waits
+from a prior generation. /work stop remains task-execution control,
+not cancellation of a historical observation. Existing Host CI tokens
+are preserved. Other profiles remain unchanged; this option is off by
+default. An arm failure leaves the original result intact; old work is
+never automatically registered from historical events. No semantic goal
+completion or conversation resumption is implied by ready CI evidence.
+The first implementation does not auto-notify Telegram on observation
+completion; it logs the outcome and retains the durable ready record.
+
 ## Shared activity lifecycle
 
 Both modes should share existing activity identity, goal/context, admission,
