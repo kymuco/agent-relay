@@ -975,6 +975,7 @@ class AgentRelay:
                         or getattr(config,'native_activity_contexts',False) is not True):
                     raise ValueError('Private Activity requires standalone Native activity contexts')
             self.telegram_inbox = None
+            self._inbox_claim_busy_count = 0
             if config.telegram_durable_inbox_enabled:
                 from telegram_inbox import Inbox
                 self.telegram_inbox = Inbox(self.events, bot_id=self.bot_id,
@@ -7908,10 +7909,25 @@ class AgentRelay:
         if time.monotonic() - self.last_send_time < self.config.min_interval_seconds:
             return False
         try:
-            outbox = vars(self).get("telegram_outbox")
-            if outbox is not None and not outbox.has_capacity():
+            try:
+                outbox = vars(self).get("telegram_outbox")
+                if outbox is not None and not outbox.has_capacity():
+                    self._inbox_claim_busy_count = 0
+                    return False
+                claim = inbox.next_claim(through_offset=self.cursor.offset, control=self.control)
+            except sqlite3.OperationalError as exc:
+                # Defer only local selection/reservation, before handling.
+                # Never replay a claimed input or retry its settlement here.
+                if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+                    raise
+                self._inbox_claim_busy_count = (
+                    getattr(self, "_inbox_claim_busy_count", 0) + 1)
+                if self._inbox_claim_busy_count > 2:
+                    raise
+                LOG.warning("Inbox reservation busy; deferred (%s/2)",
+                            self._inbox_claim_busy_count)
                 return False
-            claim = inbox.next_claim(through_offset=self.cursor.offset, control=self.control)
+            self._inbox_claim_busy_count = 0
             if claim is None:
                 return False
             handled = False
