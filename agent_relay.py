@@ -184,6 +184,7 @@ class Config:
     work_local_verify: bool = False
     work_ci_verify: bool = False
     native_ci_fallback: bool = False
+    native_ci_wait: bool = False
     work_ci_wait_seconds: int = 60
     work_workspace_root: str = ''
     work_local_tests: str = ''
@@ -541,6 +542,7 @@ class Config:
             work_local_verify=work_local_verify,
             work_ci_verify=work_ci_verify,
             native_ci_fallback=os.getenv('NATIVE_CI_FALLBACK_ACK', 'off').strip().lower() == 'on',
+            native_ci_wait=os.getenv('NATIVE_CI_WAIT_ACK', 'off').strip().lower() == 'on',
             work_ci_wait_seconds=work_ci_wait,
             work_workspace_root=os.getenv('WORK_WORKSPACE_ROOT', '').strip(),
             work_local_tests=os.getenv('WORK_LOCAL_TESTS', '').strip(),
@@ -946,6 +948,13 @@ class AgentRelay:
                 self._standalone_native_workers = workers
                 if standalone_workers(self) is not workers:
                     raise ValueError('standalone_native_route_denied')
+            self._assessment_waits = None
+            if getattr(config, 'native_ci_wait', False) is True:
+                from native_worker_route import standalone_workers
+                from agent_events import AssessmentWaits
+                if standalone_workers(self) is None or not config.work_ci_verify:
+                    raise ValueError('native_ci_wait_requires_standalone_workers')
+                self._assessment_waits = AssessmentWaits(self.events)
             self.telegram_inbox = None
             if config.telegram_durable_inbox_enabled:
                 from telegram_inbox import Inbox
@@ -1201,6 +1210,7 @@ class AgentRelay:
         self.action_claims = (DispatchClaims(config.action_claim_file)
                               if config.action_mode == 'execute' else None)
         self._native_worker_lock = threading.Lock()
+        self._assessment_poll_lock = threading.Lock()
         self.api = api
         self.client = client
         # Dedicated read-only CWA instance so eventual image discovery does
@@ -5228,8 +5238,12 @@ class AgentRelay:
                     stage = 'GitHub CI observation'
                     if self.progress is not None:
                         self.progress.update(work_id, 'ci')
+                    deferred_ci = (standalone_ok and getattr(self, '_assessment_waits', None) is not None
+                                   and verification['route'] == 'cloud'
+                                   and verification['admission'] == 'admitted')
                     ci = observe_ci(repo, report.branch, report.commit_sha,
-                                    wait_seconds=self.config.work_ci_wait_seconds, permitted=permitted)
+                                    wait_seconds=0 if deferred_ci else self.config.work_ci_wait_seconds,
+                                    permitted=permitted)
                     if ci is None or not permitted():
                         return
                     LOG.info('GitHub-задача #%s · CI=%s · runs=%s',
@@ -5637,6 +5651,15 @@ class AgentRelay:
                 return
             final_snapshot = self.work.feedback_snapshot(work_id)
             pending_count = final_snapshot['pending_count'] if final_snapshot else 0
+            if (standalone_ok and status == 'needs_review' and final_snapshot
+                    and not pending_count and verified and report.status == 'ready'
+                    and verification and verification['route'] == 'cloud'
+                    and verification['admission'] == 'admitted' and ci
+                    and ci['status'] in ('pending', 'unavailable', 'not_run')
+                    and self._arm_native_ci_wait(work_id, project, report, ci, native_admission, generation)):
+                title = 'Коммит подтверждён; ожидание CI сохранено, исполнитель свободен.'
+                if native_label:
+                    title += ' ' + native_label
             if final_snapshot:
                 artifacts = final_snapshot.get('result', {}).get('artifacts', [])
             card_updated = False
@@ -7918,9 +7941,101 @@ class AgentRelay:
             self._fence_durable_inbox_failure(exc)
             raise
 
+    def _native_ci_poll_scope(self, reservation):
+        """Local checks only; callable under the ControlState reservation lock."""
+        from native_worker_route import standalone_workers
+        workers = standalone_workers(self)
+        owner = reservation['owner_id']
+        binding = reservation['binding']
+        return (workers is not None and not self._shutdown.is_set()
+                and getattr(self.config,'native_ci_wait',False) is True
+                and self.config.work_ci_verify is True
+                and owner in workers.owners and owner in self.config.allowed_user_ids
+                and owner in self.config.work_allowed_user_ids
+                and owner in self.config.mission_allowed_user_ids
+                and reservation['chat_id'] == self.config.chat_id
+                and binding['agent_id'] == 'bot-' + str(self.bot_id)
+                and workers.allowed(self,reservation['project'],binding['repository']))
+
+    def _arm_native_ci_wait(self, work_id, project, report, ci, admission, generation):
+        """Register only the just-finalized, explicitly admitted Native result."""
+        waits = getattr(self, '_assessment_waits', None)
+        if waits is None or not self._run_permitted(generation):
+            return False
+        from contextlib import closing
+        from work_ci_reobservation import bind_event
+        try:
+            with closing(self.events._connect()) as db, db:
+                db.execute('BEGIN')
+                binding = bind_event(db,self.events.agent_id,work_id,report.repository,report.commit_sha)
+            if binding['branch'] != report.branch or binding['prior_ci_status'] != ci['status']:
+                return False
+            now = int(time.time())
+            next_at = now + (300 if ci['status']=='unavailable' else 60)
+            if ci.get('unavailable_reason') == 'rate_limit_exhausted':
+                next_at = max(next_at,ci.get('retry_not_before') or now+3600)
+            poll = dict(project=project, owner_id=admission.source.user_id,
+                        chat_id=admission.source.chat_id,next_at=next_at)
+            armed = self.control.admit(generation,lambda: waits.arm(binding,generation,poll=poll)
+                if self._native_ci_poll_scope(dict(binding=binding,**poll)) else False)
+            if armed:
+                LOG.info('Native CI wait armed · work #%s',work_id)
+            return armed is True
+        except (OSError,sqlite3.Error,ValueError,KeyError,TypeError) as exc:
+            LOG.warning('Native CI wait unavailable (%s); original result retained',type(exc).__name__)
+            return False
+
+    def _tick_native_ci_wait(self):
+        """One background observation; no Developer lock or model dispatch."""
+        waits = getattr(self,'_assessment_waits',None)
+        if waits is None or self.control.paused or self._shutdown.is_set():
+            return
+        if not self._assessment_poll_lock.acquire(blocking=False):
+            return
+        handed_off = False
+        try:
+            generation = self.control.generation()
+            reservation = self.control.admit(generation,lambda: waits.reserve_poll(
+                generation,int(time.time()),self._native_ci_poll_scope))
+            if reservation is None:
+                return
+
+            def run():
+                try:
+                    binding = reservation['binding']
+                    def permitted():
+                        return (self._run_permitted(generation)
+                                and self._native_ci_poll_scope(reservation))
+                    if not permitted():
+                        return
+                    ci = observe_ci(binding['repository'],binding['branch'],binding['commit_sha'],
+                                    wait_seconds=0,permitted=permitted)
+                    if ci is not None and permitted():
+                        saved = self.control.admit(generation,lambda: waits.finish_poll(
+                            reservation,ci,int(time.time()))
+                            if self._native_ci_poll_scope(reservation) else False)
+                        if saved:
+                            LOG.info('Native CI wait · work #%s · %s',
+                                     binding['work_id'],ci['status'])
+                except (OSError,sqlite3.Error,ValueError,KeyError,TypeError) as exc:
+                    LOG.warning('Native CI observation deferred (%s)',type(exc).__name__)
+                finally:
+                    self._assessment_poll_lock.release()
+
+            self._start_managed_thread(threading.Thread(target=run,daemon=True,
+                name='AgentRelayNativeCIWait'))
+            handed_off = True
+        except (OSError,sqlite3.Error,ValueError,KeyError,TypeError,RuntimeError) as exc:
+            LOG.warning('Native CI wait deferred (%s)',type(exc).__name__)
+        finally:
+            if not handed_off:
+                self._assessment_poll_lock.release()
+
     def _scheduler_cycle(self) -> None:
         """Existing scheduler order; only the serial Host owner calls it."""
         self._observe_work_events()
+        if getattr(self, '_assessment_waits', None) is not None:
+            self._tick_native_ci_wait()
         self._collect_mission_results()
         if self.missions is not None:
             try:
