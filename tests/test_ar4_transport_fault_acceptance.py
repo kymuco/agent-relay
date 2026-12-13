@@ -8,6 +8,8 @@ not an OS power cut. No actual GitHub mission execution is claimed.
 from dataclasses import replace
 import time
 import threading
+import traceback
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -75,6 +77,7 @@ class TransportFaultAcceptanceTests(TestCase):
         timeouts=[]
         ticks=[]
         fences=[]
+        fence_sites=[]
         provider_read_errors=[]
         original_tick=self.app._observe_work_events
         original_fence=self.app._fence_durable_inbox_failure
@@ -85,13 +88,18 @@ class TransportFaultAcceptanceTests(TestCase):
 
         def fence(exc):
             fences.append((error_identity(exc),threading.current_thread().name))
+            # Retain only source basenames, function names and line numbers;
+            # never exception messages, locals, prompts or filesystem roots.
+            fence_sites.append([(Path(frame.filename).name,frame.name,frame.lineno)
+                for frame in traceback.extract_tb(exc.__traceback__)[-12:]])
             return original_fence(exc)
 
         def diagnostic():
             link=self.app._telegram_control_link
             return dict(offsets=offsets,snapshots=snapshots,timeouts=timeouts,
                 ticks=ticks[-12:],attempt_ids=[uid for uid,_ in attempts],
-                fences=fences,provider_read_errors=provider_read_errors,
+                fences=fences,fence_sites=fence_sites,
+                provider_read_errors=provider_read_errors,
                 cursor=self.app.cursor.offset,paused=self.app.control.paused,
                 generation=self.app.control.generation(),
                 link_last_observed=link.last_observed,
