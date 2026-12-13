@@ -6,7 +6,11 @@ failures are simulated. A clean lease release models a process boundary,
 not an OS power cut. No actual GitHub mission execution is claimed.
 """
 from dataclasses import replace
+import sqlite3
 import time
+import threading
+import traceback
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -73,19 +77,60 @@ class TransportFaultAcceptanceTests(TestCase):
         snapshots={}
         timeouts=[]
         ticks=[]
+        fences=[]
+        fence_sites=[]
+        provider_read_errors=[]
         original_tick=self.app._observe_work_events
+        original_fence=self.app._fence_durable_inbox_failure
+
+        def error_identity(exc):
+            # Fixed exception type and SQLite code, no prompt or credential.
+            return (type(exc).__name__,getattr(exc,"sqlite_errorname",None))
+
+        def fence(exc):
+            fences.append((error_identity(exc),threading.current_thread().name))
+            # Retain only source basenames, function names and line numbers;
+            # never exception messages, locals, prompts or filesystem roots.
+            fence_sites.append([(Path(frame.filename).name,frame.name,frame.lineno)
+                for frame in traceback.extract_tb(exc.__traceback__)[-12:]])
+            return original_fence(exc)
+
+        def diagnostic():
+            link=self.app._telegram_control_link
+            return dict(offsets=offsets,snapshots=snapshots,timeouts=timeouts,
+                ticks=ticks[-12:],attempt_ids=[uid for uid,_ in attempts],
+                fences=fences,fence_sites=fence_sites,
+                provider_read_errors=provider_read_errors,
+                cursor=self.app.cursor.offset,paused=self.app.control.paused,
+                generation=self.app.control.generation(),
+                link_last_observed=link.last_observed,
+                recovery_required=link.recovery_required)
 
         def tick():
             ticks.append((self.clock,self.app.control.generation()))
             return original_tick()
 
         def wait_state(uid, expected):
+            # This is a fixture-only observation barrier, not a Telegram
+            # failure or a retry of an AgentRelay operation. Do not consume
+            # the scripted provider step when a local read is temporarily busy.
             deadline=time.monotonic()+8
+            state=None
             while time.monotonic()<deadline:
-                if self.state(uid)==expected:
-                    return
+                try:
+                    state=self.state(uid)
+                except Exception as exc:
+                    provider_read_errors.append((uid,error_identity(exc)))
+                    if not (isinstance(exc,sqlite3.OperationalError)
+                            and getattr(exc,"sqlite_errorcode",None)==sqlite3.SQLITE_BUSY):
+                        timeouts.append(("fixture read failed",uid,error_identity(exc)))
+                        raise KeyboardInterrupt() from None
+                else:
+                    if state==expected:
+                        return
                 time.sleep(.02)
-            timeouts.append((uid,expected,self.state(uid)))
+            # No additional database read after the observation deadline.
+            timeouts.append((uid,expected,state))
             raise KeyboardInterrupt()
 
         def provider(method,*args,**kwargs):
@@ -136,11 +181,12 @@ class TransportFaultAcceptanceTests(TestCase):
 
         self.f.api.call.side_effect=provider
         with patch.object(GatewayCognition,"main_text",return_value="Saved answer") as model, \
-             patch.object(self.app,"_observe_work_events",side_effect=tick):
+             patch.object(self.app,"_observe_work_events",side_effect=tick), \
+             patch.object(self.app,"_fence_durable_inbox_failure",side_effect=fence):
             self.app.serve()
-            self.assertEqual(model.call_count,3)
-        self.assertEqual(timeouts,[])
-        self.assertEqual(offsets,[0,0,101,101,102,103,103,104,105])
+            self.assertEqual(model.call_count,3,diagnostic())
+        self.assertEqual(timeouts,[],diagnostic())
+        self.assertEqual(offsets,[0,0,101,101,102,103,103,104,105],diagnostic())
         self.assertEqual(snapshots,{"short":(False,0),"expired":(True,1),
                                     "reconnected":(True,1),"resumed":(False,2)})
         self.assertTrue(any(clock==1010 and gen==0 for clock,gen in ticks))
@@ -155,6 +201,23 @@ class TransportFaultAcceptanceTests(TestCase):
         self.assertFalse(saved.paused)
         self.assertEqual(saved.generation(),2)
         self.assertFalse(saved.permits(0))
+
+    def test_fixture_busy_does_not_consume_scripted_provider_step(self):
+        # Force a transient failure of the fixture's observer at each
+        # barrier, not a failure of the real Host's storage operation.
+        original=self.state
+        pending={100,101,104}
+        def observe(uid):
+            if uid in pending:
+                pending.remove(uid)
+                exc=sqlite3.OperationalError("fixture observer contention")
+                exc.sqlite_errorcode=sqlite3.SQLITE_BUSY
+                exc.sqlite_errorname="SQLITE_BUSY"
+                raise exc
+            return original(uid)
+        with patch.object(self,"state",side_effect=observe):
+            self.test_live_loop_short_outage_long_outage_and_explicit_recovery()
+        self.assertEqual(pending,set())
 
     def test_recovery_drains_without_long_poll_and_keeps_pause(self):
         calls=[]

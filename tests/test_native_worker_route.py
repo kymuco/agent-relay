@@ -418,6 +418,275 @@ class NativeDirectHostTests(TestCase):
         self.assertEqual(app.work.feedback_snapshot(1),snap)
         self.assertFalse(app._native_worker_lock.locked())
 
+    def saved_child_closure(self, status='pending'):
+        from datetime import datetime, timedelta
+        app,binding,snap=self.ready_assessment(repair=True)
+        waits=app._assessment_waits
+        generation=app.control.generation()
+        root=waits.reserve_assessment(generation,app._native_goal_assessment_scope)
+        self.assertIsNotNone(root)
+        self.assertTrue(waits.finish_assessment(root,dict(event_id=binding['event_id'],
+            commit_sha=binding['commit_sha'],goal_state='not_satisfied',
+            reason='CI failed.',provenance='developer_reported_only',
+            next_step=dict(decision='continue',description='Repair the source boundary.',
+                           success_condition='Original tests pass.'))))
+        repair=waits.reserve_successor(generation,app._native_successor_scope)
+        self.assertIsNotNone(repair)
+        child='d'*40
+        stamp=(datetime.fromisoformat(root['ci']['observed_at'])+
+               timedelta(seconds=1)).isoformat(timespec='seconds')
+        ci=dict(status=status,commit_sha=child,run_count=1,run_ids=[43],observed_at=stamp)
+        self.assertTrue(waits.finish_successor(repair,dict(status='verified_commit',
+                                                           commit_sha=child,ci=ci)))
+        return app,binding,snap,ci
+
+    def test_child_ci_resumes_original_native_activity_after_restart(self):
+        import json
+        import time
+        from datetime import datetime, timedelta
+        from types import SimpleNamespace
+        app,binding,snap,pending=self.saved_child_closure()
+        self.assertTrue(app.shutdown())
+        app=self.start(replace(self.cfg,native_ci_wait=True,native_goal_assess=True,
+                               native_activity_contexts=True,native_successor=True,
+                               work_ci_wait_seconds=0))
+        app._start_managed_thread=lambda thread:thread.run()
+        workers=standalone_workers(app)
+        child=pending['commit_sha']
+        terminal=dict(pending,status='passed',observed_at=(
+            datetime.fromisoformat(pending['observed_at'])+
+            timedelta(seconds=1)).isoformat(timespec='seconds'))
+        calls=[]
+        def answer(client,prompt,**kw):
+            calls.append(prompt)
+            self.assertIs(client,workers.developer)
+            cid=kw['conversation']
+            self.assertEqual(cid,'native-developer-test')
+            self.assertIn(binding['commit_sha'],prompt)
+            self.assertIn(child,prompt)
+            self.assertIn('fix the fixture',prompt)
+            self.assertIn('Do not call tools',prompt)
+            self.assertNotIn('ONE repair turn only',prompt)
+            kw['on_dispatch_identity'](dict(conversation_id=cid,parent_message_id='parent',
+                user_message_id='closure-user',temporary=False))
+            body=dict(event_id=binding['event_id'],commit_sha=child,goal_state='satisfied',
+                      reason='Child CI supports the original criterion.',
+                      next_step=dict(decision='finish',description='',success_condition=''))
+            return SimpleNamespace(text=json.dumps(body),submitted_user_message_id='closure-user',
+                request=SimpleNamespace(conversation_id=cid,parent_message_id='parent',
+                    requested_model='gpt-6-2-thinking',sent_model='gpt-6-2-thinking',
+                    observed_model='gpt-6-2-thinking',requested_reasoning_effort='high',
+                    sent_reasoning_effort='extended',observed_reasoning_effort='extended',
+                    temporary=False,is_continuation=True,has_media=False,handoff_recovery_mode=None),
+                conversation=SimpleNamespace(conversation_id=cid,message_id='closure-assistant',
+                                             finish_reason='stop'))
+        with patch.object(BrowserlessHTTPClient,'send',answer), \
+             patch('agent_relay.observe_ci',return_value=terminal) as observe, \
+             patch('agent_relay.time.time',return_value=time.time()+120):
+            app._tick_native_goal_assessment()
+            self.assertEqual(calls,[])
+            app._tick_native_ci_wait()
+            observe.assert_called_once()
+            self.assertEqual(observe.call_args.args[:3],
+                             (binding['repository'],binding['branch'],child))
+            self.assertEqual(calls,[])
+            self.assertFalse(app._native_worker_lock.locked())
+            app._tick_native_goal_assessment()
+            app._tick_native_goal_assessment()
+            app._tick_native_successor()
+            app._tick_native_ci_wait()
+            self.assertEqual(observe.call_count,1)
+        self.assertEqual(len(calls),1)
+        result=app._assessment_waits.assessment_result(binding)
+        self.assertEqual(result['report']['goal_state'],'not_satisfied')
+        self.assertEqual(result['successor']['result']['ci'],pending)
+        self.assertEqual(result['successor']['closure']['report']['commit_sha'],child)
+        self.assertEqual(result['successor']['closure']['report']['goal_state'],'satisfied')
+        self.assertFalse(result['semantic_certification'])
+        self.assertFalse(result['execution_authorized'])
+        self.assertFalse(result['task_status_changed'])
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+
+    def test_child_assessment_ambiguous_transport_is_not_replayed(self):
+        app,binding,snap,terminal=self.saved_child_closure('passed')
+        with patch.object(BrowserlessHTTPClient,'send',side_effect=OSError('ambiguous')) as send, \
+             patch('agent_relay.observe_ci') as observe:
+            app._tick_native_goal_assessment()
+            app._tick_native_goal_assessment()
+            app._tick_native_successor()
+            send.assert_called_once()
+            observe.assert_not_called()
+        result=app._assessment_waits.assessment_result(binding)
+        self.assertEqual(result['successor']['closure']['phase'],'unknown')
+        self.assertIsNone(result['successor']['closure']['report'])
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+        self.assertFalse(app._native_worker_lock.locked())
+
+    def test_child_closure_stop_prevents_poll_and_assessment(self):
+        app,binding,snap,ci=self.saved_child_closure()
+        self.assertTrue(app.control.stop())
+        with patch.object(BrowserlessHTTPClient,'send') as send, \
+             patch('agent_relay.observe_ci') as observe:
+            app._tick_native_ci_wait()
+            app._tick_native_goal_assessment()
+            app._tick_native_successor()
+            send.assert_not_called()
+            observe.assert_not_called()
+        self.assertEqual(app._assessment_waits.assessment_result(binding)
+                         ['successor']['result']['ci'],ci)
+
+    def test_native_private_activity_opt_in_without_project_agency(self):
+        cfg=replace(self.cfg,native_ci_wait=True,native_goal_assess=True,
+                    native_activity_contexts=True,native_successor=True,
+                    project_private_activity_enabled=True)
+        try:
+            app=self.start(cfg)
+        except ValueError as exc:
+            self.fail('Native private read route unavailable: '+str(exc))
+        self.assertFalse(app.config.project_agency_enabled)
+        self.assertIsNotNone(standalone_workers(app))
+
+    def native_private_message(self,text='/activity demo',owner=10,chat=None,kind='private',**extra):
+        return dict(text=text,message_id=101,
+                    chat=dict(id=owner if chat is None else chat,type=kind),
+                    **{'from':dict(id=owner,is_bot=False)},**extra)
+
+    def native_private_read(self,app,message=None):
+        self.api.reset_mock()
+        with patch.object(BrowserlessHTTPClient,'send') as send, \
+             patch('agent_relay.observe_ci') as observe:
+            self.assertTrue(app._handle_project_command(message or self.native_private_message()))
+            send.assert_not_called()
+            observe.assert_not_called()
+        self.api.call.assert_called_once()
+        method,payload=self.api.call.call_args.args
+        self.assertEqual(method,'sendMessage')
+        self.assertEqual(payload['chat_id'],(message or self.native_private_message())['from']['id'])
+        self.assertTrue(payload['protect_content'])
+        self.assertTrue(payload['link_preview_options']['is_disabled'])
+        self.assertNotIn('parse_mode',payload)
+        return payload['text']
+
+    def test_native_private_pending_child_is_read_only_and_bounded(self):
+        from contextlib import closing
+        app,binding,snap,ci=self.saved_child_closure()
+        # Isolate the read contract from the startup validation contract.
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        with closing(app.events._connect()) as db:
+            before=tuple(db.iterdump())
+        reply=self.native_private_read(app)
+        self.assertIn('demo',reply)
+        self.assertIn('Ожидание проверки исправления',reply)
+        for secret in (binding['event_id'],binding['branch'],binding['commit_sha'],
+                       ci['commit_sha'],'native-developer-test','fix the fixture','CI failed.'):
+            self.assertNotIn(secret,reply)
+        with closing(app.events._connect()) as db:
+            self.assertEqual(tuple(db.iterdump()),before)
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+
+    def test_native_private_returned_assessment_is_not_acceptance(self):
+        app,binding,snap,ci=self.saved_child_closure('passed')
+        waits=app._assessment_waits
+        claim=waits.reserve_successor_assessment(app.control.generation(),lambda _:True)
+        report=dict(event_id=binding['event_id'],commit_sha=ci['commit_sha'],
+                    goal_state='satisfied',reason='PRIVATE_MODEL_REASON',
+                    provenance='developer_reported_only',
+                    next_step=dict(decision='finish',description='',success_condition=''))
+        self.assertTrue(waits.finish_successor_assessment(claim,report))
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        reply=self.native_private_read(app)
+        self.assertIn('Оценка модели: цель достигнута',reply)
+        self.assertIn('Результат не принят',reply)
+        self.assertIn('текущее состояние неизвестно',reply)
+        self.assertNotIn('PRIVATE_MODEL_REASON',reply)
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+
+    def test_native_private_stopped_history_never_claims_live_wait(self):
+        app,binding,snap,ci=self.saved_child_closure()
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        self.assertTrue(app.control.stop())
+        reply=self.native_private_read(app)
+        self.assertIn('Деятельность остановлена',reply)
+        self.assertNotIn('Ожидание проверки исправления',reply)
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+
+    def test_native_private_read_never_discloses_to_peer_or_group(self):
+        app,binding,snap,ci=self.saved_child_closure()
+        self.assertTrue(app.shutdown())
+        cfg=replace(self.cfg,native_ci_wait=True,native_goal_assess=True,
+                    native_activity_contexts=True,native_successor=True,
+                    allowed_user_ids=frozenset({10,11}),work_allowed_user_ids=frozenset({10,11}),
+                    mission_allowed_user_ids=frozenset({10,11}),work_ci_wait_seconds=0)
+        app=self.start(cfg)
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        peer=self.native_private_read(app,self.native_private_message(owner=11))
+        self.assertIn('Нет доступных записей',peer)
+        self.assertNotIn('Ожидание проверки исправления',peer)
+        for msg in (self.native_private_message(chat=-123,kind='supergroup'),
+                    self.native_private_message(chat=11),
+                    self.native_private_message(forward_origin={'type':'user'})):
+            self.api.reset_mock()
+            self.assertTrue(app._handle_project_command(msg))
+            self.api.call.assert_not_called()
+
+    def test_native_private_owner_must_match_original_admission(self):
+        from contextlib import closing
+        app,binding,snap,ci=self.saved_child_closure()
+        self.assertTrue(app.shutdown())
+        cfg=replace(self.cfg,native_ci_wait=True,native_goal_assess=True,
+                    native_activity_contexts=True,native_successor=True,
+                    allowed_user_ids=frozenset({10,11}),work_allowed_user_ids=frozenset({10,11}),
+                    mission_allowed_user_ids=frozenset({10,11}),work_ci_wait_seconds=0)
+        app=self.start(cfg)
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        # Simulate an inconsistent local receipt, not an external Telegram attack.
+        # Only the routing owner changes; original admission remains intact.
+        with closing(app.events._connect()) as db,db:
+            db.execute('UPDATE assessment_polls SET owner_id=? WHERE event_id=?',
+                       (11,binding['event_id']))
+        reply=self.native_private_read(app,self.native_private_message(owner=11))
+        self.assertNotIn('Ожидание проверки исправления',reply)
+        self.assertNotIn('Последний записанный CI',reply)
+        self.assertTrue('недоступно' in reply or 'Нет доступных записей' in reply)
+
+    def test_native_private_changed_generation_during_read_discards_snapshot(self):
+        import native_private_activity
+        app,binding,snap,ci=self.saved_child_closure()
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        read=native_private_activity._read
+        def stop_after_read(*args,**kwargs):
+            rows=read(*args,**kwargs)
+            self.assertTrue(app.control.stop())
+            return rows
+        with patch.object(native_private_activity,'_read',side_effect=stop_after_read):
+            reply=self.native_private_read(app)
+        self.assertIn('Состояние изменилось',reply)
+        self.assertNotIn('Ожидание проверки исправления',reply)
+
+    def test_native_private_exact_alias_and_changed_repository(self):
+        app,binding,snap,ci=self.saved_child_closure()
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        for alias in ('dem','other'):
+            reply=self.native_private_read(app,self.native_private_message('/activity '+alias))
+            self.assertIn('Нет доступных записей',reply)
+            self.assertNotIn('Ожидание проверки исправления',reply)
+        app.work_repos=dict(app.work_repos,demo='owner/changed')
+        reply=self.native_private_read(app)
+        self.assertIn('Нет доступных записей',reply)
+        self.assertNotIn('Последний записанный CI',reply)
+
+    def test_native_private_corrupt_child_ci_fails_closed(self):
+        from contextlib import closing
+        import json
+        app,binding,snap,ci=self.saved_child_closure()
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        with closing(app.events._connect()) as db,db:
+            db.execute('UPDATE native_successor_closures SET ci=? WHERE event_id=?',
+                       (json.dumps(dict(ci,commit_sha='f'*40)),binding['event_id']))
+        reply=self.native_private_read(app)
+        self.assertIn('Достоверное состояние недоступно',reply)
+        self.assertNotIn('Последний записанный CI',reply)
+
     def test_native_successor_requires_activity_context_opt_in(self):
         with self.assertRaisesRegex(ValueError,'native_successor_requires_activity_contexts'):
             self.start(replace(self.cfg,native_successor=True))

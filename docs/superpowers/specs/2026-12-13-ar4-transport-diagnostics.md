@@ -1,0 +1,16 @@
+# AR4 transport reliability: instrument the failing acceptance trace
+
+Baseline: 8d596699deaf74d64c148061cf4170fc7813c957; PR #103 draft. No runtime change or release admission in this commit.
+
+Observed recurring failure in test_live_loop_short_outage_long_outage_and_explicit_recovery:
+- 49089176092 / job 151001547714, Python 3.14 default, 2037 tests, one failure (model count 1 != 3). Verbose timestamps: previous test ended 08:49:58.7441681Z, failed test ended 08:49:59.3991535Z. This ~0.655 s interval includes test setup; it is not a measured production outage.
+- 49089871861 / 151003790539, Python 3.11 selected, 2040 tests, one failure, same count.
+- 49092339222 / 151011477185, Python 3.11 selected, 2054 tests, one failure, same count; other four jobs passed. All new Native guards passed in observed suites.
+- Earlier 49085653228 attempt 1 failed the offset assertion, then attempt 2 passed. This is a separate symptom until linked by evidence.
+- Identical test source blob 742d71466affced380cecc915445bab391c6427d on the inspected runtime candidate. Existing failure output does not retain diagnostic state at the first assertion.
+
+Source map: _serve_independent_polling owns the serial control/link/cursor transitions; its poller catches provider exceptions and retries after 3 seconds, KeyboardInterrupt ends the poller. _dispatch_telegram_page persists receipts before cursor; _drain_durable_telegram and _drain_durable_outbox are concurrent workers. They use Inbox._tx over EventJournal._connect (timeout=.1, synchronous=FULL). Ordinary storage failure calls _fence_durable_inbox_failure, sets shutdown, durably pauses if possible and never falls back to direct replay. The simulated provider's wait_state also reads the same DB, and ordinary exceptions there escape into the polling retry path. ControlLink observes an empty page before resume after expiry; no relaxation allowed.
+
+Hypotheses, not conclusions: a transient SQLite lock might fence Host before the short-outage retry (consistent with the fast verbose failure); a provider-side local DB read error might skip the expected simulated page because pages increments before wait_state; another scheduler/control ordering defect may be involved. No actual SQLite error or specific race has yet been observed. Do not increase timeout, ignore exceptions, replay, weaken assertions, or adjust the fake clock to force PASS without evidence.
+
+This commit retains all test assertions and fixture timing, adds diagnostic context to the first count/timeout/offset assertions, records fixed exception type/SQLite error name and thread at the actual durable fence, and records local read errors in the fake provider before re-raising. No private body text, credentials, external sends, or production logging changes. Instrumentation may perturb timing; a passing run does not disprove intermittent failure. On failure distinguish fence, fake provider exception and control page/offset mismatch, then add a deterministic regression for the observed cause before a minimal runtime fix. If no failure, repeat bounded pinned tests with a declared stop criterion, not indefinite reruns for green. Need full Windows matrix and actual isolated profile validation separately. No independent audit, local checkout, merge or deployment.

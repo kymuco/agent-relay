@@ -158,6 +158,10 @@ def handle_private_activity(host,message):
             or type(mid) is not int or not 0<mid<1<<62
             or DENIED_FIELDS.intersection(message)):
         return True
+    if getattr(host.config,"native_activity_contexts",False) is True:
+        from native_private_activity import reply_native_activity
+        reply_native_activity(host,owner,words)
+        return True
     discovery=getattr(host,"project_opportunities",None)
     journal=getattr(host,"events",None)
     if (discovery is None or journal is None or discovery.kernel.journal is not journal

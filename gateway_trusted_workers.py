@@ -1797,7 +1797,10 @@ class TrustedNativeWorkers:
             result=self._send_locked(lane,prompt_for(claim,snapshot,propose=propose),self.developer,
                 dict(model='gpt-6-2-thinking',reasoning_effort='high',conversation=cid),
                 live=current,state=state)
-            return parse_report(result.text,claim['binding'],propose=propose)
+            report_binding=claim['binding']
+            if 'commit_sha' in claim:
+                report_binding=dict(report_binding,commit_sha=claim['commit_sha'])
+            return parse_report(result.text,report_binding,propose=propose)
 
     def execute_saved_repair(self,host,claim,fresh_ci,*,live):
         """Use the admitted activity's existing chat for one bounded repair."""

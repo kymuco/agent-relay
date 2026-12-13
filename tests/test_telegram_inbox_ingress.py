@@ -1,5 +1,7 @@
 """AR4d.2b: real Host and SQLite with controlled external transport."""
+from contextlib import closing
 from dataclasses import replace
+import sqlite3
 import time
 from unittest import TestCase
 from unittest.mock import patch
@@ -71,6 +73,88 @@ class InboxIngressTests(TestCase):
             self.app._capture_durable_telegram(item)
             self.assertFalse(self.app._drain_durable_telegram())
             reply.assert_called_once()
+
+    def test_writer_contention_before_handling_defers_without_shutdown(self):
+        item=self.update()
+        self.assertTrue(self.app._capture_durable_telegram(item))
+        generation=self.app.control.generation()
+        with patch.object(self.app,"_gateway_main_reply",return_value=True) as reply:
+            with closing(sqlite3.connect(self.app.events.path)) as lock:
+                lock.execute("BEGIN IMMEDIATE")
+                try:
+                    self.assertFalse(self.app._drain_durable_telegram())
+                    self.assertFalse(self.app.control.paused)
+                    self.assertFalse(self.app._shutdown.is_set())
+                    reply.assert_not_called()
+                finally:
+                    lock.rollback()
+            self.assertEqual(self.app.control.generation(),generation)
+            self.assertEqual(self.app.telegram_inbox.get(100,owner=10)["state"],"received")
+            self.assertEqual(self.app.cursor.offset,101)
+            self.assertTrue(self.app._drain_durable_telegram())
+            self.assertFalse(self.app._drain_durable_telegram())
+            reply.assert_called_once_with(item["message"],generation,update_id=100)
+        self.assertEqual(self.app.telegram_inbox.get(100,owner=10)["state"],"handled")
+
+    def test_stop_after_inbox_contention_does_not_reauthorize(self):
+        self.app._capture_durable_telegram(self.update())
+        with patch.object(self.app,"_gateway_main_reply") as reply:
+            with closing(sqlite3.connect(self.app.events.path)) as lock:
+                lock.execute("BEGIN IMMEDIATE")
+                try:
+                    self.assertFalse(self.app._drain_durable_telegram())
+                finally:
+                    lock.rollback()
+            self.assertTrue(self.app.control.stop())
+            self.assertTrue(self.app.control.resume())
+            self.assertFalse(self.app._drain_durable_telegram())
+            reply.assert_not_called()
+        self.assertEqual(self.app.telegram_inbox.get(100,owner=10)["state"],"stale")
+
+    def test_persistent_inbox_contention_remains_fail_closed(self):
+        self.app._capture_durable_telegram(self.update())
+        with patch.object(self.app,"_gateway_main_reply") as reply:
+            with closing(sqlite3.connect(self.app.events.path)) as lock:
+                lock.execute("BEGIN IMMEDIATE")
+                try:
+                    for _ in range(2):
+                        self.assertFalse(self.app._drain_durable_telegram())
+                        self.assertFalse(self.app.control.paused)
+                    with self.assertRaises(sqlite3.OperationalError) as caught:
+                        self.app._drain_durable_telegram()
+                    self.assertEqual(caught.exception.sqlite_errorcode,sqlite3.SQLITE_BUSY)
+                finally:
+                    lock.rollback()
+            reply.assert_not_called()
+        self.assertTrue(self.app.control.paused)
+        self.assertTrue(self.app._shutdown.is_set())
+        self.assertEqual(self.app.cursor.offset,101)
+        self.assertEqual(self.app.telegram_inbox.get(100,owner=10)["state"],"received")
+
+    def test_busy_after_handling_never_replays_claimed_input(self):
+        self.app._capture_durable_telegram(self.update())
+        with closing(sqlite3.connect(self.app.events.path)) as lock:
+            def handled(*args,**kwargs):
+                self.assertEqual(self.app.telegram_inbox.get(100,owner=10)["state"],"claimed")
+                lock.execute("BEGIN IMMEDIATE")
+                return True
+            with patch.object(self.app,"_gateway_main_reply",side_effect=handled) as reply:
+                try:
+                    with self.assertRaises(sqlite3.OperationalError) as caught:
+                        self.app._drain_durable_telegram()
+                    self.assertEqual(caught.exception.sqlite_errorcode,sqlite3.SQLITE_BUSY)
+                finally:
+                    lock.rollback()
+                reply.assert_called_once()
+        self.assertTrue(self.app.control.paused)
+        self.assertTrue(self.app._shutdown.is_set())
+        self.assertEqual(self.app.telegram_inbox.get(100,owner=10)["state"],"claimed")
+        self.assertTrue(self.app.shutdown())
+        other=self.f.start(self.app.config,self.f.factory())
+        self.assertEqual(other.telegram_inbox.get(100,owner=10)["state"],"unknown")
+        with patch.object(other,"_gateway_main_reply") as reply:
+            self.assertFalse(other._drain_durable_telegram())
+            reply.assert_not_called()
 
     def test_disk_failure_preserves_cursor_and_fences_new_work(self):
         with patch.object(self.app.telegram_inbox, "receive", side_effect=OSError("disk")), \
