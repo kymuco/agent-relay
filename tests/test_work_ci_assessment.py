@@ -5,7 +5,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -117,6 +117,12 @@ class HistoricalAssessmentTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 assess_receipt(binding(), dict(work(), **change), receipt())
 
+    def test_older_receipt_is_rejected(self):
+        saved = receipt()
+        saved['ci']['observed_at'] = '2026-12-13T06:38:06+00:00'
+        with self.assertRaises(ValueError):
+            assess_receipt(binding(), work(), saved)
+
     def test_exact_selection_from_current_or_history(self):
         old = work()
         self.assertEqual(select_work(dict(old, history=[]), 1)['id'], 1)
@@ -131,7 +137,7 @@ class HistoricalAssessmentTests(unittest.TestCase):
             root = Path(d).resolve()
             profile = root / 'native-test'
             profile.mkdir()
-            with sqlite3.connect(root/'ownership.sqlite3') as db:
+            with closing(sqlite3.connect(root/'ownership.sqlite3')) as db, db:
                 db.execute('CREATE TABLE profiles(profile TEXT, bot_id INTEGER)')
                 db.execute('INSERT INTO profiles VALUES (?, ?)', ('native-test', 5))
             event = dict(schema_version=1, source='host', agent_id=BOT, work_id=1,
@@ -141,7 +147,7 @@ class HistoricalAssessmentTests(unittest.TestCase):
                                       commit_sha=SHA, ci_status='unavailable'))
             raw = json.dumps(event)
             import hashlib
-            with sqlite3.connect(profile/'work.json.events.sqlite3') as db:
+            with closing(sqlite3.connect(profile/'work.json.events.sqlite3')) as db, db:
                 db.executescript('CREATE TABLE identity(slot INTEGER, agent_id TEXT);'
                                  'CREATE TABLE events(seq INTEGER PRIMARY KEY, event_id TEXT, body TEXT);')
                 db.execute('INSERT INTO identity VALUES (1, ?)', (BOT,))
