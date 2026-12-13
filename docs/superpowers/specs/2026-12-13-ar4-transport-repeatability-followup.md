@@ -1,0 +1,11 @@
+# AR4 paired repeatability follow-up
+
+Status: experimental draft only; not part of the integration candidate. No live provider calls or merge.
+
+Original experiment #104, head b2f78f7c9121b801feeb2b43bc0ed0f39df7b51c, CI 49094884509: 23/24 additional traces passed, Python 3.14 selected iteration 5 failed with SQLITE_BUSY in AgentRelayOutbox. Later candidate with outbox fix only, 64238fe20387daaef2c15aef78ea9b2e1469f4a4, CI 49095844355, had 16/16 outbox regression executions pass but a spontaneous SQLITE_BUSY in AgentRelayWorker. Deterministic pre-handler RED bd96c277c72c48c9caeb81090a9a5dba6afa362f, CI 49096291643: exactly three expected errors per Linux suite of 2062 tests, post-handler no-replay guard passed.
+
+Current code baseline 272a5bfc3242675fea5a019840a9e64e0cc93179, tree bc0e7c23d26ef0e34bc2b3f46191380f03ade915, PR #103. CI 49097005880 completed 5/5, four Linux suites each 2062 tests OK, Windows smoke OK. All eight new input/output contention tests passed across four Linux configurations (32 executions). The full Windows matrix is not yet observed.
+
+Predeclared follow-up: copy the exact repeatability test file from #104 unchanged, six additional fresh fixture instances per four Linux jobs, 24 additional traces. Workflow blob unchanged; original acceptance assertion lines unchanged. Existing diagnostic fixture has additional traceback location capture, so this is a matched protocol, not a byte-identical complete environment or controlled causal estimate. The candidate contains both narrow pre-action deferrals; other storage error paths remain fail closed. No production sources or original tests changed by this experimental commit. Retain every observed failure and do not repeat until green.
+
+Criterion: report completed trials, failures and error locations. If all 24 pass and full Linux suites pass, record bounded negative result for remaining instability, not proof of reliability or production failure probability. If failure occurs, distinguish pre-action BUSY exhaustion, receipt, handler/settlement or other mechanisms; do not blindly add retries. Preserve original regression and no-replay checks. Windows smoke does not exercise repeatability file. Separate full Windows acceptance and local profile/utility trial still required. Do not merge the experiment into the release branch.
