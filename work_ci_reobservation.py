@@ -203,6 +203,7 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--output', type=Path, help='New receipt file; never overwrite')
     mode.add_argument('--receipt', type=Path, help='Assess existing local receipt without network or writes')
+    mode.add_argument('--goal-result', action='store_true', help='Read saved goal assessment and proposal locally')
     args = parser.parse_args()
     try:
         directory = profile_directory(args.profile)
@@ -220,6 +221,13 @@ def main():
             db.execute('PRAGMA query_only=ON')
             db.execute('BEGIN')
             binding = bind_event(db, agent_id, args.work_id, args.repository, args.commit)
+            if args.goal_result:
+                from agent_events import AssessmentWaits
+                result = AssessmentWaits.project_assessment(db,binding)
+                if result is None:
+                    raise ValueError('goal_assessment_unavailable')
+                print(json.dumps(result,ensure_ascii=True,sort_keys=True))
+                return 0
         if args.receipt is not None:
             work = select_work(load_local_json(directory / 'work.json'), args.work_id)
             assessment = assess_receipt(binding, work, load_local_json(args.receipt))
