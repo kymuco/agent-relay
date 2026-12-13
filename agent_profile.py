@@ -149,7 +149,7 @@ class ProfileOwnership:
 
     def _claim(self, db, lane: str, cid: str):
         if (not isinstance(lane,str) or (lane not in {"main", "coordinator", "developer", "mission"}
-                and re.fullmatch(r"developer-0[1-8]",lane) is None)
+                and re.fullmatch(r"developer-0[1-8]|activity-[0-9a-f]{32}",lane) is None)
                 or not isinstance(cid, str) or not cid):
             raise ValueError("Invalid profile conversation identity")
         db.execute("INSERT OR IGNORE INTO conversations VALUES (?, ?, ?)",
