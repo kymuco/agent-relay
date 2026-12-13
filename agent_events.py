@@ -446,6 +446,16 @@ class AssessmentWaits:
                     execution_authorized=False,task_status_changed=False)
         successor=AssessmentWaits._successor_row(db,binding)
         if successor is not None:
+            closure=AssessmentWaits._closure_row(db,binding,successor)
+            if closure is not None:
+                phase=closure['phase']
+                if phase=='claimed':
+                    phase='returned' if closure['report'] is not None else 'unknown'
+                elif phase=='waiting' and closure['attempts']>=8:
+                    phase='exhausted'
+                successor['closure']=dict(phase=phase,commit_sha=closure['commit_sha'],
+                    ci=closure['ci'],report=closure['report'],attempts=closure['attempts'],
+                    execution_authorized=False,semantic_certification=False)
             result['successor']=successor
         return result
 
@@ -520,4 +530,187 @@ class AssessmentWaits:
                 return False
             db.execute('UPDATE native_successors SET result=? WHERE event_id=?',
                        (json.dumps(result,sort_keys=True),binding['event_id']))
+            if result['status']=='verified_commit':
+                self._open_closure(db,binding,result,actual['ci'])
+            return True
+
+    @staticmethod
+    def _child_ci_valid(ci,result,root_ci):
+        from github_ci import ci_record
+        if ci is None or ci_record(ci,result['commit_sha'])!=ci:
+            return False
+        observed=datetime.fromisoformat(ci['observed_at'])
+        floor=datetime.fromisoformat(root_ci['observed_at'])
+        if result['ci'] is not None:
+            floor=max(floor,datetime.fromisoformat(result['ci']['observed_at']))
+        return observed>=floor
+
+    @staticmethod
+    def _open_closure(db,binding,result,root_ci):
+        """Attach one child wait atomically to a verified repair receipt."""
+        db.execute("""CREATE TABLE IF NOT EXISTS native_successor_closures (
+            event_id TEXT PRIMARY KEY, commit_sha TEXT NOT NULL,
+            phase TEXT NOT NULL CHECK(phase IN ('waiting','ready','claimed','revoked','exhausted')),
+            ci TEXT, report TEXT, next_at INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0, settled INTEGER NOT NULL DEFAULT 0)""")
+        ci=result['ci']
+        if not AssessmentWaits._child_ci_valid(ci,result,root_ci):
+            ci=None
+        phase='waiting'
+        next_at=0
+        if ci is not None:
+            if ci['status'] in ('passed','failed','incomplete'):
+                phase='ready'
+            elif ci['status']=='not_configured':
+                phase='exhausted'
+            elif ci.get('unavailable_reason')=='rate_limit_exhausted':
+                next_at=min(ci.get('retry_not_before') or
+                            max(0,int(datetime.fromisoformat(ci['observed_at']).timestamp())+3600),
+                            9999999999)
+        db.execute('INSERT INTO native_successor_closures VALUES (?,?,?,?,NULL,?,0,0)',
+                   (binding['event_id'],result['commit_sha'],phase,
+                    json.dumps(ci,sort_keys=True) if ci is not None else None,next_at))
+
+    @staticmethod
+    def _closure_row(db,binding,successor=None):
+        from native_goal_assessment import report_record
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_successor_closures'").fetchone():
+            return None
+        row=db.execute('SELECT commit_sha,phase,ci,report,next_at,attempts,settled '
+                       'FROM native_successor_closures WHERE event_id=?',
+                       (binding['event_id'],)).fetchone()
+        if row is None:
+            return None
+        sha,phase,raw_ci,raw_report,next_at,attempts,settled=row
+        successor=successor if successor is not None else AssessmentWaits._successor_row(db,binding)
+        root=AssessmentWaits._row(db,binding)
+        result=successor['result'] if successor is not None else None
+        ci=json.loads(raw_ci) if raw_ci is not None else None
+        report=json.loads(raw_report) if raw_report is not None else None
+        terminal=ci is not None and ci.get('status') in ('passed','failed','incomplete') if type(ci) is dict else False
+        if (not result or result['status']!='verified_commit' or sha!=result['commit_sha']
+                or root is None or root['phase']!='claimed'
+                or root['ci']['status']!='failed'
+                or phase not in ('waiting','ready','claimed','revoked','exhausted')
+                or not AssessmentWaits._valid_time(next_at)
+                or type(attempts) is not int or type(settled) is not int
+                or not 0<=settled<=attempts<=8
+                or (ci is not None and not AssessmentWaits._child_ci_valid(ci,result,root['ci']))
+                or (phase in ('ready','claimed') and (not terminal or attempts!=settled))
+                or (phase in ('waiting','exhausted') and terminal)
+                or (report is not None and (phase!='claimed' or
+                    report_record(report,dict(binding,commit_sha=sha))!=report))):
+            raise ValueError('native_successor_closure_corrupt')
+        return dict(commit_sha=sha,phase=phase,ci=ci,report=report,next_at=next_at,
+                    attempts=attempts,settled=settled)
+
+    def _closure_claim(self,db,binding):
+        from native_successor import eligible
+        root=self._assessment_claim(db,binding)
+        stored=self._context_row(db,binding)
+        closure=self._closure_row(db,binding)
+        if (root is None or stored is None or closure is None
+                or not eligible(root,stored[1])):
+            return None
+        return dict(root,root_ci=root['ci'],ci=closure['ci'],
+                    commit_sha=closure['commit_sha'],phase=closure['phase'])
+
+    def _closure_candidates(self,db,generation,phase,now=None):
+        from work_ci_reobservation import bind_event
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_successor_closures'").fetchone():
+            return
+        query="""SELECT w.binding FROM native_successor_closures s
+            JOIN assessment_waits w USING(event_id)
+            WHERE w.phase='claimed' AND w.generation=? AND s.phase=?"""
+        args=[generation,phase]
+        if now is not None:
+            query+=" AND s.next_at<=? AND s.attempts<8"
+            args.append(now)
+        query+=" ORDER BY s.next_at,s.event_id"
+        for (raw,) in db.execute(query,args).fetchall():
+            binding=json.loads(raw)
+            expected=bind_event(db,self.journal.agent_id,binding['work_id'],
+                                binding['repository'],binding['commit_sha'])
+            if raw!=json.dumps(expected,sort_keys=True):
+                raise ValueError('assessment_wait_binding')
+            claim=self._closure_claim(db,binding)
+            if claim is not None:
+                yield claim
+
+    def reserve_successor_poll(self,generation,now,allowed):
+        """Reserve a bounded fresh read of the child; never another repair."""
+        if type(generation) is not int or not 0<=generation<2**63 or not self._valid_time(now):
+            raise ValueError('native_successor_poll_identity')
+        with closing(self.journal._connect()) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            self.journal._check_identity(db)
+            for claim in self._closure_candidates(db,generation,'waiting',now):
+                binding=claim['binding']
+                closure=self._closure_row(db,binding)
+                reservation=dict(claim,attempt=closure['attempts']+1)
+                if not allowed(reservation):
+                    continue
+                db.execute('UPDATE native_successor_closures SET attempts=?,next_at=? WHERE event_id=?',
+                           (reservation['attempt'],min(now+60,9999999999),binding['event_id']))
+                return reservation
+            return None
+
+    def finish_successor_poll(self,reservation,ci,now):
+        if not self._valid_time(now) or type(reservation.get('attempt')) is not int:
+            raise ValueError('native_successor_poll_identity')
+        binding=reservation['binding']
+        with self._transaction(binding,reservation['generation'],write=True) as db:
+            claim=self._closure_claim(db,binding)
+            closure=self._closure_row(db,binding)
+            if (claim is None or closure is None or claim['phase']!='waiting'
+                    or dict(claim,attempt=closure['attempts'])!=reservation
+                    or closure['settled']>=closure['attempts']):
+                return False
+            result=self._successor_row(db,binding)['result']
+            if (not self._child_ci_valid(ci,result,claim['root_ci'])
+                    or (closure['ci'] is not None and
+                        datetime.fromisoformat(ci['observed_at'])<
+                        datetime.fromisoformat(closure['ci']['observed_at']))):
+                return False
+            phase='waiting'
+            if ci['status'] in ('passed','failed','incomplete'):
+                phase='ready'
+            elif ci['status']=='not_configured' or closure['attempts']>=8:
+                phase='exhausted'
+            delay=300 if ci['status']=='unavailable' else 60
+            next_at=max(closure['next_at'],now+delay)
+            if ci.get('unavailable_reason')=='rate_limit_exhausted':
+                next_at=max(next_at,ci.get('retry_not_before') or now+3600)
+            db.execute('UPDATE native_successor_closures SET phase=?,ci=?,settled=attempts,next_at=? '
+                       'WHERE event_id=?',(phase,json.dumps(ci,sort_keys=True),
+                       min(next_at,9999999999),binding['event_id']))
+            return True
+
+    def reserve_successor_assessment(self,generation,allowed):
+        """Consume the read-only assessment reservation before model dispatch."""
+        if type(generation) is not int or not 0<=generation<2**63:
+            raise ValueError('native_successor_assessment_generation')
+        with closing(self.journal._connect()) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            self.journal._check_identity(db)
+            for claim in self._closure_candidates(db,generation,'ready'):
+                if not allowed(claim):
+                    continue
+                db.execute("UPDATE native_successor_closures SET phase='claimed' WHERE event_id=?",
+                           (claim['binding']['event_id'],))
+                return dict(claim,phase='claimed')
+            return None
+
+    def finish_successor_assessment(self,claim,report):
+        from native_goal_assessment import report_record
+        binding=claim['binding']
+        with self._transaction(binding,claim['generation'],write=True) as db:
+            actual=self._closure_claim(db,binding)
+            closure=self._closure_row(db,binding)
+            if (actual is None or actual!=claim or claim['phase']!='claimed'
+                    or closure['report'] is not None
+                    or report_record(report,dict(binding,commit_sha=claim['commit_sha'])) is None):
+                return False
+            db.execute('UPDATE native_successor_closures SET report=? WHERE event_id=?',
+                       (json.dumps(report,sort_keys=True),binding['event_id']))
             return True
