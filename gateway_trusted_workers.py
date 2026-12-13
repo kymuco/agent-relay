@@ -72,6 +72,33 @@ class TrustedNativeWorkers:
         self._state_lock=Lock()
         self._owner_grace_until=0.0
 
+    @classmethod
+    def from_auth_files(cls, auth_path, developer_path, registry, projects,
+                        owners, *, factory_enabled=False, parallel_lanes=()):
+        """Construct the existing Native worker pool without a Managed Gateway.
+
+        This is construction only. The caller must enforce route admission,
+        ownership, repository scope and any separate managed credential checks.
+        No worker turn, conversation creation or grant is performed here.
+        """
+        from agent_relay import ensure_auth_file
+
+        if parallel_lanes and factory_enabled is not True:
+            raise ValueError("trusted_native_parallel_requires_factory")
+        if (type(parallel_lanes) is not tuple or len(parallel_lanes) > 8
+                or any(not ChatRegistry.valid_lane(lane) or not lane.startswith("developer-")
+                       for lane in parallel_lanes)
+                or len(set(parallel_lanes)) != len(parallel_lanes)):
+            raise ValueError("trusted_native_parallel_clients")
+        ensure_auth_file(str(auth_path))
+        ensure_auth_file(str(developer_path))
+        return cls(
+            BrowserlessHTTPClient(auth_file=str(auth_path)),
+            BrowserlessHTTPClient(auth_file=str(developer_path)),
+            registry, projects, owners, factory_enabled=factory_enabled,
+            parallel_clients={lane: BrowserlessHTTPClient(auth_file=str(developer_path))
+                              for lane in parallel_lanes})
+
     def note_owner_request(self,host):
         if getattr(host.config,"factory_resource_management",False) is True:
             from factory_resource_management import OWNER_GRACE

@@ -112,6 +112,62 @@ class BootstrapTests(TestCase):
                 factory_from_env({**native,"GATEWAY_AGENCY_ACK":"on"},self.config)
             init.assert_not_called()
 
+    def test_native_worker_pool_constructs_without_managed_runtime(self):
+        from github_work import ChatRegistry
+        from gateway_trusted_workers import TrustedNativeWorkers
+        developer_auth = Path(self.tmp.name) / "developer.json"
+        developer_auth.write_text(self.auth.read_text())
+        registry = ChatRegistry(str(Path(self.tmp.name) / "native-chats.json"),
+                                main_id="persistent-main")
+        self.token.unlink()
+        with patch.object(BrowserlessHTTPClient, "__init__", return_value=None) as init, \
+                patch.object(BrowserlessHTTPClient, "send") as send, \
+                patch("gateway_bootstrap.GitHubMutationAdapter") as mutation, \
+                patch.object(GatewayCwaTransport, "__init__") as proposal:
+            workers = TrustedNativeWorkers.from_auth_files(
+                self.auth, developer_auth, registry, {"native": "owner/native"},
+                frozenset({10}), factory_enabled=True,
+                parallel_lanes=("developer-01",))
+            self.assertEqual([c.kwargs["auth_file"] for c in init.call_args_list],
+                [str(self.auth), str(developer_auth), str(developer_auth)])
+            send.assert_not_called()
+            mutation.assert_not_called()
+            proposal.assert_not_called()
+        self.assertIs(type(workers), TrustedNativeWorkers)
+        self.assertTrue(workers.factory_enabled)
+        self.assertEqual(set(workers.clients), {"coordinator", "developer", "developer-01"})
+        self.assertEqual(len({id(c) for c in workers.clients.values()}), 3)
+        self.assertEqual(dict(workers.projects), {"native": "owner/native"})
+        self.assertEqual(workers.owners, frozenset({10}))
+        self.assertIs(workers.registry, registry)
+        self.assertEqual(registry.registered(), {})
+
+    def test_native_worker_pool_requires_both_auth_files_before_clients(self):
+        from github_work import ChatRegistry
+        from gateway_trusted_workers import TrustedNativeWorkers
+        registry = ChatRegistry(str(Path(self.tmp.name) / "native-chats.json"),
+                                main_id="persistent-main")
+        missing = Path(self.tmp.name) / "missing.json"
+        with patch.object(BrowserlessHTTPClient, "__init__") as init:
+            for main, dev in ((missing, self.auth), (self.auth, missing)):
+                with self.subTest(main_available=main.exists()), self.assertRaises(ValueError):
+                    TrustedNativeWorkers.from_auth_files(
+                        main, dev, registry, {"native": "owner/native"},
+                        frozenset({10}), factory_enabled=True)
+            init.assert_not_called()
+
+    def test_native_worker_pool_rejects_parallel_without_factory(self):
+        from github_work import ChatRegistry
+        from gateway_trusted_workers import TrustedNativeWorkers
+        registry = ChatRegistry(str(Path(self.tmp.name) / "native-chats.json"),
+                                main_id="persistent-main")
+        with patch.object(BrowserlessHTTPClient, "__init__") as init:
+            with self.assertRaisesRegex(ValueError, "trusted_native_parallel_requires_factory"):
+                TrustedNativeWorkers.from_auth_files(
+                    self.auth, self.auth, registry, {"native": "owner/native"},
+                    frozenset({10}), parallel_lanes=("developer-01",))
+            init.assert_not_called()
+
     def test_configured_runtime_no_network(self):
         with patch.object(BrowserlessHTTPClient,"__init__",return_value=None) as init, \
                 patch.object(BrowserlessHTTPClient,"send") as send:

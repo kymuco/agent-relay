@@ -183,14 +183,10 @@ def factory_from_env(env,config):
             developer_path=Path(getattr(config,"work_developer_auth_file",None) or auth_path).expanduser().resolve()
             if developer_path==git_path:
                 raise ValueError("gateway_separate_credentials_required")
-            ensure_auth_file(str(developer_path))
-            native_workers=TrustedNativeWorkers(
-                BrowserlessHTTPClient(auth_file=str(auth_path)),
-                BrowserlessHTTPClient(auth_file=str(developer_path)),
-                registry,native_projects,native_owners,factory_enabled=native_ack=="factory",
-                parallel_clients={lane:BrowserlessHTTPClient(auth_file=str(developer_path))
-                    for lane in parallel_lanes}
-                    if native_ack=="factory" else {})
+            native_workers=TrustedNativeWorkers.from_auth_files(
+                auth_path,developer_path,registry,native_projects,native_owners,
+                factory_enabled=native_ack=="factory",
+                parallel_lanes=parallel_lanes if native_ack=="factory" else ())
         adapter=GitHubMutationAdapter(token,opener=build_opener(ProxyHandler({}),NoRedirect()))
         ledger=GatewayLedger(host.events,host.control)
         from project_commitment_execution import allowed_in_transaction
