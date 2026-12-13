@@ -4760,8 +4760,10 @@ class AgentRelay:
                     project=project,repo=repo,task=original_task,generation=generation,
                     branch=branch,delegation=delegation,human_request=human_request,
                     permitted=permitted)
-            elif (gateway_required or isolated(self) or vars(self).get('_standalone_native_workers') is not None) and not use_gateway:
-                raise ValueError('Selected profile requires admitted route; legacy fallback denied')
+            elif vars(self).get('_standalone_native_workers') is not None:
+                raise ValueError('Standalone Native profile requires admitted direct work; legacy fallback denied')
+            elif (gateway_required or isolated(self)) and not use_gateway:
+                raise ValueError('Gateway profile requires controlled route; legacy fallback denied')
             if use_gateway and (mission_id is None or delegation != 'direct' or not fresh_branch
                     or continuation_base or native_task_no is not None or not branch):
                 raise ValueError('Selected Gateway project requires an eligible first native mission')
