@@ -431,16 +431,21 @@ class AssessmentWaits:
                        (json.dumps(report,sort_keys=True),binding['event_id']))
             return True
 
+    @staticmethod
+    def project_assessment(db,binding):
+        """Project a previously validated event binding in a read transaction."""
+        row=AssessmentWaits._row(db,binding)
+        context=AssessmentWaits._context_row(db,binding)
+        if row is None or context is None:
+            return None
+        report=context[1]
+        phase=('returned' if report is not None else 'unknown'
+               if row['phase']=='claimed' else row['phase'])
+        return dict(schema='work.goal-assessment.v1',binding=dict(binding),
+                    phase=phase,report=report,semantic_certification=False,
+                    execution_authorized=False,task_status_changed=False)
+
     def assessment_result(self,binding):
         """No raw request or conversation identifier in the result projection."""
         with self._transaction(binding) as db:
-            row=self._row(db,binding)
-            context=self._context_row(db,binding)
-            if row is None or context is None:
-                return None
-            report=context[1]
-            phase=('returned' if report is not None else 'unknown'
-                   if row['phase']=='claimed' else row['phase'])
-            return dict(schema='work.goal-assessment.v1',binding=dict(binding),
-                        phase=phase,report=report,semantic_certification=False,
-                        execution_authorized=False,task_status_changed=False)
+            return self.project_assessment(db,binding)
