@@ -105,12 +105,13 @@ class NativeDirectHostTests(TestCase):
         app._handle_explicit_action(8, msg, app.control.generation())
         app._run_github_work.assert_not_called()
 
-    def exercise_ci(self, status, *, enabled=True, malformed=False, stop=False, deferred=False, assess=False):
+    def exercise_ci(self, status, *, enabled=True, malformed=False, stop=False, deferred=False, assess=False, repair=False):
         import json
         from types import SimpleNamespace
 
         app = self.start(replace(self.cfg, native_ci_fallback=enabled,
                                  native_ci_wait=deferred, native_goal_assess=assess,
+                                 native_activity_contexts=repair,native_successor=repair,
                                  work_ci_wait_seconds=0))
         app._start_managed_thread = lambda thread: thread.run()
         workers = standalone_workers(app)
@@ -163,7 +164,8 @@ class NativeDirectHostTests(TestCase):
 
         msg = {'chat': {'id': -123, 'type': 'supergroup'}, 'message_id': 17,
                'from': {'id': 10, 'is_bot': False},
-               'text': '/execute@RagnaBot start demo direct fix the fixture'}
+               'text': '/execute@RagnaBot start demo direct '+
+                       ('[repair-once] ' if repair else '')+'fix the fixture'}
         with patch.object(BrowserlessHTTPClient, 'send', fake_send), \
              patch('agent_relay.verify_remote_branch', return_value=True), \
              patch('agent_relay.observe_ci', return_value=observation) as observe:
@@ -172,7 +174,9 @@ class NativeDirectHostTests(TestCase):
             app._handle_explicit_action(7, msg, app.control.generation())
             observe.assert_called_once()
         self.assertEqual(app.work.feedback_snapshot(1)['id'], 1)
-        self.assertEqual(workers.registry.get('developer'), 'native-developer-test')
+        from github_work import activity_lane
+        lane=activity_lane(app.work.feedback_snapshot(1)['branch']) if repair else 'developer'
+        self.assertEqual(workers.registry.get(lane), 'native-developer-test')
         if deferred:
             return app.work.feedback_snapshot(1), calls, app
         return app.work.feedback_snapshot(1), calls
@@ -269,13 +273,13 @@ class NativeDirectHostTests(TestCase):
         with self.assertRaisesRegex(ValueError,'native_ci_wait_requires_standalone_workers'):
             self.start(replace(self.cfg,native_ci_wait=True),native=False)
 
-    def ready_assessment(self):
+    def ready_assessment(self, *, repair=False):
         import time
         from datetime import datetime, timezone, timedelta
         from contextlib import closing
         from work_ci_reobservation import bind_event
 
-        snap,calls,app=self.exercise_ci('pending',deferred=True,assess=True)
+        snap,calls,app=self.exercise_ci('pending',deferred=True,assess=True,repair=repair)
         self.assertEqual(len(calls),1)
         sha=snap['result']['commit_sha']
         with closing(app.events._connect()) as db:
@@ -283,9 +287,10 @@ class NativeDirectHostTests(TestCase):
         self.assertEqual(app._assessment_waits.assessment_result(binding)['phase'],'waiting')
         self.assertTrue(app.shutdown())
         app=self.start(replace(self.cfg,native_ci_wait=True,native_goal_assess=True,
+                               native_activity_contexts=repair,native_successor=repair,
                                work_ci_wait_seconds=0))
         app._start_managed_thread=lambda thread:thread.run()
-        terminal=dict(status='passed',commit_sha=sha,run_ids=[42],run_count=1,
+        terminal=dict(status='failed' if repair else 'passed',commit_sha=sha,run_ids=[42],run_count=1,
             observed_at=(datetime.now(timezone.utc)+timedelta(seconds=2)).isoformat(timespec='seconds'))
         with patch('agent_relay.observe_ci',return_value=terminal) as observe, \
              patch('agent_relay.time.time',return_value=time.time()+120):
@@ -350,6 +355,72 @@ class NativeDirectHostTests(TestCase):
             send.assert_called_once()
         self.assertEqual(app._assessment_waits.assessment_result(binding)['phase'],'unknown')
         self.assertEqual(app.work.feedback_snapshot(1),snap)
+
+    def test_native_successor_same_activity_one_repair_after_assessment(self):
+        import json
+        from types import SimpleNamespace
+        app,binding,snap=self.ready_assessment(repair=True)
+        workers=standalone_workers(app)
+        base=binding['commit_sha']
+        new='d'*40
+        calls=[]
+        def answer(client,prompt,**kw):
+            self.assertIs(client,workers.developer)
+            cid=kw['conversation']
+            self.assertEqual(cid,'native-developer-test')
+            self.assertIn(base,prompt)
+            self.assertIn('fix the fixture',prompt)
+            if 'assessment of existing result only' in prompt:
+                calls.append('assessment')
+                self.assertIn('Do not call tools',prompt)
+                body=dict(event_id=binding['event_id'],commit_sha=base,
+                    goal_state='not_satisfied',reason='CI failed.',
+                    next_step=dict(decision='continue',description='Fix failing source boundary.',
+                                   success_condition='Original test passes.'))
+            else:
+                calls.append('repair')
+                self.assertIn('ONE repair turn only',prompt)
+                self.assertIn('kymuco',prompt)
+                body=dict(status='ready',repository=binding['repository'],branch=binding['branch'],
+                          commit_sha=new,summary='Repaired source boundary.',
+                          verification=dict(route='cloud',reason='Existing CI'))
+            kw['on_dispatch_identity'](dict(conversation_id=cid,parent_message_id='parent',
+                user_message_id='user',temporary=False))
+            return SimpleNamespace(text=json.dumps(body),submitted_user_message_id='user',
+                request=SimpleNamespace(conversation_id=cid,parent_message_id='parent',
+                    requested_model='gpt-6-2-thinking',sent_model='gpt-6-2-thinking',
+                    observed_model='gpt-6-2-thinking',requested_reasoning_effort='high',
+                    sent_reasoning_effort='extended',observed_reasoning_effort='extended',
+                    temporary=False,is_continuation=True,has_media=False,handoff_recovery_mode=None),
+                conversation=SimpleNamespace(conversation_id=cid,message_id='assistant',
+                                             finish_reason='stop'))
+        def identity(repo,sha,**kw):
+            return dict(sha=sha,tree=('e' if sha==base else 'f')*40,
+                        parents=[] if sha==base else [base])
+        def ci(repo,branch,sha,**kw):
+            return dict(status='failed' if sha==base else 'pending',commit_sha=sha,
+                        run_ids=[42],run_count=1,observed_at='2026-12-13T08:00:00+00:00')
+        with patch.object(BrowserlessHTTPClient,'send',answer), \
+             patch('agent_relay.verify_remote_branch',return_value=True) as head, \
+             patch('agent_relay.read_commit_identity',side_effect=identity), \
+             patch('agent_relay.observe_ci',side_effect=ci) as observe:
+            app._tick_native_goal_assessment()
+            app._tick_native_successor()
+            app._tick_native_successor()
+            self.assertEqual(head.call_count,2)
+            self.assertEqual(observe.call_count,2)
+        self.assertEqual(calls,['assessment','repair'])
+        saved=app._assessment_waits.assessment_result(binding)
+        self.assertEqual(saved['successor']['result']['status'],'verified_commit')
+        self.assertEqual(saved['successor']['result']['commit_sha'],new)
+        self.assertEqual(saved['successor']['result']['ci']['status'],'pending')
+        self.assertFalse(saved['execution_authorized'])
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+        self.assertFalse(app._native_worker_lock.locked())
+
+    def test_native_successor_requires_activity_context_opt_in(self):
+        with self.assertRaisesRegex(ValueError,'native_successor_requires_activity_contexts'):
+            self.start(replace(self.cfg,native_successor=True))
 
     def test_goal_assessment_requires_wait_opt_in(self):
         with self.assertRaisesRegex(ValueError,'native_goal_assess_requires_native_ci_wait'):
