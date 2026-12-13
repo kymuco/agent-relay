@@ -1,5 +1,7 @@
 """AR4d.3b: protected Host, real stores, simulated model and Telegram."""
+from contextlib import closing
 from dataclasses import replace
+import sqlite3
 from threading import Event
 import time
 from unittest import TestCase
@@ -62,6 +64,89 @@ class OutboxEgressTests(TestCase):
             self.assertFalse(self.app._drain_durable_outbox())
             model.assert_not_called()
         self.assertEqual(self.app.telegram_outbox.get(100,owner=10)["state"],"delivered")
+
+    def test_writer_contention_before_send_defers_without_shutdown(self):
+        self.generate()
+        self.f.api.call.return_value=self.ack()
+        generation=self.app.control.generation()
+        # Another connection holds the write reservation. This is a real
+        # SQLite BUSY at or before the durable claim, not an invented error.
+        with closing(sqlite3.connect(self.app.events.path)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            try:
+                self.assertFalse(self.app._drain_durable_outbox())
+                self.assertFalse(self.app.control.paused)
+                self.assertFalse(self.app._shutdown.is_set())
+                self.f.api.call.assert_not_called()
+            finally:
+                lock.rollback()
+        self.assertEqual(self.app.control.generation(),generation)
+        self.assertEqual(self.app.telegram_outbox.get(100,owner=10)["state"],"queued")
+        with patch.object(GatewayCognition,"main_text") as model:
+            self.assertTrue(self.app._drain_durable_outbox())
+            self.assertFalse(self.app._drain_durable_outbox())
+            model.assert_not_called()
+        self.f.api.call.assert_called_once()
+        self.assertEqual(self.app.telegram_outbox.get(100,owner=10)["state"],"delivered")
+
+    def test_stop_after_contention_never_sends_old_generation(self):
+        self.generate()
+        with closing(sqlite3.connect(self.app.events.path)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            try:
+                self.assertFalse(self.app._drain_durable_outbox())
+            finally:
+                lock.rollback()
+        self.assertTrue(self.app.control.stop())
+        self.assertTrue(self.app.control.resume())
+        self.assertFalse(self.app._drain_durable_outbox())
+        self.f.api.call.assert_not_called()
+        self.assertEqual(self.app.telegram_outbox.get(100,owner=10)["state"],"stale")
+
+    def test_persistent_writer_contention_keeps_bounded_fail_closed_behavior(self):
+        self.generate()
+        with closing(sqlite3.connect(self.app.events.path)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            try:
+                for _ in range(2):
+                    self.assertFalse(self.app._drain_durable_outbox())
+                    self.assertFalse(self.app.control.paused)
+                # A third consecutive BUSY must still fail closed, not leave
+                # a permanently broken storage lane silently healthy.
+                with self.assertRaises(sqlite3.OperationalError) as caught:
+                    self.app._drain_durable_outbox()
+                self.assertEqual(caught.exception.sqlite_errorcode,sqlite3.SQLITE_BUSY)
+            finally:
+                lock.rollback()
+        self.assertTrue(self.app.control.paused)
+        self.assertTrue(self.app._shutdown.is_set())
+        self.f.api.call.assert_not_called()
+        self.assertEqual(self.app.telegram_outbox.get(100,owner=10)["state"],"queued")
+
+    def test_busy_after_send_is_not_a_retryable_delivery(self):
+        self.generate()
+        with closing(sqlite3.connect(self.app.events.path)) as lock:
+            def send(method,payload,**kwargs):
+                self.assertEqual(method,"sendMessage")
+                self.assertEqual(self.app.telegram_outbox.get(100,owner=10)["state"],"claimed")
+                lock.execute("BEGIN IMMEDIATE")
+                return self.ack()
+            self.f.api.call.side_effect=send
+            try:
+                with self.assertRaises(sqlite3.OperationalError) as caught:
+                    self.app._drain_durable_outbox()
+                self.assertEqual(caught.exception.sqlite_errorcode,sqlite3.SQLITE_BUSY)
+            finally:
+                lock.rollback()
+        self.f.api.call.assert_called_once()
+        self.assertTrue(self.app.control.paused)
+        self.assertTrue(self.app._shutdown.is_set())
+        self.assertEqual(self.app.telegram_outbox.get(100,owner=10)["state"],"claimed")
+        self.assertTrue(self.app.shutdown())
+        self.app=self.start()
+        self.assertEqual(self.app.telegram_outbox.get(100,owner=10)["state"],"unknown")
+        self.assertFalse(self.app._drain_durable_outbox())
+        self.f.api.call.assert_not_called()
 
     def test_timeout_preserves_answer_and_never_retries(self):
         self.generate()
