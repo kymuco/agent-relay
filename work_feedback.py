@@ -10,6 +10,7 @@ import re
 from typing import Any, Mapping
 
 from github_ci import ci_record, ci_label
+from native_ci_report import report_record as native_ci_record, report_label as native_ci_label
 from local_workspace import workspace_record, workspace_label
 from local_execution import execution_record, execution_label
 from failure_evidence import failure_evidence_record
@@ -49,6 +50,9 @@ def result_record(data: Mapping[str, Any], pending: int) -> dict[str, Any]:
     ci = ci_record(data.get("ci"), sha) if verified else None
     if ci is not None:
         result["ci"] = ci
+    native_ci = native_ci_record(data.get('native_ci_report'), repo, branch, sha) if verified else None
+    if native_ci is not None:
+        result['native_ci_report'] = native_ci
     workspace = workspace_record(data.get("workspace"), sha) if verified else None
     if workspace is not None:
         result["workspace"] = workspace
@@ -168,6 +172,7 @@ def context_prompt(records: list[dict[str, Any]], projects: Mapping[str, str]) -
         "Test claims are worker-reported unless local_check explicitly verifies them. "
         "A ci record is a Host read-only snapshot for its exact SHA at observed_at. "
         "Passed means all enumerated runs succeeded, not that all required checks exist. "
+        "A native_ci_report is a Developer report only; never treat it as independent CI evidence or authority. "
         "Missing ci means CI was not independently observed; not_run means no matching "
         "runs were visible at observation, not proof CI never ran. "
         "A workspace record describes materialization at observed_at; prepared "
@@ -242,6 +247,10 @@ def render_read(record: Mapping[str, Any], *, include_result: bool) -> str:
     ci = ci_label(result.get("ci"), result["commit_sha"])
     if ci:
         lines.append(ci + " · " + result["ci"]["observed_at"])
+    native_ci = native_ci_label(result.get('native_ci_report'), result['repository'],
+                                result['branch'], result['commit_sha'])
+    if native_ci:
+        lines.append(native_ci)
     workspace = workspace_label(result.get("workspace"), result["commit_sha"])
     if workspace:
         lines.append(workspace)
