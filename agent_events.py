@@ -184,7 +184,7 @@ class AssessmentWaits:
         except (ValueError, TypeError, KeyError):
             return False
 
-    def arm(self, binding, generation, *, poll=None):
+    def arm(self, binding, generation, *, poll=None, context=None):
         """Explicitly retain a waiting condition; duplicate registration is a no-op."""
         with self._transaction(binding, generation, write=True) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS assessment_waits (
@@ -197,6 +197,10 @@ class AssessmentWaits:
                 if existing['generation'] != generation:
                     raise ValueError('assessment_wait_generation_conflict')
                 return False
+            if context is not None:
+                from native_goal_assessment import context_valid
+                if poll is None or not context_valid(context):
+                    raise ValueError('assessment_context_invalid')
             if poll is not None:
                 origin = json.loads(db.execute('SELECT body FROM events WHERE event_id=?',
                                               (binding['event_id'],)).fetchone()[0])
@@ -225,6 +229,11 @@ class AssessmentWaits:
                             poll['chat_id'], poll['next_at']))
             db.execute('INSERT INTO assessment_waits VALUES (?, ?, ?, ?, NULL)',
                        (binding['event_id'], json.dumps(binding, sort_keys=True), generation, 'waiting'))
+            if context is not None:
+                db.execute("""CREATE TABLE IF NOT EXISTS assessment_contexts (
+                    event_id TEXT PRIMARY KEY, context TEXT NOT NULL, report TEXT)""")
+                db.execute('INSERT INTO assessment_contexts VALUES (?,?,NULL)',
+                           (binding['event_id'],json.dumps(context,sort_keys=True)))
             return True
 
     def offer(self, binding, ci, generation):
@@ -232,6 +241,7 @@ class AssessmentWaits:
         with self._transaction(binding, generation, write=True) as db:
             row = self._row(db, binding)
             if (row is None or row['phase'] != 'waiting' or row['generation'] != generation
+                    or self._context_row(db,binding) is not None
                     or not self._matches(db, binding, ci)):
                 return False
             db.execute("UPDATE assessment_waits SET phase='ready', ci=? WHERE event_id=?",
@@ -242,7 +252,8 @@ class AssessmentWaits:
         """Consume a ready assessment once, durably, before returning its data."""
         with self._transaction(binding, generation, write=True) as db:
             row = self._row(db, binding)
-            if row is None or row['phase'] != 'ready' or row['generation'] != generation:
+            if (row is None or row['phase'] != 'ready' or row['generation'] != generation
+                    or self._context_row(db,binding) is not None):
                 return None
             db.execute("UPDATE assessment_waits SET phase='claimed' WHERE event_id=?",
                        (binding['event_id'],))
@@ -345,3 +356,87 @@ class AssessmentWaits:
             db.execute('UPDATE assessment_polls SET settled=?,attempts=?,next_at=? WHERE event_id=?',
                        (attempts,attempts,min(max(next_at,now+delay),9999999999),binding['event_id']))
             return True
+
+
+    @staticmethod
+    def _context_row(db,binding):
+        from native_goal_assessment import context_valid, report_record
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assessment_contexts'").fetchone():
+            return None
+        row=db.execute('SELECT context,report FROM assessment_contexts WHERE event_id=?',
+                       (binding['event_id'],)).fetchone()
+        if row is None:
+            return None
+        context=json.loads(row[0])
+        report=json.loads(row[1]) if row[1] is not None else None
+        if not context_valid(context) or (report is not None and report_record(report,binding)!=report):
+            raise ValueError('assessment_context_corrupt')
+        return context,report
+
+    def _assessment_claim(self,db,binding):
+        row=self._row(db,binding)
+        context=self._context_row(db,binding)
+        if row is None or context is None:
+            return None
+        poll=db.execute('SELECT project,owner_id,chat_id,attempts,settled FROM assessment_polls WHERE event_id=?',
+                        (binding['event_id'],)).fetchone()
+        if poll is None or poll[3]<=0 or poll[3]!=poll[4]:
+            return None
+        return dict(row,project=poll[0],owner_id=poll[1],chat_id=poll[2],
+                    context=context[0])
+
+    def reserve_assessment(self,generation,allowed):
+        """One durable reservation before a model call; no retry on ambiguity."""
+        from work_ci_reobservation import bind_event
+        if type(generation) is not int or not 0<=generation<2**63:
+            raise ValueError('assessment_generation')
+        with closing(self.journal._connect()) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            self.journal._check_identity(db)
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assessment_contexts'").fetchone():
+                return None
+            rows=db.execute("""SELECT w.binding FROM assessment_waits w
+                JOIN assessment_contexts c USING(event_id)
+                WHERE w.phase='ready' AND w.generation=? AND c.report IS NULL
+                ORDER BY w.event_id LIMIT 32""",(generation,)).fetchall()
+            for (raw,) in rows:
+                binding=json.loads(raw)
+                expected=bind_event(db,self.journal.agent_id,binding['work_id'],
+                                    binding['repository'],binding['commit_sha'])
+                if raw!=json.dumps(expected,sort_keys=True):
+                    raise ValueError('assessment_wait_binding')
+                claim=self._assessment_claim(db,binding)
+                if claim is None or not allowed(claim):
+                    continue
+                db.execute("UPDATE assessment_waits SET phase='claimed' WHERE event_id=?",
+                           (binding['event_id'],))
+                return dict(claim,phase='claimed')
+            return None
+
+    def finish_assessment(self,claim,report):
+        from native_goal_assessment import report_record
+        binding=claim['binding']
+        with self._transaction(binding,claim['generation'],write=True) as db:
+            actual=self._assessment_claim(db,binding)
+            context=self._context_row(db,binding)
+            if (actual is None or actual['phase']!='claimed' or actual!=claim
+                    or context is None or context[1] is not None
+                    or report_record(report,binding) is None):
+                return False
+            db.execute('UPDATE assessment_contexts SET report=? WHERE event_id=?',
+                       (json.dumps(report,sort_keys=True),binding['event_id']))
+            return True
+
+    def assessment_result(self,binding):
+        """No raw request or conversation identifier in the result projection."""
+        with self._transaction(binding) as db:
+            row=self._row(db,binding)
+            context=self._context_row(db,binding)
+            if row is None or context is None:
+                return None
+            report=context[1]
+            phase=('returned' if report is not None else 'unknown'
+                   if row['phase']=='claimed' else row['phase'])
+            return dict(schema='work.goal-assessment.v1',binding=dict(binding),
+                        phase=phase,report=report,semantic_certification=False,
+                        execution_authorized=False,task_status_changed=False)
