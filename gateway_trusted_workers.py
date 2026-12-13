@@ -1793,10 +1793,11 @@ class TrustedNativeWorkers:
                     activity='goal_assessment',observed_at=int(time()),**fields)
         with self._chat_locks['developer']:
             require(current(),'trusted_native_stale')
-            result=self._send_locked(lane,prompt_for(claim,snapshot),self.developer,
+            propose=getattr(host.config,'native_activity_contexts',False) is True
+            result=self._send_locked(lane,prompt_for(claim,snapshot,propose=propose),self.developer,
                 dict(model='gpt-6-2-thinking',reasoning_effort='high',conversation=cid),
                 live=current,state=state)
-            return parse_report(result.text,claim['binding'])
+            return parse_report(result.text,claim['binding'],propose=propose)
 
     def attend(self,host,event,generation,*,project,repo,claim,idle,proactive_offer=False):
         """Idle observation in the same Coordinator lane, never a work grant."""
