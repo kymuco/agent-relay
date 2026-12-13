@@ -6,6 +6,7 @@ failures are simulated. A clean lease release models a process boundary,
 not an OS power cut. No actual GitHub mission execution is claimed.
 """
 from dataclasses import replace
+import sqlite3
 import time
 import threading
 import traceback
@@ -110,19 +111,26 @@ class TransportFaultAcceptanceTests(TestCase):
             return original_tick()
 
         def wait_state(uid, expected):
+            # This is a fixture-only observation barrier, not a Telegram
+            # failure or a retry of an AgentRelay operation. Do not consume
+            # the scripted provider step when a local read is temporarily busy.
             deadline=time.monotonic()+8
+            state=None
             while time.monotonic()<deadline:
                 try:
                     state=self.state(uid)
                 except Exception as exc:
-                    # The poller catches ordinary provider exceptions. Retain
-                    # the simulated provider's local read error before re-raising.
                     provider_read_errors.append((uid,error_identity(exc)))
-                    raise
-                if state==expected:
-                    return
+                    if not (isinstance(exc,sqlite3.OperationalError)
+                            and getattr(exc,"sqlite_errorcode",None)==sqlite3.SQLITE_BUSY):
+                        timeouts.append(("fixture read failed",uid,error_identity(exc)))
+                        raise KeyboardInterrupt() from None
+                else:
+                    if state==expected:
+                        return
                 time.sleep(.02)
-            timeouts.append((uid,expected,self.state(uid)))
+            # No additional database read after the observation deadline.
+            timeouts.append((uid,expected,state))
             raise KeyboardInterrupt()
 
         def provider(method,*args,**kwargs):
@@ -193,6 +201,23 @@ class TransportFaultAcceptanceTests(TestCase):
         self.assertFalse(saved.paused)
         self.assertEqual(saved.generation(),2)
         self.assertFalse(saved.permits(0))
+
+    def test_fixture_busy_does_not_consume_scripted_provider_step(self):
+        # Force a transient failure of the fixture's observer at each
+        # barrier, not a failure of the real Host's storage operation.
+        original=self.state
+        pending={100,101,104}
+        def observe(uid):
+            if uid in pending:
+                pending.remove(uid)
+                exc=sqlite3.OperationalError("fixture observer contention")
+                exc.sqlite_errorcode=sqlite3.SQLITE_BUSY
+                exc.sqlite_errorname="SQLITE_BUSY"
+                raise exc
+            return original(uid)
+        with patch.object(self,"state",side_effect=observe):
+            self.test_live_loop_short_outage_long_outage_and_explicit_recovery()
+        self.assertEqual(pending,set())
 
     def test_recovery_drains_without_long_poll_and_keeps_pause(self):
         calls=[]
