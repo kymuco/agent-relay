@@ -8031,25 +8031,39 @@ class AgentRelay:
         handed_off = False
         try:
             generation = self.control.generation()
-            reservation = self.control.admit(generation,lambda: waits.reserve_poll(
-                generation,int(time.time()),self._native_ci_poll_scope))
+            def reserve():
+                now=int(time.time())
+                root=lambda: waits.reserve_poll(generation,now,self._native_ci_poll_scope)
+                child=lambda: waits.reserve_successor_poll(generation,now,self._native_closure_scope)
+                if getattr(self.config,'native_successor',False) is not True:
+                    return root()
+                # Alternate the two eligible read lanes under the same reservation lock.
+                if getattr(self,'_prefer_child_ci',False):
+                    return child() or root()
+                return root() or child()
+            reservation = self.control.admit(generation,reserve)
             if reservation is None:
                 return
+            child='commit_sha' in reservation
+            self._prefer_child_ci=not child
+            scope=self._native_closure_scope if child else self._native_ci_poll_scope
+            finish=waits.finish_successor_poll if child else waits.finish_poll
 
             def run():
                 try:
                     binding = reservation['binding']
                     def permitted():
                         return (self._run_permitted(generation)
-                                and self._native_ci_poll_scope(reservation))
+                                and scope(reservation))
                     if not permitted():
                         return
-                    ci = observe_ci(binding['repository'],binding['branch'],binding['commit_sha'],
+                    sha=reservation['commit_sha'] if child else binding['commit_sha']
+                    ci = observe_ci(binding['repository'],binding['branch'],sha,
                                     wait_seconds=0,permitted=permitted)
                     if ci is not None and permitted():
-                        saved = self.control.admit(generation,lambda: waits.finish_poll(
+                        saved = self.control.admit(generation,lambda: finish(
                             reservation,ci,int(time.time()))
-                            if self._native_ci_poll_scope(reservation) else False)
+                            if scope(reservation) else False)
                         if saved:
                             LOG.info('Native CI wait · work #%s · %s',
                                      binding['work_id'],ci['status'])
@@ -8123,16 +8137,28 @@ class AgentRelay:
             if not work_id:
                 return
             selected=None if getattr(self.config,'native_activity_contexts',False) is True else work_id
-            claim=self.control.admit(generation,lambda: waits.reserve_assessment(
-                generation,self._native_goal_assessment_scope,work_id=selected))
+            def reserve():
+                root=lambda: waits.reserve_assessment(
+                    generation,self._native_goal_assessment_scope,work_id=selected)
+                child=lambda: waits.reserve_successor_assessment(generation,self._native_closure_scope)
+                if getattr(self.config,'native_successor',False) is not True:
+                    return root()
+                if getattr(self,'_prefer_child_assessment',False):
+                    return child() or root()
+                return root() or child()
+            claim=self.control.admit(generation,reserve)
             if claim is None:
                 return
+            child='commit_sha' in claim
+            self._prefer_child_assessment=not child
+            scope=self._native_closure_scope if child else self._native_goal_assessment_scope
+            finish=waits.finish_successor_assessment if child else waits.finish_assessment
             from native_worker_route import standalone_workers
             workers=standalone_workers(self)
             def live():
                 return (self._run_permitted(generation)
                         and standalone_workers(self) is workers
-                        and self._native_goal_assessment_scope(claim))
+                        and scope(claim))
 
             def run():
                 try:
@@ -8141,8 +8167,8 @@ class AgentRelay:
                     snapshot=self.work.feedback_snapshot(claim['binding']['work_id'])
                     report=workers.assess_saved_goal(self,claim,snapshot,live=live)
                     if report is not None and live():
-                        saved=self.control.admit(generation,lambda: waits.finish_assessment(claim,report)
-                            if self._native_goal_assessment_scope(claim) else False)
+                        saved=self.control.admit(generation,lambda: finish(claim,report)
+                            if scope(claim) else False)
                         if saved:
                             LOG.info('Native goal assessment · work #%s · %s (reported only)',
                                      claim['binding']['work_id'],report['goal_state'])
@@ -8160,12 +8186,11 @@ class AgentRelay:
             if not handed_off:
                 self._native_worker_lock.release()
 
-    def _native_successor_scope(self,claim):
-        from native_successor import eligible
+    def _native_repair_context_scope(self,claim):
+        """Shared original context fence, not a fresh repair grant."""
         from verification_routing import verification_record
         if (getattr(self.config,'native_successor',False) is not True
                 or getattr(self.config,'native_activity_contexts',False) is not True
-                or not eligible(claim,claim['proposal'])
                 or not self._native_goal_assessment_scope(claim)):
             return False
         snapshot=self.work.feedback_snapshot(claim['binding']['work_id'])
@@ -8173,6 +8198,32 @@ class AgentRelay:
         plan=verification_record(result.get('verification'),claim['binding']['commit_sha'])
         return bool(plan and plan['route']=='cloud' and plan['admission']=='admitted'
                     and not result.get('artifacts') and claim['project'] in self.work_projects)
+
+    def _native_successor_scope(self,claim):
+        from native_successor import eligible
+        return (self._native_repair_context_scope(claim)
+                and eligible(claim,claim['proposal']))
+
+    def _native_closure_scope(self,claim):
+        """A child receipt permits read-only follow-up, never another repair."""
+        from native_successor import repair_task
+        from github_ci import ci_record
+        from re import fullmatch
+        try:
+            binding=claim['binding']
+            context=claim['context']
+            sha=claim['commit_sha']
+            root_ci=claim['root_ci']
+            return (claim['phase'] in ('waiting','ready','claimed')
+                    and type(sha) is str and fullmatch('[0-9a-f]{40}',sha) is not None
+                    and sha!=binding['commit_sha']
+                    and root_ci is not None and ci_record(root_ci,binding['commit_sha'])==root_ci
+                    and root_ci['status']=='failed'
+                    and context.get('repair_once') is True
+                    and repair_task(context['request'],claim['project']) is not None
+                    and self._native_repair_context_scope(claim))
+        except (OSError,sqlite3.Error,ValueError,KeyError,TypeError):
+            return False
 
     def _tick_native_successor(self):
         """One explicitly preauthorized repair, never an automatic retry."""

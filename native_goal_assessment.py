@@ -75,6 +75,15 @@ def prompt_for(claim,snapshot,*,propose=False):
               branch=binding['branch'],commit_sha=binding['commit_sha'],
               original_developer_summary=result.get('developer_summary',''),
               historical_ci=claim['ci'],pending_amendments=snapshot['pending_count'])
+    closure=''
+    if 'commit_sha' in claim:
+        data.update(original_commit_sha=binding['commit_sha'],original_ci=claim['root_ci'],
+                    commit_sha=claim['commit_sha'],repair_grant_consumed=True)
+        closure=(' Assess the exact repaired commit_sha using its historical_ci. '
+                 'original_commit_sha, original_ci and original_developer_summary refer to the '
+                 'initial result, not to the repaired commit. The single repair grant is consumed. '
+                 'No additional write, tool call or continuation is authorized. '
+                 'Report uncertainty if the saved conversation and evidence are insufficient. ')
     successor = (
         ' Also include next_step with exactly decision, description, success_condition. '
         'If satisfied, decision is finish and both strings are empty. Otherwise choose '
@@ -93,7 +102,7 @@ def prompt_for(claim,snapshot,*,propose=False):
             'CI does not prove every acceptance criterion. Report uncertainty where evidence '
             'is insufficient. Return exactly one JSON object with event_id, commit_sha, '
             'goal_state (satisfied, not_satisfied or uncertain), and reason (1-1000 characters). '
-            +successor+' No other fields. Historical data: '+json.dumps(data,ensure_ascii=True,sort_keys=True))
+            +closure+successor+' No other fields. Historical data: '+json.dumps(data,ensure_ascii=True,sort_keys=True))
 
 
 def parse_report(text,binding,*,propose=False):
