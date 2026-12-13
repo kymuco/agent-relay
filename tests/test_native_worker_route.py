@@ -105,6 +105,116 @@ class NativeDirectHostTests(TestCase):
         app._handle_explicit_action(8, msg, app.control.generation())
         app._run_github_work.assert_not_called()
 
+    def exercise_ci(self, status, *, enabled=True, malformed=False, stop=False):
+        import json
+        from types import SimpleNamespace
+
+        app = self.start(replace(self.cfg, native_ci_fallback=enabled,
+                                 work_ci_wait_seconds=0))
+        app._start_managed_thread = lambda thread: thread.run()
+        workers = standalone_workers(app)
+        calls = []
+        sha = 'a' * 40
+        repo = 'owner/sandbox'
+        observation = dict(status=status, commit_sha=sha,
+                           run_ids=[42] if status in ('passed', 'pending') else [],
+                           run_count=1 if status in ('passed', 'pending') else 0,
+                           observed_at='2026-12-13T06:38:07+00:00')
+        if status == 'unavailable':
+            observation.update(unavailable_reason='rate_limit_exhausted',
+                               retry_not_before=None)
+
+        def fake_send(client, prompt, **kw):
+            self.assertIs(client, workers.developer)
+            cid = kw['conversation']
+            returned = cid or 'native-developer-test'
+            calls.append((cid, prompt))
+            self.assertEqual(kw['reasoning_effort'], 'high')
+            kw['on_dispatch_identity'](dict(conversation_id=cid,
+                parent_message_id='parent', user_message_id='user', temporary=False))
+            target = dict(repository=repo, branch=app.work.record['branch'],
+                          commit_sha=sha)
+            if len(calls) == 1:
+                body = dict(target, status='ready', summary='fixture changed',
+                            verification=dict(route='cloud', reason='CI required'))
+            else:
+                self.assertEqual(cid, 'native-developer-test')
+                self.assertIn('native CI observation only', prompt)
+                self.assertIn('No writes', prompt)
+                self.assertIn('kymuco', prompt)
+                self.assertIn(sha, prompt)
+                body = dict(target, status='passed', run_ids=[42])
+                if malformed:
+                    body['commit_sha'] = 'f' * 40
+                if stop:
+                    app.control.stop()
+                    app.work.stop()
+            return SimpleNamespace(text=json.dumps(body),
+                submitted_user_message_id='user',
+                request=SimpleNamespace(conversation_id=cid, parent_message_id='parent',
+                    requested_model='gpt-6-2-thinking', sent_model='gpt-6-2-thinking',
+                    observed_model='gpt-6-2-thinking', requested_reasoning_effort='high',
+                    sent_reasoning_effort='extended', observed_reasoning_effort='extended',
+                    temporary=False, is_continuation=cid is not None, has_media=False,
+                    handoff_recovery_mode=None),
+                conversation=SimpleNamespace(conversation_id=returned,
+                    message_id='assistant', finish_reason='stop'))
+
+        msg = {'chat': {'id': -123, 'type': 'supergroup'}, 'message_id': 17,
+               'from': {'id': 10, 'is_bot': False},
+               'text': '/execute@RagnaBot start demo direct fix the fixture'}
+        with patch.object(BrowserlessHTTPClient, 'send', fake_send), \
+             patch('agent_relay.verify_remote_branch', return_value=True), \
+             patch('agent_relay.observe_ci', return_value=observation) as observe:
+            app._handle_explicit_action(7, msg, app.control.generation())
+            observe.assert_called_once()
+            app._handle_explicit_action(7, msg, app.control.generation())
+            observe.assert_called_once()
+        self.assertEqual(app.work.feedback_snapshot(1)['id'], 1)
+        self.assertEqual(workers.registry.get('developer'), 'native-developer-test')
+        return app.work.feedback_snapshot(1), calls
+
+    def test_rate_limit_uses_same_developer_once_and_preserves_host_evidence(self):
+        snap, calls = self.exercise_ci('unavailable')
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0][0])
+        self.assertEqual(calls[1][0], 'native-developer-test')
+        self.assertEqual(snap['status'], 'needs_review')
+        self.assertEqual(snap['result']['ci']['status'], 'unavailable')
+        self.assertEqual(snap['result']['native_ci_report']['status'], 'passed')
+        self.assertEqual(snap['result']['native_ci_report']['provenance'],
+                         'developer_reported_only')
+
+    def test_successful_host_ci_never_calls_fallback(self):
+        snap, calls = self.exercise_ci('passed')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(snap['status'], 'completed')
+        self.assertNotIn('native_ci_report', snap['result'])
+
+    def test_pending_host_ci_never_calls_fallback(self):
+        snap, calls = self.exercise_ci('pending')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(snap['status'], 'needs_review')
+        self.assertNotIn('native_ci_report', snap['result'])
+
+    def test_disabled_fallback_never_calls_model_again(self):
+        snap, calls = self.exercise_ci('unavailable', enabled=False)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(snap['result']['ci']['status'], 'unavailable')
+        self.assertNotIn('native_ci_report', snap['result'])
+
+    def test_mismatched_native_report_is_not_persisted_or_retried(self):
+        snap, calls = self.exercise_ci('unavailable', malformed=True)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(snap['status'], 'needs_review')
+        self.assertNotIn('native_ci_report', snap['result'])
+
+    def test_stop_during_fallback_prevents_result_acceptance(self):
+        snap, calls = self.exercise_ci('unavailable', stop=True)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(snap['status'], 'stopped')
+        self.assertNotIn('native_ci_report', snap['result'])
+
     def test_protected_history_and_mixed_runtime_still_block_startup(self):
         def gateway(host):
             bridge = Mock(store=host.missions)

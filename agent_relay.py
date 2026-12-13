@@ -183,6 +183,7 @@ class Config:
     work_chat_state_file: str = '.agent-relay-work-chats.json'
     work_local_verify: bool = False
     work_ci_verify: bool = False
+    native_ci_fallback: bool = False
     work_ci_wait_seconds: int = 60
     work_workspace_root: str = ''
     work_local_tests: str = ''
@@ -539,6 +540,7 @@ class Config:
             work_chat_state_file=os.getenv('WORK_CHAT_STATE_FILE', '.agent-relay-work-chats.json'),
             work_local_verify=work_local_verify,
             work_ci_verify=work_ci_verify,
+            native_ci_fallback=os.getenv('NATIVE_CI_FALLBACK_ACK', 'off').strip().lower() == 'on',
             work_ci_wait_seconds=work_ci_wait,
             work_workspace_root=os.getenv('WORK_WORKSPACE_ROOT', '').strip(),
             work_local_tests=os.getenv('WORK_LOCAL_TESTS', '').strip(),
@@ -4738,6 +4740,7 @@ class AgentRelay:
         feedback_attempts = 0
         factory_mode = native_admission is not None and delegation == 'coordinated'
         factory_message = ''
+        standalone_ok = False
         try:
             if delegation not in ('direct', 'coordinated'):
                 raise ValueError('Unknown delegation route')
@@ -4807,6 +4810,8 @@ class AgentRelay:
             report = None
             verification_note = ''
             ci = None
+            native_ci_report = None
+            native_ci_attempted = False
             workspace = None
             execution = None
             diagnostic = None
@@ -5189,6 +5194,7 @@ class AgentRelay:
                         'commit_sha': report.commit_sha, 'developer_summary': report.summary,
                         'remote_verified': verified, 'local_check': verification_note,
                         'verification': verification, 'ci': ci, 'workspace': workspace,
+                        'native_ci_report': native_ci_report,
                         'execution': execution, 'diagnostic': diagnostic, 'feedback': feedback,
                         **({'parallel_results': parallel_results} if parallel_results else {}),
                         **({'native_activity_reports': native_activity_reports} if native_activity_reports else {}),
@@ -5230,6 +5236,23 @@ class AgentRelay:
                              work_id, ci['status'], ci['run_count'])
                     if not self.work.checkpoint_result(work_id, current_evidence()):
                         return
+                    from native_ci_report import eligible, observe_report
+                    if (eligible(ci, enabled=getattr(self.config,'native_ci_fallback',False),
+                                 standalone=standalone_ok, attempted=native_ci_attempted)
+                            and verification['route'] == 'cloud' and verification['admission'] == 'admitted'
+                            and not self.work.pending_snapshot() and background.registry.get('developer')
+                            and permitted()):
+                        native_ci_attempted = True
+                        stage = 'Native CI report'
+                        native_ci_report = observe_report(repo, report.branch, report.commit_sha,
+                            turn=lambda prompt: background._turn('developer',background.developer,prompt,work_id=work_id),
+                            permitted=permitted)
+                        if not permitted():
+                            return
+                        LOG.info('GitHub-задача #%s · native CI report=%s (reported only)',work_id,
+                                 native_ci_report['status'] if native_ci_report else 'unavailable')
+                        if not self.work.checkpoint_result(work_id,current_evidence()):
+                            return
                 if (verified and report.status == 'ready' and self.workspace_root is not None
                         and wants_local(verification, ci)):
                     stage = 'local workspace preparation'
@@ -5529,6 +5552,7 @@ class AgentRelay:
             stage = 'final evidence'
             review_data = json.dumps({
                 'ci': ci, 'workspace': workspace, 'execution': execution,
+                'native_ci_report': native_ci_report,
                 'diagnostic': diagnostic, 'verification': verification, 'feedback': feedback,
                 **({'failure_evidence': failure_evidence} if failure_evidence is not None else {}),
                 'artifacts': artifacts,
@@ -5600,6 +5624,10 @@ class AgentRelay:
             if verified and any(a['required'] and a['status'] != 'available' for a in artifacts):
                 target_status = 'needs_review'
                 title = 'Коммит подтверждён; обязательные артефакты недоступны'
+            from native_ci_report import report_label as native_ci_label
+            native_label = native_ci_label(native_ci_report, report.repository, report.branch, report.commit_sha)
+            if native_label:
+                title += '; ' + native_label
             evidence = json.loads(review_data)
             evidence['coordinator_summary'] = message
             status = self.control.admit(generation, lambda: self.work.finalize(
