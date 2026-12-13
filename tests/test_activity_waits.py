@@ -183,6 +183,61 @@ class AssessmentWaitTests(unittest.TestCase):
         self.assertEqual(w.read(self.binding)['phase'], 'revoked')
 
 
+    def context(self):
+        from action_policy import request_digest
+        request = '/execute@RagnaBot start demo direct fix and verify'
+        return dict(conversation_id='developer-chat', request=request,
+                    request_sha256=request_digest(request), snapshot_sha256='e'*64,
+                    proposal_id='f'*64, message_id=17, update_id=7,
+                    github_login='kymuco')
+
+    def ready_context(self):
+        w = self.waits()
+        w.arm(self.binding, GEN, poll=self.poll(), context=self.context())
+        claim = w.reserve_poll(GEN, 1000, lambda _: True)
+        self.assertTrue(w.finish_poll(claim, observation(), 1001))
+        return w
+
+    def test_context_bound_assessment_is_once_only_across_reopen(self):
+        w = self.ready_context()
+        self.assertIsNone(w.claim(self.binding, GEN))
+        self.assertIsNone(w.reserve_assessment(GEN+1, lambda _: True))
+        self.assertIsNone(w.reserve_assessment(GEN, lambda _: False))
+        w = self.waits()
+        claim = w.reserve_assessment(GEN, lambda item: item['context']==self.context())
+        self.assertEqual(claim['context'],self.context())
+        self.assertEqual(claim['ci'],observation())
+        self.assertFalse(claim['execution_authorized'])
+        w = self.waits()
+        self.assertIsNone(w.reserve_assessment(GEN, lambda _: True))
+        self.assertEqual(w.assessment_result(self.binding)['phase'],'unknown')
+        report = dict(event_id=self.binding['event_id'],commit_sha=SHA,
+                      goal_state='satisfied',reason='Observed checks support the goal.',
+                      provenance='developer_reported_only')
+        self.assertTrue(w.finish_assessment(claim,report))
+        self.assertFalse(w.finish_assessment(claim,report))
+        self.assertEqual(w.assessment_result(self.binding)['report'],report)
+        self.assertFalse(w.assessment_result(self.binding)['semantic_certification'])
+
+    def test_automatic_context_accepts_only_reserved_poll_evidence(self):
+        w = self.waits()
+        self.assertTrue(w.arm(self.binding,GEN,poll=self.poll(),context=self.context()))
+        self.assertFalse(w.offer(self.binding,observation(),GEN))
+        self.assertIsNone(w.reserve_assessment(GEN,lambda _:True))
+
+    def test_context_digest_and_report_scope_rejected(self):
+        w = self.waits()
+        with self.assertRaises(ValueError):
+            w.arm(self.binding,GEN,poll=self.poll(),
+                  context=dict(self.context(),request_sha256='0'*64))
+        w = self.ready_context()
+        claim = w.reserve_assessment(GEN,lambda _:True)
+        report = dict(event_id=self.binding['event_id'],commit_sha='0'*40,
+                      goal_state='satisfied',reason='wrong SHA',provenance='developer_reported_only')
+        self.assertFalse(w.finish_assessment(claim,report))
+        self.assertEqual(w.assessment_result(self.binding)['phase'],'unknown')
+
+
 
 if __name__ == '__main__':
     unittest.main()
