@@ -238,6 +238,29 @@ class AssessmentWaitTests(unittest.TestCase):
         self.assertEqual(w.assessment_result(self.binding)['phase'],'unknown')
 
 
+    def test_isolated_wait_capacity_and_release(self):
+        w=self.waits()
+        self.assertTrue(w.arm(self.binding,GEN,poll=self.poll(),max_pending=4))
+        bindings=[self.binding]
+        for n in range(2,6):
+            work=copy.deepcopy(self.original)
+            work.update(id=n,branch='agentrelay/bot-5/'+format(n,'032x'))
+            work['result']['branch']=work['branch']
+            event=transition_event(BOT,work)
+            event['occurred_at']='2026-12-13T06:20:21+00:00'
+            self.journal.append([event])
+            with closing(sqlite3.connect(self.path)) as db:
+                bindings.append(bind_event(db,BOT,n,REPO,SHA))
+        for binding in bindings[1:4]:
+            self.assertTrue(w.arm(binding,GEN,poll=self.poll(),max_pending=4))
+        self.assertFalse(w.arm(bindings[4],GEN,poll=self.poll(),max_pending=4))
+        self.assertIsNone(w.read(bindings[4]))
+        self.assertTrue(w.offer(bindings[0],observation(),GEN))
+        self.assertTrue(w.arm(bindings[4],GEN,poll=self.poll(),max_pending=4))
+        with self.assertRaises(ValueError):
+            w.arm(bindings[4],GEN,poll=self.poll(),max_pending=100)
+
+
 
 if __name__ == '__main__':
     unittest.main()
