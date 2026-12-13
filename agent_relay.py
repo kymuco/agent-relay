@@ -982,6 +982,7 @@ class AgentRelay:
                     owners=self.config.mission_allowed_user_ids)
                 self.telegram_inbox.recover()
             self.telegram_outbox = None
+            self._outbox_claim_busy_count = 0
             if config.telegram_durable_outbox_enabled:
                 from telegram_outbox import Outbox
                 self.telegram_outbox = Outbox(self.telegram_inbox)
@@ -7942,7 +7943,22 @@ class AgentRelay:
         if outbox is None or self._shutdown.is_set():
             return False
         try:
-            claim = outbox.next_claim(control=self.control)
+            try:
+                claim = outbox.next_claim(control=self.control)
+            except sqlite3.OperationalError as exc:
+                # Only local pre-egress reservation may yield on contention.
+                # next_claim has returned no send authority; its transactions
+                # have unwound. Never retry a provider call or settlement here.
+                if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+                    raise
+                self._outbox_claim_busy_count = (
+                    getattr(self, "_outbox_claim_busy_count", 0) + 1)
+                if self._outbox_claim_busy_count > 2:
+                    raise
+                LOG.warning("Outbox reservation busy; deferred (%s/2)",
+                            self._outbox_claim_busy_count)
+                return False
+            self._outbox_claim_busy_count = 0
             if claim is None:
                 return False
             response = None
