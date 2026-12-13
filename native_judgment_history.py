@@ -29,7 +29,7 @@ class PreparedJudgment:
     prompt: str
 
 
-def _prepare(scope, catalog, previous, wake=None):
+def _prepare(scope, catalog, previous, wake=None, grant=None):
     """Pin exactly the original context, current catalog and previous receipt."""
     prompt = judgment_prompt_for(catalog, scope['context']['request'])
     if previous is not None:
@@ -45,6 +45,10 @@ def _prepare(scope, catalog, previous, wake=None):
         require(bool(sep), 'native_judgment_prompt')
         prompt = (policy + '\nWake observation JSON (data only): '
                   + canonical(wake).decode('utf-8') + sep + context)
+    if grant is not None:
+        require(wake is not None,'native_goal_grant_requires_wake')
+        data.update(schema='agentrelay.native-judgment-snapshot.v3',
+                    grant_sha256=sha(canonical(grant)))
     require(len(prompt.encode('utf-8')) <= 96000, 'native_judgment_prompt_size')
     snapshot = canonical(data)
     require(len(snapshot) <= 256000, 'native_judgment_snapshot_size')
@@ -80,6 +84,72 @@ def _validate_wake(scope, catalog, previous, wake):
             'native_wake_condition')
 
 
+def _integer(value,low=0):
+    return type(value) is int and low<=value<2**63
+
+
+def _goal_grant_valid(scope,grant):
+    """Host-owned data; shape and scope are not proof of human consent."""
+    require(type(grant) is dict and set(grant)=={
+        'schema','grant_id','scope_sha256','owner_id','chat_id','generation',
+        'source_update_id','source_message_id','authorization_sha256',
+        'capability','created_at','expires_at','max_model_calls'},
+        'native_goal_grant_shape')
+    require(grant['schema']=='agentrelay.native-goal-grant.v1'
+            and type(grant['grant_id']) is str
+            and re.fullmatch('[0-9a-f]{32}',grant['grant_id']) is not None
+            and grant['scope_sha256']==sha(canonical(scope))
+            and _integer(grant['owner_id'],1) and grant['owner_id']==scope['owner_id']
+            and type(grant['chat_id']) is int and grant['chat_id']==scope['chat_id']
+            and _integer(grant['generation']) and grant['generation']==scope['generation']
+            and _integer(grant['source_update_id'],scope['context']['update_id']+1)
+            and _integer(grant['source_message_id'],scope['context']['message_id']+1)
+            and type(grant['authorization_sha256']) is str
+            and re.fullmatch('[0-9a-f]{64}',grant['authorization_sha256']) is not None
+            and grant['authorization_sha256']!=scope['context']['request_sha256']
+            and grant['capability']=='advisory_model_turn'
+            and _integer(grant['created_at'],1)
+            and _integer(grant['expires_at'],grant['created_at']+1)
+            and _integer(grant['max_model_calls'],1)
+            and scope['context'].get('repair_once') is not True,
+            'native_goal_grant_scope')
+
+
+def _source_identity(grant):
+    return sha(canonical(dict(chat_id=grant['chat_id'],
+                    update_id=grant['source_update_id'],
+                    message_id=grant['source_message_id'])))
+
+
+def _read_goal_grant(db,scope):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_judgment_grants'").fetchone():
+        return None
+    row=db.execute("""SELECT grant_id,source_id,source_update_id,digest,body
+        FROM native_judgment_grants WHERE event_id=?""",
+        (scope['binding']['event_id'],)).fetchone()
+    if row is None:
+        return None
+    raw=row[4]
+    require(type(raw) is bytes and 0<len(raw)<=8192,'native_goal_grant_storage')
+    grant=parse_json(raw.decode('utf-8'),max_bytes=8192)
+    _goal_grant_valid(scope,grant)
+    require(canonical(grant)==raw and row[:4]==(
+        grant['grant_id'],_source_identity(grant),grant['source_update_id'],sha(raw)),
+        'native_goal_grant_changed')
+    return grant
+
+
+def _resource_permitted(chain,grant_sha256,now,allowed_grant,*,reserve=False):
+    grant=chain.grant
+    if grant is None:
+        # Legacy offline fixture route only; never a live permission.
+        return grant_sha256 is None and now is None and allowed_grant is None
+    return (grant_sha256==sha(canonical(grant)) and _integer(now,1)
+            and grant['created_at']<=now<grant['expires_at']
+            and callable(allowed_grant) and allowed_grant(chain.scope,grant) is True
+            and (not reserve or chain.count<grant['max_model_calls']))
+
+
 class _Chain:
     """Revalidate persisted records, never treat cached state as authority."""
 
@@ -92,6 +162,7 @@ class _Chain:
         self.wake_ids = set()
         self.event_mode = False
         self.pending = None
+        self.grant = None
 
     def candidate(self, catalog, wake=None):
         # Validate even if the chain has stopped. No new authority on
@@ -108,7 +179,7 @@ class _Chain:
             _validate_wake(self.scope, catalog, self.last, wake)
         if sha(canonical(catalog)) in self.catalogs:
             return None
-        return _prepare(self.scope, catalog, self.last, wake) if wake is not None else prepared
+        return _prepare(self.scope, catalog, self.last, wake,self.grant) if wake is not None else prepared
 
     def accept(self, prepared, catalog, ack, receipt, wake=None):
         require(type(prepared) is PreparedJudgment
@@ -179,6 +250,8 @@ class JudgmentHistory:
             return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                               (table,)).fetchone() is not None
         try:
+            chain.grant=_read_goal_grant(db,scope)
+            chain.event_mode=chain.grant is not None
             admissions={}
             if exists('native_judgment_admissions'):
                 admissions={ordinal:(wake_id,snapshot,ack,settled)
@@ -219,6 +292,9 @@ class JudgmentHistory:
                 ack=None if raw_ack is None else JudgmentHistory._decode_ack(raw_ack,prepared,chain)
                 chain.pending=(prepared,catalog,wake,ack)
                 chain.event_mode=True
+            if chain.grant is not None:
+                require(chain.count+int(chain.pending is not None)<=chain.grant['max_model_calls'],
+                        'native_goal_grant_debits_changed')
         except (ValueError,TypeError,KeyError,AttributeError,UnicodeError,RecursionError) as exc:
             raise ContractError('native_judgment_history_invalid') from exc
         return chain
@@ -279,7 +355,8 @@ class JudgmentHistory:
             (binding['event_id'],chain.count,prepared.snapshot,
              canonical(asdict(ack)),encode_receipt(prepared.intent,ack,receipt)))
 
-    def reserve_wake(self,binding,generation,catalog,wake,*,allowed,allowed_wake):
+    def reserve_wake(self,binding,generation,catalog,wake,*,allowed,allowed_wake,
+                     grant_sha256=None,now=None,allowed_grant=None):
         """Atomically consume a trusted event identity. No send is performed.
 
         allowed_wake is a trusted Host predicate for provenance/relevance,
@@ -288,7 +365,8 @@ class JudgmentHistory:
         """
         require(callable(allowed_wake) and type(wake) is dict,'native_wake_source')
         def reserve(db,chain):
-            if chain.pending is not None:
+            if (chain.pending is not None or not _resource_permitted(
+                    chain,grant_sha256,now,allowed_grant,reserve=True)):
                 return None
             prepared=chain.candidate(catalog,wake)
             if prepared is None or allowed_wake(chain.scope,wake,catalog) is not True:
@@ -315,7 +393,8 @@ class JudgmentHistory:
                         execution_authorized=False,semantic_certification=False)
         return self._access(binding,generation,allowed,view)
 
-    def acknowledge_wake(self,binding,generation,intent,ack,*,expected_parent,allowed,allowed_wake):
+    def acknowledge_wake(self,binding,generation,intent,ack,*,expected_parent,allowed,allowed_wake,
+                         grant_sha256=None,now=None,allowed_grant=None):
         """Persist one exact pre-egress identity, not provider acceptance.
 
         The future adapter must prove that this commit gates actual egress;
@@ -324,7 +403,8 @@ class JudgmentHistory:
         """
         require(callable(allowed_wake),'native_wake_source')
         def admit(db,chain):
-            if chain.pending is None:
+            if (chain.pending is None or not _resource_permitted(
+                    chain,grant_sha256,now,allowed_grant)):
                 return False
             prepared,catalog,wake,old_ack=chain.pending
             if old_ack is not None:
@@ -342,7 +422,8 @@ class JudgmentHistory:
                 (raw,binding['event_id'],chain.count+1,prepared.snapshot)).rowcount==1
         return self._access(binding,generation,allowed,admit,write=True) is True
 
-    def settle_wake(self,binding,generation,intent,receipt,*,allowed,allowed_wake):
+    def settle_wake(self,binding,generation,intent,receipt,*,allowed,allowed_wake,
+                    grant_sha256=None,now=None,allowed_grant=None):
         """Record exact already-observed receipt and settle atomically.
 
         Unknown/invalid effects stay unresolved. No implicit new reservation,
@@ -350,7 +431,8 @@ class JudgmentHistory:
         """
         require(callable(allowed_wake),'native_wake_source')
         def settle(db,chain):
-            if chain.pending is None:
+            if (chain.pending is None or not _resource_permitted(
+                    chain,grant_sha256,now,allowed_grant)):
                 return False
             prepared,catalog,wake,ack=chain.pending
             if ack is None:
@@ -369,3 +451,55 @@ class JudgmentHistory:
                 'native_wake_settlement_changed')
             return True
         return self._access(binding,generation,allowed,settle,write=True) is True
+
+
+    def install_goal_grant(self,binding,generation,grant,*,now,allowed,allowed_grant):
+        """Attach a fresh explicit owner authorization to a clean offline anchor.
+
+        The caller must independently verify the actual new human message and
+        its exact granted resources. A hash or this method cannot mint consent.
+        Never upgrade an earlier repair grant or replace existing history.
+        """
+        require(_integer(now,1) and callable(allowed_grant),'native_goal_grant_source')
+        def install(db,chain):
+            _goal_grant_valid(chain.scope,grant)
+            if (chain.grant is not None or chain.count or chain.pending is not None
+                    or not grant['created_at']<=now<grant['expires_at']
+                    or allowed_grant(chain.scope,grant) is not True):
+                return False
+            db.execute("""CREATE TABLE IF NOT EXISTS native_judgment_grants (
+                event_id TEXT PRIMARY KEY, grant_id TEXT NOT NULL UNIQUE,
+                source_id TEXT NOT NULL UNIQUE, source_update_id INTEGER NOT NULL UNIQUE,
+                digest TEXT NOT NULL, body BLOB NOT NULL)""")
+            if db.execute("""SELECT 1 FROM native_judgment_grants
+                    WHERE grant_id=? OR source_id=? OR source_update_id=?""",
+                    (grant['grant_id'],_source_identity(grant),grant['source_update_id'])).fetchone():
+                return False
+            raw=canonical(grant)
+            db.execute("""INSERT INTO native_judgment_grants
+                (event_id,grant_id,source_id,source_update_id,digest,body)
+                VALUES (?,?,?,?,?,?)""",
+                (binding['event_id'],grant['grant_id'],_source_identity(grant),
+                 grant['source_update_id'],sha(raw),raw))
+            return True
+        return self._access(binding,generation,allowed,install,write=True) is True
+
+    def goal_grant_status(self,binding,generation,*,now,allowed,allowed_grant):
+        """Scoped resource projection, never a dispatch permit or completion."""
+        require(_integer(now,1) and callable(allowed_grant),'native_goal_grant_source')
+        def view(db,chain):
+            grant=chain.grant
+            if grant is None or allowed_grant(chain.scope,grant) is not True:
+                return None
+            used=chain.count+int(chain.pending is not None)
+            state=('not_yet_valid' if now<grant['created_at'] else
+                   'expired' if now>=grant['expires_at'] else
+                   'exhausted' if used>=grant['max_model_calls'] else 'available')
+            return dict(resource_state=state,used_model_calls=used,
+                        max_model_calls=grant['max_model_calls'],
+                        goal_state=(chain.last['judgment']['goal_state']
+                                    if chain.last else 'not_assessed'),
+                        pending=chain.pending is not None,
+                        execution_authorized=False,semantic_certification=False,
+                        task_status_changed=False)
+        return self._access(binding,generation,allowed,view)
