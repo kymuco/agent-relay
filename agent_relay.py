@@ -187,6 +187,7 @@ class Config:
     native_ci_wait: bool = False
     native_goal_assess: bool = False
     native_activity_contexts: bool = False
+    native_successor: bool = False
     work_ci_wait_seconds: int = 60
     work_workspace_root: str = ''
     work_local_tests: str = ''
@@ -547,6 +548,7 @@ class Config:
             native_ci_wait=os.getenv('NATIVE_CI_WAIT_ACK', 'off').strip().lower() == 'on',
             native_goal_assess=os.getenv('NATIVE_GOAL_ASSESS_ACK', 'off').strip().lower() == 'on',
             native_activity_contexts=os.getenv('NATIVE_ACTIVITY_CONTEXTS_ACK', 'off').strip().lower() == 'on',
+            native_successor=os.getenv('NATIVE_SUCCESSOR_ACK', 'off').strip().lower() == 'on',
             work_ci_wait_seconds=work_ci_wait,
             work_workspace_root=os.getenv('WORK_WORKSPACE_ROOT', '').strip(),
             work_local_tests=os.getenv('WORK_LOCAL_TESTS', '').strip(),
@@ -964,6 +966,8 @@ class AgentRelay:
             if getattr(config,'native_activity_contexts',False) is True and not (
                     getattr(config,'native_goal_assess',False) is True and self._assessment_waits is not None):
                 raise ValueError('native_activity_contexts_requires_goal_assessment')
+            if getattr(config,'native_successor',False) is True and not getattr(config,'native_activity_contexts',False) is True:
+                raise ValueError('native_successor_requires_activity_contexts')
             self.telegram_inbox = None
             if config.telegram_durable_inbox_enabled:
                 from telegram_inbox import Inbox
@@ -8001,6 +8005,10 @@ class AgentRelay:
                         snapshot_sha256=snapshot_digest(snapshot),
                         proposal_id=admission.decision.proposal_id,message_id=src.message_id,
                         update_id=src.update_id,github_login=self.config.work_github_login)
+                    from native_successor import repair_task
+                    if (getattr(self.config,'native_successor',False) is True
+                            and repair_task(candidate['request'],project) is not None):
+                        candidate['repair_once']=True
                     if context_valid(candidate):
                         context=candidate
             capacity=4 if getattr(self.config,'native_activity_contexts',False) is True else 1
@@ -8152,12 +8160,79 @@ class AgentRelay:
             if not handed_off:
                 self._native_worker_lock.release()
 
+    def _native_successor_scope(self,claim):
+        from native_successor import eligible
+        from verification_routing import verification_record
+        if (getattr(self.config,'native_successor',False) is not True
+                or getattr(self.config,'native_activity_contexts',False) is not True
+                or not eligible(claim,claim['proposal'])
+                or not self._native_goal_assessment_scope(claim)):
+            return False
+        snapshot=self.work.feedback_snapshot(claim['binding']['work_id'])
+        result=snapshot['result']
+        plan=verification_record(result.get('verification'),claim['binding']['commit_sha'])
+        return bool(plan and plan['route']=='cloud' and plan['admission']=='admitted'
+                    and not result.get('artifacts') and claim['project'] in self.work_projects)
+
+    def _tick_native_successor(self):
+        """One explicitly preauthorized repair, never an automatic retry."""
+        waits=getattr(self,'_assessment_waits',None)
+        if (waits is None or getattr(self.config,'native_successor',False) is not True
+                or self.control.paused or self._shutdown.is_set()):
+            return
+        if not self._native_worker_lock.acquire(blocking=False):
+            return
+        handed_off=False
+        try:
+            generation=self.control.generation()
+            claim=self.control.admit(generation,lambda: waits.reserve_successor(
+                generation,self._native_successor_scope))
+            if claim is None:
+                return
+            from native_worker_route import standalone_workers
+            from native_successor import run_repair
+            workers=standalone_workers(self)
+            binding=claim['binding']
+            repo,branch=binding['repository'],binding['branch']
+            workdir=self.work_projects[claim['project']]
+            def live():
+                return (self._run_permitted(generation) and standalone_workers(self) is workers
+                        and self._native_successor_scope(claim))
+
+            def run():
+                try:
+                    result=run_repair(binding,check_head=lambda sha:verify_remote_branch(
+                        workdir,repo,branch,sha),
+                        identity=lambda sha:read_commit_identity(repo,sha,permitted=live),
+                        observe=lambda sha:observe_ci(repo,branch,sha,wait_seconds=0,permitted=live),
+                        send=lambda ci:workers.execute_saved_repair(self,claim,ci,live=live),
+                        permitted=live)
+                    if result is not None and live():
+                        saved=self.control.admit(generation,lambda: waits.finish_successor(claim,result)
+                            if self._native_successor_scope(claim) else False)
+                        if saved:
+                            LOG.info('Native successor · work #%s · %s',binding['work_id'],result['status'])
+                except Exception as exc:
+                    LOG.warning('Native successor unknown (%s); no replay',type(exc).__name__)
+                finally:
+                    self._native_worker_lock.release()
+
+            self._start_managed_thread(threading.Thread(target=run,daemon=True,
+                name='AgentRelayNativeSuccessor'))
+            handed_off=True
+        except (OSError,sqlite3.Error,ValueError,KeyError,TypeError,RuntimeError) as exc:
+            LOG.warning('Native successor deferred (%s)',type(exc).__name__)
+        finally:
+            if not handed_off:
+                self._native_worker_lock.release()
+
     def _scheduler_cycle(self) -> None:
         """Existing scheduler order; only the serial Host owner calls it."""
         self._observe_work_events()
         if getattr(self, '_assessment_waits', None) is not None:
             self._tick_native_ci_wait()
             self._tick_native_goal_assessment()
+            self._tick_native_successor()
         self._collect_mission_results()
         if self.missions is not None:
             try:

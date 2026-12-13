@@ -1799,6 +1799,44 @@ class TrustedNativeWorkers:
                 live=current,state=state)
             return parse_report(result.text,claim['binding'],propose=propose)
 
+    def execute_saved_repair(self,host,claim,fresh_ci,*,live):
+        """Use the admitted activity's existing chat for one bounded repair."""
+        from native_worker_route import standalone_workers
+        from native_successor import eligible,repair_task
+        from github_work import activity_lane,developer_prompt,parse_developer,github_account_instruction
+        binding=claim['binding']
+        context=claim['context']
+        lane=activity_lane(binding['branch'])
+        cid=context['conversation_id']
+        require(getattr(host.config,'native_successor',False) is True
+                and eligible(claim,claim['proposal'])
+                and self.registry.get(lane)==cid,'trusted_native_successor_scope')
+        self._ids.setdefault(lane,cid)
+        def current():
+            return (live() and standalone_workers(host) is self
+                    and self.ids[lane]==self.registry.get(lane)==cid)
+        def state(lane,**fields):
+            with self._state_lock:
+                self._states[lane]=dict(project=claim['project'],repository=binding['repository'],
+                    work_id=binding['work_id'],activity='bounded_repair',observed_at=int(time()),**fields)
+        task=repair_task(context['request'],claim['project'])
+        prompt=github_account_instruction(context['github_login'])+developer_prompt(
+            'Assess the fresh CI failure. Use the suggested next step only if it fits the original '
+            'owner task and actually repairs the failure. The owner granted ONE repair turn only. '
+            'Do not create another branch, modify tests or CI, declare artifacts, or continue beyond '
+            'one new source commit. If this is not appropriate, return unchanged or blocked.',
+            repo=binding['repository'],work_id=binding['work_id'],branch=binding['branch'],
+            previous_sha=binding['commit_sha'],authorized_task=task,human_request=context['request'],
+            feedback=dict(ci=fresh_ci,proposal_DATA_ONLY=claim['proposal']),
+            verification_capabilities=dict(cloud_ci=True,local_presets=[],artifact_sources=[]))
+        with self._chat_locks['developer']:
+            require(current(),'trusted_native_stale')
+            result=self._send_locked(lane,prompt,self.developer,
+                dict(model='gpt-6-2-thinking',reasoning_effort='high',conversation=cid),
+                live=current,state=state)
+            return parse_developer(result.text,expected_repo=binding['repository'],
+                expected_branch=binding['branch'],feedback_sha=binding['commit_sha'])
+
     def attend(self,host,event,generation,*,project,repo,claim,idle,proactive_offer=False):
         """Idle observation in the same Coordinator lane, never a work grant."""
         store=getattr(host,"natural_collaboration",None)

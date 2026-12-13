@@ -303,6 +303,59 @@ class AssessmentWaitTests(unittest.TestCase):
         self.assertEqual(journal.read_bytes(),before)
 
 
+    def successor_ready(self, *, grant=True, status='failed', state='not_satisfied'):
+        from action_policy import request_digest
+        context=self.context()
+        request='/execute@RagnaBot start demo direct [repair-once] fix and verify'
+        context.update(request=request,request_sha256=request_digest(request))
+        if grant:
+            context['repair_once']=True
+        w=self.waits()
+        w.arm(self.binding,GEN,poll=self.poll(),context=context)
+        poll=w.reserve_poll(GEN,1000,lambda _:True)
+        self.assertTrue(w.finish_poll(poll,observation(status),1001))
+        claim=w.reserve_assessment(GEN,lambda _:True)
+        report=dict(event_id=self.binding['event_id'],commit_sha=SHA,goal_state=state,
+                    reason='A criterion remains unmet.' if state!='satisfied' else 'Goal met.',
+                    provenance='developer_reported_only',
+                    next_step=dict(decision='continue',description='Fix boundary case.',
+                                   success_condition='Original tests pass.') if state!='satisfied'
+                    else dict(decision='finish',description='',success_condition=''))
+        self.assertTrue(w.finish_assessment(claim,report))
+        return w
+
+    def test_successor_requires_original_grant_and_failed_host_ci(self):
+        for grant,status,state in ((False,'failed','not_satisfied'),
+                                   (True,'passed','not_satisfied'),
+                                   (True,'failed','satisfied')):
+            with self.subTest(grant=grant,status=status,state=state):
+                w=self.successor_ready(grant=grant,status=status,state=state)
+                self.assertIsNone(w.reserve_successor(GEN,lambda _:True))
+                with closing(sqlite3.connect(self.path)) as db,db:
+                    for table in ('assessment_contexts','assessment_polls','assessment_waits'):
+                        db.execute('DELETE FROM '+table)
+
+    def test_successor_durable_reservation_never_replayed(self):
+        w=self.successor_ready()
+        self.assertIsNone(w.reserve_successor(GEN+1,lambda _:True))
+        self.assertIsNone(w.reserve_successor(GEN,lambda _:False))
+        claim=w.reserve_successor(GEN,lambda _:True)
+        self.assertEqual(claim['proposal']['next_step']['decision'],'continue')
+        self.assertEqual(claim['binding'],self.binding)
+        w=self.waits()
+        self.assertIsNone(w.reserve_successor(GEN,lambda _:True))
+        self.assertEqual(w.assessment_result(self.binding)['successor']['phase'],'unknown')
+        result=dict(status='verified_commit',commit_sha='d'*40,ci=observation(sha='d'*40))
+        self.assertFalse(w.finish_successor(claim,dict(result,commit_sha=SHA)))
+        self.assertTrue(w.finish_successor(claim,result))
+        self.assertFalse(w.finish_successor(claim,result))
+        projected=w.assessment_result(self.binding)
+        self.assertEqual(projected['successor']['result'],result)
+        self.assertFalse(projected['execution_authorized'])
+        self.assertFalse(projected['task_status_changed'])
+        self.assertIsNone(w.reserve_successor(GEN,lambda _:True))
+
+
 
 if __name__ == '__main__':
     unittest.main()

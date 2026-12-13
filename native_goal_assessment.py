@@ -15,7 +15,8 @@ def snapshot_digest(snapshot):
 
 
 def context_valid(context):
-    return (type(context) is dict and set(context)==_CONTEXT
+    return (type(context) is dict and (set(context)==_CONTEXT or
+                (set(context)==_CONTEXT|{'repair_once'} and context['repair_once'] is True))
             and identity(context['conversation_id'])
             and type(context['request']) is str and 0<len(context['request'])<=16000
             and all(type(context[k]) is str and re.fullmatch('[0-9a-f]{64}',context[k])
