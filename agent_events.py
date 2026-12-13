@@ -184,7 +184,7 @@ class AssessmentWaits:
         except (ValueError, TypeError, KeyError):
             return False
 
-    def arm(self, binding, generation):
+    def arm(self, binding, generation, *, poll=None):
         """Explicitly retain a waiting condition; duplicate registration is a no-op."""
         with self._transaction(binding, generation, write=True) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS assessment_waits (
@@ -197,6 +197,32 @@ class AssessmentWaits:
                 if existing['generation'] != generation:
                     raise ValueError('assessment_wait_generation_conflict')
                 return False
+            if poll is not None:
+                origin = json.loads(db.execute('SELECT body FROM events WHERE event_id=?',
+                                              (binding['event_id'],)).fetchone()[0])
+                if (type(poll) is not dict or set(poll) != {'project','owner_id','chat_id','next_at'}
+                        or poll['project'] != origin['payload']['project']
+                        or not isinstance(poll['project'], str)
+                        or not re.fullmatch(r'[a-z][a-z0-9_-]{1,31}', poll['project'])
+                        or type(poll['owner_id']) is not int or not 0 < poll['owner_id'] < 2**63
+                        or type(poll['chat_id']) is not int or not -2**63 < poll['chat_id'] < 0
+                        or not self._valid_time(poll['next_at'])):
+                    raise ValueError('assessment_poll_scope')
+                db.execute("""CREATE TABLE IF NOT EXISTS assessment_polls (
+                    event_id TEXT PRIMARY KEY, project TEXT NOT NULL,
+                    owner_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
+                    next_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                    settled INTEGER NOT NULL DEFAULT 0)""")
+                # One live automatic observation per profile; ordinary work
+                # remains available and additional results remain reviewable.
+                if db.execute("""SELECT 1 FROM assessment_polls p
+                    JOIN assessment_waits w USING(event_id)
+                    WHERE w.phase='waiting' AND w.generation=? AND p.attempts<8 LIMIT 1""",
+                              (generation,)).fetchone():
+                    return False
+                db.execute('INSERT INTO assessment_polls VALUES (?,?,?,?,?,0,0)',
+                           (binding['event_id'], poll['project'], poll['owner_id'],
+                            poll['chat_id'], poll['next_at']))
             db.execute('INSERT INTO assessment_waits VALUES (?, ?, ?, ?, NULL)',
                        (binding['event_id'], json.dumps(binding, sort_keys=True), generation, 'waiting'))
             return True
@@ -236,3 +262,86 @@ class AssessmentWaits:
     def read(self, binding):
         with self._transaction(binding) as db:
             return self._row(db, binding)
+
+
+    @staticmethod
+    def _valid_time(now):
+        return type(now) is int and 0 <= now <= 9999999999
+
+    def reserve_poll(self, generation, now, allowed):
+        """Reserve one bounded, read-only request before releasing the DB lock.
+
+        A crash consumes this attempt, not the entire wait. A later request
+        is a fresh observation, never replay of a model or repository write.
+        allowed is a local scope predicate, not a network or control callback.
+        """
+        from work_ci_reobservation import bind_event
+        if type(generation) is not int or not 0 <= generation < 2**63 or not self._valid_time(now):
+            raise ValueError('assessment_poll_identity')
+        with closing(self.journal._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            self.journal._check_identity(db)
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assessment_polls'").fetchone():
+                return None
+            row = db.execute("""SELECT w.binding,p.project,p.owner_id,p.chat_id,p.attempts
+                FROM assessment_polls p JOIN assessment_waits w USING(event_id)
+                WHERE w.phase='waiting' AND w.generation=? AND p.next_at<=? AND p.attempts<8
+                ORDER BY p.next_at,p.event_id LIMIT 1""", (generation, now)).fetchone()
+            if row is None:
+                return None
+            raw, project, owner, chat, attempts = row
+            binding = json.loads(raw)
+            expected = bind_event(db, self.journal.agent_id, binding['work_id'],
+                                  binding['repository'], binding['commit_sha'])
+            if raw != json.dumps(expected, sort_keys=True) or self._row(db,binding) is None:
+                raise ValueError('assessment_poll_binding')
+            origin = json.loads(db.execute('SELECT body FROM events WHERE event_id=?',
+                                          (binding['event_id'],)).fetchone()[0])
+            if project != origin['payload']['project']:
+                raise ValueError('assessment_poll_project')
+            reservation = dict(binding=binding, generation=generation, project=project,
+                               owner_id=owner, chat_id=chat, attempt=attempts+1)
+            if not allowed(reservation):
+                db.execute("UPDATE assessment_waits SET phase='revoked' WHERE event_id=?",
+                           (binding['event_id'],))
+                return None
+            db.execute('UPDATE assessment_polls SET attempts=?,next_at=? WHERE event_id=?',
+                       (attempts+1, min(now+60,9999999999), binding['event_id']))
+            return reservation
+
+    def finish_poll(self, reservation, ci, now):
+        """Latch a matching terminal observation, or defer the next read."""
+        from github_ci import ci_record
+        binding = reservation['binding']
+        generation = reservation['generation']
+        if not self._valid_time(now) or type(reservation.get('attempt')) is not int:
+            raise ValueError('assessment_poll_identity')
+        with self._transaction(binding,generation,write=True) as db:
+            row = self._row(db,binding)
+            if row is None or row['phase'] != 'waiting' or row['generation'] != generation:
+                return False
+            poll = db.execute('SELECT project,owner_id,chat_id,attempts,settled,next_at '
+                              'FROM assessment_polls WHERE event_id=?',
+                              (binding['event_id'],)).fetchone()
+            if poll is None:
+                return False
+            project,owner,chat,attempts,settled,next_at = poll
+            if (project,owner,chat,attempts) != (reservation['project'],reservation['owner_id'],
+                    reservation['chat_id'],reservation['attempt']) or settled >= attempts:
+                return False
+            if ci is None or ci_record(ci,binding['commit_sha']) != ci:
+                return False
+            if ci['status'] in ('passed','failed','incomplete'):
+                if not self._matches(db,binding,ci):
+                    return False
+                db.execute("UPDATE assessment_waits SET phase='ready',ci=? WHERE event_id=?",
+                           (json.dumps(ci,sort_keys=True),binding['event_id']))
+            delay = 300 if ci['status']=='unavailable' else 60
+            if ci.get('unavailable_reason')=='rate_limit_exhausted':
+                next_at = max(next_at, ci.get('retry_not_before') or now+3600)
+            elif ci['status']=='not_configured':
+                # No workflow is registered: do not poll forever.
+                attempts = 8
+            db.execute('UPDATE assessment_polls SET settled=?,attempts=?,next_at=? WHERE event_id=?',
+                       (attempts,attempts,min(max(next_at,now+delay),9999999999),binding['event_id']))
+            return True
