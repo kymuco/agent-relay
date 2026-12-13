@@ -105,12 +105,13 @@ class NativeDirectHostTests(TestCase):
         app._handle_explicit_action(8, msg, app.control.generation())
         app._run_github_work.assert_not_called()
 
-    def exercise_ci(self, status, *, enabled=True, malformed=False, stop=False, deferred=False):
+    def exercise_ci(self, status, *, enabled=True, malformed=False, stop=False, deferred=False, assess=False):
         import json
         from types import SimpleNamespace
 
         app = self.start(replace(self.cfg, native_ci_fallback=enabled,
-                                 native_ci_wait=deferred, work_ci_wait_seconds=0))
+                                 native_ci_wait=deferred, native_goal_assess=assess,
+                                 work_ci_wait_seconds=0))
         app._start_managed_thread = lambda thread: thread.run()
         workers = standalone_workers(app)
         calls = []
@@ -267,6 +268,92 @@ class NativeDirectHostTests(TestCase):
     def test_deferred_ci_requires_standalone_opt_in(self):
         with self.assertRaisesRegex(ValueError,'native_ci_wait_requires_standalone_workers'):
             self.start(replace(self.cfg,native_ci_wait=True),native=False)
+
+    def ready_assessment(self):
+        import time
+        from datetime import datetime, timezone, timedelta
+        from contextlib import closing
+        from work_ci_reobservation import bind_event
+
+        snap,calls,app=self.exercise_ci('pending',deferred=True,assess=True)
+        self.assertEqual(len(calls),1)
+        sha=snap['result']['commit_sha']
+        with closing(app.events._connect()) as db:
+            binding=bind_event(db,app.events.agent_id,1,'owner/sandbox',sha)
+        self.assertEqual(app._assessment_waits.assessment_result(binding)['phase'],'waiting')
+        self.assertTrue(app.shutdown())
+        app=self.start(replace(self.cfg,native_ci_wait=True,native_goal_assess=True,
+                               work_ci_wait_seconds=0))
+        app._start_managed_thread=lambda thread:thread.run()
+        terminal=dict(status='passed',commit_sha=sha,run_ids=[42],run_count=1,
+            observed_at=(datetime.now(timezone.utc)+timedelta(seconds=2)).isoformat(timespec='seconds'))
+        with patch('agent_relay.observe_ci',return_value=terminal) as observe, \
+             patch('agent_relay.time.time',return_value=time.time()+120):
+            app._tick_native_ci_wait()
+            observe.assert_called_once()
+        self.assertEqual(app._assessment_waits.assessment_result(binding)['phase'],'ready')
+        return app,binding,snap
+
+    def test_goal_assessment_resumes_same_chat_after_restart_once(self):
+        import json
+        from types import SimpleNamespace
+        app,binding,snap=self.ready_assessment()
+        workers=standalone_workers(app)
+        def answer(client,prompt,**kw):
+            self.assertIs(client,workers.developer)
+            self.assertEqual(kw['conversation'],'native-developer-test')
+            self.assertIn('fix the fixture',prompt)
+            self.assertIn('Do not call tools',prompt)
+            self.assertIn(binding['commit_sha'],prompt)
+            kw['on_dispatch_identity'](dict(conversation_id=kw['conversation'],
+                parent_message_id='assessment-parent',user_message_id='assessment-user',temporary=False))
+            cid=kw['conversation']
+            return SimpleNamespace(text=json.dumps(dict(event_id=binding['event_id'],
+                    commit_sha=binding['commit_sha'],goal_state='satisfied',reason='Observed CI supports the change.')),
+                submitted_user_message_id='assessment-user',
+                request=SimpleNamespace(conversation_id=cid,parent_message_id='assessment-parent',
+                    requested_model='gpt-6-2-thinking',sent_model='gpt-6-2-thinking',
+                    observed_model='gpt-6-2-thinking',requested_reasoning_effort='high',
+                    sent_reasoning_effort='extended',observed_reasoning_effort='extended',
+                    temporary=False,is_continuation=True,has_media=False,handoff_recovery_mode=None),
+                conversation=SimpleNamespace(conversation_id=cid,message_id='assessment-assistant',
+                                             finish_reason='stop'))
+        sends=[]
+        def observed(client,prompt,**kw):
+            sends.append(prompt)
+            return answer(client,prompt,**kw)
+        with patch.object(BrowserlessHTTPClient,'send',observed):
+            app._tick_native_goal_assessment()
+            app._tick_native_goal_assessment()
+        self.assertEqual(len(sends),1)
+        result=app._assessment_waits.assessment_result(binding)
+        self.assertEqual(result['phase'],'returned')
+        self.assertEqual(result['report']['goal_state'],'satisfied')
+        self.assertEqual(result['report']['provenance'],'developer_reported_only')
+        self.assertFalse(result['semantic_certification'])
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+        self.assertFalse(app._native_worker_lock.locked())
+
+    def test_goal_assessment_does_not_use_replaced_work_context(self):
+        app,binding,snap=self.ready_assessment()
+        self.assertIsNotNone(app.work.start('demo',task='different task',repository='owner/sandbox'))
+        with patch.object(BrowserlessHTTPClient,'send') as send:
+            app._tick_native_goal_assessment()
+            send.assert_not_called()
+        self.assertEqual(app._assessment_waits.assessment_result(binding)['phase'],'ready')
+
+    def test_goal_assessment_ambiguous_transport_is_not_replayed(self):
+        app,binding,snap=self.ready_assessment()
+        with patch.object(BrowserlessHTTPClient,'send',side_effect=OSError('ambiguous transport')) as send:
+            app._tick_native_goal_assessment()
+            app._tick_native_goal_assessment()
+            send.assert_called_once()
+        self.assertEqual(app._assessment_waits.assessment_result(binding)['phase'],'unknown')
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+
+    def test_goal_assessment_requires_wait_opt_in(self):
+        with self.assertRaisesRegex(ValueError,'native_goal_assess_requires_native_ci_wait'):
+            self.start(replace(self.cfg,native_goal_assess=True))
 
     def test_protected_history_and_mixed_runtime_still_block_startup(self):
         def gateway(host):
