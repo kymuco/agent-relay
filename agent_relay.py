@@ -8080,7 +8080,8 @@ class AgentRelay:
                     or command.arguments['project']!=claim['project']
                     or command.arguments['delegation']!='direct'):
                 return False
-            with closing(sqlite3.connect(self.action_claims.path,timeout=.1)) as db:
+            with closing(sqlite3.connect(Path(self.action_claims.path).resolve().as_uri()+'?mode=ro',
+                                         uri=True,timeout=.1)) as db:
                 row=db.execute("""SELECT update_id,proposal_id,generation FROM action_claims
                     WHERE bot_id=? AND chat_id=? AND message_id=?""",
                     (self.bot_id,claim['chat_id'],ctx['message_id'])).fetchone()
@@ -8099,8 +8100,11 @@ class AgentRelay:
         handed_off=False
         try:
             generation=self.control.generation()
+            work_id=self.work.admission_snapshot()['id']
+            if not work_id:
+                return
             claim=self.control.admit(generation,lambda: waits.reserve_assessment(
-                generation,self._native_goal_assessment_scope))
+                generation,self._native_goal_assessment_scope,work_id=work_id))
             if claim is None:
                 return
             from native_worker_route import standalone_workers
