@@ -8189,9 +8189,40 @@ class AgentRelay:
             if not work_id:
                 return
             selected=None if getattr(self.config,'native_activity_contexts',False) is True else work_id
+            from native_judgment_history import JudgmentHistory,native_task
+            if selected is None:
+                history=JudgmentHistory(waits,self.control)
+                activity=history.next_native(generation,allowed=self._native_goal_assessment_scope)
+                if activity is not None:
+                    binding,candidate=activity
+                    from native_worker_route import standalone_workers
+                    workers=standalone_workers(self)
+                    def live_native():
+                        return (self._run_permitted(generation)
+                                and standalone_workers(self) is workers
+                                and self._native_goal_assessment_scope(candidate['scope']))
+                    def run_native():
+                        try:
+                            if live_native() and workers.continue_native_activity(
+                                    self,history,binding,generation,candidate,live=live_native,
+                                    allowed=self._native_goal_assessment_scope):
+                                LOG.info('Native autonomous activity · work #%s · response retained',
+                                         binding['work_id'])
+                        except Exception as exc:
+                            LOG.warning('Native autonomous activity unknown (%s); no replay',
+                                        type(exc).__name__)
+                        finally:
+                            self._native_worker_lock.release()
+                    self._start_managed_thread(threading.Thread(target=run_native,daemon=True,
+                        name='AgentRelayNativeAutonomous'))
+                    handed_off=True
+                    return
+            def legacy_scope(claim):
+                return (native_task(claim['context']['request'],claim['project']) is None
+                        and self._native_goal_assessment_scope(claim))
             def reserve():
                 root=lambda: waits.reserve_assessment(
-                    generation,self._native_goal_assessment_scope,work_id=selected)
+                    generation,legacy_scope,work_id=selected)
                 child=lambda: waits.reserve_successor_assessment(generation,self._native_closure_scope)
                 if getattr(self.config,'native_successor',False) is not True:
                     return root()
