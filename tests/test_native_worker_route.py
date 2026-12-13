@@ -629,6 +629,64 @@ class NativeDirectHostTests(TestCase):
             self.assertTrue(app._handle_project_command(msg))
             self.api.call.assert_not_called()
 
+    def test_native_private_owner_must_match_original_admission(self):
+        from contextlib import closing
+        app,binding,snap,ci=self.saved_child_closure()
+        self.assertTrue(app.shutdown())
+        cfg=replace(self.cfg,native_ci_wait=True,native_goal_assess=True,
+                    native_activity_contexts=True,native_successor=True,
+                    allowed_user_ids=frozenset({10,11}),work_allowed_user_ids=frozenset({10,11}),
+                    mission_allowed_user_ids=frozenset({10,11}),work_ci_wait_seconds=0)
+        app=self.start(cfg)
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        # Simulate an inconsistent local receipt, not an external Telegram attack.
+        # Only the routing owner changes; original admission remains intact.
+        with closing(app.events._connect()) as db,db:
+            db.execute('UPDATE assessment_polls SET owner_id=? WHERE event_id=?',
+                       (11,binding['event_id']))
+        reply=self.native_private_read(app,self.native_private_message(owner=11))
+        self.assertNotIn('Ожидание проверки исправления',reply)
+        self.assertNotIn('Последний записанный CI',reply)
+        self.assertTrue('недоступно' in reply or 'Нет доступных записей' in reply)
+
+    def test_native_private_changed_generation_during_read_discards_snapshot(self):
+        import native_private_activity
+        app,binding,snap,ci=self.saved_child_closure()
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        read=native_private_activity._read
+        def stop_after_read(*args,**kwargs):
+            rows=read(*args,**kwargs)
+            self.assertTrue(app.control.stop())
+            return rows
+        with patch.object(native_private_activity,'_read',side_effect=stop_after_read):
+            reply=self.native_private_read(app)
+        self.assertIn('Состояние изменилось',reply)
+        self.assertNotIn('Ожидание проверки исправления',reply)
+
+    def test_native_private_exact_alias_and_changed_repository(self):
+        app,binding,snap,ci=self.saved_child_closure()
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        for alias in ('dem','other'):
+            reply=self.native_private_read(app,self.native_private_message('/activity '+alias))
+            self.assertIn('Нет доступных записей',reply)
+            self.assertNotIn('Ожидание проверки исправления',reply)
+        app.work_repos=dict(app.work_repos,demo='owner/changed')
+        reply=self.native_private_read(app)
+        self.assertIn('Нет доступных записей',reply)
+        self.assertNotIn('Последний записанный CI',reply)
+
+    def test_native_private_corrupt_child_ci_fails_closed(self):
+        from contextlib import closing
+        import json
+        app,binding,snap,ci=self.saved_child_closure()
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        with closing(app.events._connect()) as db,db:
+            db.execute('UPDATE native_successor_closures SET ci=? WHERE event_id=?',
+                       (json.dumps(dict(ci,commit_sha='f'*40)),binding['event_id']))
+        reply=self.native_private_read(app)
+        self.assertIn('Достоверное состояние недоступно',reply)
+        self.assertNotIn('Последний записанный CI',reply)
+
     def test_native_successor_requires_activity_context_opt_in(self):
         with self.assertRaisesRegex(ValueError,'native_successor_requires_activity_contexts'):
             self.start(replace(self.cfg,native_successor=True))
