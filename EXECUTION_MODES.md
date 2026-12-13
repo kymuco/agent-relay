@@ -250,6 +250,43 @@ untrusted and may contain sensitive material; no automatic Telegram
 publication is added. Actual successor admission and execution require
 a separate bounded lifecycle with current authority and effect checks.
 
+## NCD-03e.2: one preauthorized repair after deferred CI (candidate)
+
+Opt in with `NATIVE_SUCCESSOR_ACK=on` in an already enabled standalone
+isolated activity context profile. For a newly admitted direct task the
+owner may explicitly prepend `[repair-once] ` to the task in the targeted
+`/execute@BOT start PROJECT direct ...` command. This grants at most one
+additional repair turn after a deferred Host CI failure, within the original
+source-change intent. It is not a general continuous-work grant. The flag
+alone does not authorize a repair; previous waits are not upgraded.
+
+An unchanged retained snapshot, original owner claim, current generation,
+account, project, group, isolated branch and dedicated conversation must
+still match. The admitted original plan must be cloud-only, with no retained
+artifacts. A returned assessment must say not_satisfied and propose continue,
+and the reserved Host observation must have failed. Reserve the one-shot
+repair durably before network acquisition. Reobserve the original CI and
+verify the exact current branch head before sending. If unavailable or no
+longer failing, stop without dispatch. A consumed reservation cannot be
+replayed, even on crash or ambiguous transport.
+
+Use the original authenticated Developer conversation and existing repair
+prompt/parser. The proposal is data, not new authority; the original task is
+the scope ceiling. Instruct the model to make at most one source commit,
+preserve tests and CI, and return unchanged or blocked if inappropriate.
+Verify the returned branch head, sole parent and changed tree independently.
+Keep cloud verification and observe the new SHA once. Record the outcome
+separately from the historical work snapshot; a verified commit is not
+proof of semantic completion or an independently proven path-level scope.
+No automatic second repair, waiting on the successor, new branch, merge,
+rollback, historical status rewrite, or new scheduler. The Host does not
+technically sandbox the native GitHub connector; prompt constraints on
+changed files and other effects are not enforced ACLs.
+
+The existing local `--goal-result` projection includes the successor
+reservation/result, if any. A pending or unavailable successor CI remains
+unresolved, and an unknown outcome requires reconciliation, not replay.
+
 ## Shared activity lifecycle
 
 Both modes should share existing activity identity, goal/context, admission,
