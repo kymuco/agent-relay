@@ -103,6 +103,24 @@ permissions; this route is not a connector sandbox. Do not turn off the
 Gateway in a protected profile to use it. A new live test is required to
 establish actual developer connector availability and result acceptance.
 
+## NCD-01i: optional native CI report (candidate)
+
+For an already admitted standalone direct Native task, the optional
+`NATIVE_CI_FALLBACK_ACK=on` setting permits one additional read-only
+observation through the same Developer chat when the Host observes explicit
+GitHub API rate-limit exhaustion. It does not acquire credentials or remove
+`WORK_CI_TOKEN` from any profile. Successful Host CI and pending runs do not
+trigger this fallback. Other routes and protected profiles remain unchanged.
+
+The report is tied to the original repository, isolated branch and exact
+commit. The existing authenticated chat transport, account instruction and
+JSON envelope parser are reused. Native connector permissions are not
+technically limited by the read-only prompt. The returned result is stored as
+`native_ci_report` (Developer-reported only), never as independent Host CI.
+It cannot trigger repairs, semantic completion or new authority. The active
+task is not replayed on restart. No historical dispatch or durable scheduling
+is added here; recovery of a pending independent observation remains separate.
+
 ## Shared activity lifecycle
 
 Both modes should share existing activity identity, goal/context, admission,
