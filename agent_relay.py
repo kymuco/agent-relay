@@ -858,7 +858,9 @@ class AgentRelay:
     def __init__(self, config: Config, api: Any, client: Any,
                  coordinator_client: Any = None, developer_client: Any = None,
                  image_client: Any = None, mission_client: Any = None, collaboration_cwa_client: Any = None,
-                 intent_client: Any = None, *, gateway_factory=None):
+                 intent_client: Any = None, *, gateway_factory=None, native_worker_factory=None):
+        if gateway_factory is not None and native_worker_factory is not None:
+            raise ValueError('standalone_native_gateway_conflict')
         config = namespace_config(config)
         self.profile_lease = None
         # No opaque CWA client may be reachable in a Gateway profile.
@@ -932,6 +934,16 @@ class AgentRelay:
                     raise ValueError("invalid Gateway runtime")
                 self._gateway_runtime = runtime
             self._gateway_required_projects = configure_route(self)
+            self._standalone_native_workers = None
+            if native_worker_factory is not None:
+                from gateway_trusted_workers import TrustedNativeWorkers
+                from native_worker_route import standalone_workers
+                workers = native_worker_factory(self)
+                if type(workers) is not TrustedNativeWorkers:
+                    raise ValueError('standalone_native_worker_configuration')
+                self._standalone_native_workers = workers
+                if standalone_workers(self) is not workers:
+                    raise ValueError('standalone_native_route_denied')
             self.telegram_inbox = None
             if config.telegram_durable_inbox_enabled:
                 from telegram_inbox import Inbox
@@ -4566,6 +4578,14 @@ class AgentRelay:
                                 if native_factory else workers.authorize(self, observation, decision, source, message))
             if native_admission is None:
                 return 'Host: ручная Native-задача не допущена; защищённые проекты используют Gateway.'
+        elif vars(self).get('_standalone_native_workers') is not None:
+            from native_worker_route import standalone_workers
+            workers = standalone_workers(self)
+            if (workers is None or native_factory or not starting or decision.delegation != 'direct'):
+                return 'Host: самостоятельный Native-маршрут сейчас принимает только явные direct-задачи.'
+            native_admission = workers.authorize(self, observation, decision, source, message)
+            if native_admission is None:
+                return 'Host: самостоятельная Native-задача не допущена.'
         task = observation.arguments['task']
         branch = 'agentrelay/bot-' + str(self.bot_id) + '/' + uuid.uuid4().hex
         # Card lookup can wait for Telegram UI; never do it under the stop lock.
@@ -4724,9 +4744,14 @@ class AgentRelay:
             from gateway_isolation import isolated
             background=self._background
             if native_admission is not None:
-                from gateway_trusted_workers import TrustedNativeWorkers
-                workers=route.native_workers if type(route) is GatewayRuntime else None
-                if (not isolated(self) or gateway_required or use_gateway
+                from gateway_trusted_workers import TrustedNativeWorkers, NativeWork
+                from native_worker_route import standalone_workers
+                standalone = standalone_workers(self)
+                workers = standalone if standalone is not None else (
+                    route.native_workers if type(route) is GatewayRuntime else None)
+                standalone_ok = (standalone is not None and type(native_admission) is NativeWork
+                                 and not native_admission.factory and delegation == 'direct')
+                if ((not isolated(self) and not standalone_ok) or gateway_required or use_gateway
                         or mission_id is not None or fresh_branch or continuation_base
                         or predecessor is not None or native_task_no is not None
                         or type(workers) is not TrustedNativeWorkers):
@@ -4735,6 +4760,8 @@ class AgentRelay:
                     project=project,repo=repo,task=original_task,generation=generation,
                     branch=branch,delegation=delegation,human_request=human_request,
                     permitted=permitted)
+            elif vars(self).get('_standalone_native_workers') is not None:
+                raise ValueError('Standalone Native profile requires admitted direct work; legacy fallback denied')
             elif (gateway_required or isolated(self)) and not use_gateway:
                 raise ValueError('Gateway profile requires controlled route; legacy fallback denied')
             if use_gateway and (mission_id is None or delegation != 'direct' or not fresh_branch
@@ -8214,6 +8241,8 @@ def main() -> None:
         config = Config.from_env()
         from gateway_bootstrap import factory_from_env
         gateway_factory = factory_from_env(os.environ, config)
+        from native_worker_route import factory_from_env as native_worker_factory_from_env
+        native_worker_factory = native_worker_factory_from_env(os.environ, config)
         configure_logging(os.getenv('LOG_LEVEL', 'normal'),
                           profile_log_path(config.agent_profile, os.getenv('LOG_FILE', 'logs/agentrelay.log')), root=root)
         # The CWA Gateway also uses the portable Windows Node runtime.
@@ -8249,7 +8278,8 @@ def main() -> None:
                          developer_client=developer_client,
                          image_client=image_client, mission_client=mission_client,
                          collaboration_cwa_client=collaboration_cwa_client, intent_client=intent_client,
-                         gateway_factory=gateway_factory)
+                         gateway_factory=gateway_factory,
+                         **({'native_worker_factory': native_worker_factory} if native_worker_factory is not None else {}))
         app.serve()
     except KeyboardInterrupt:
         if app is None:
