@@ -1522,13 +1522,16 @@ class TrustedNativeWorkers:
                 return False
 
         def binding_live():
+            from native_worker_route import standalone_workers
+            standalone_ok = (not autonomous and not admission.factory and delegation == 'direct'
+                             and standalone_workers(host) is self)
             item=host.work.native_binding(work_id)
             return (host.work.active(work_id) and self.allowed(host,project,repo)
                     and contribution_live()
                     and owner_scope()
                     and item is not None and item.get("mission_id") is None
                     and item.get("proposal_id")==proposal_id
-                    and getattr(getattr(host,"_gateway_runtime",None),"native_workers",None) is self
+                    and (standalone_ok or getattr(getattr(host,"_gateway_runtime",None),"native_workers",None) is self)
                     and (item.get("project"),item.get("repository"),item.get("branch"),
                          item.get("delegation"),item.get("task")) ==
                         (project,repo,branch,delegation,task[:500]))
