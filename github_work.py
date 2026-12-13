@@ -50,7 +50,7 @@ class ChatRegistry:
     @classmethod
     def valid_lane(cls, lane):
         return isinstance(lane, str) and (lane in cls._LANES
-            or re.fullmatch(r"developer-0[1-8]", lane) is not None)
+            or re.fullmatch(r"developer-0[1-8]|activity-[0-9a-f]{32}", lane) is not None)
 
     def registered(self):
         with self._lock:
@@ -113,6 +113,31 @@ class ChatRegistry:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp, self.path)
+
+
+def activity_lane(branch):
+    """An isolated Host-issued branch names one never-recycled conversation."""
+    if type(branch) is not str or not re.fullmatch(
+            r'agentrelay/bot-[1-9][0-9]{0,19}/[0-9a-f]{32}',branch):
+        raise ValueError('invalid activity branch identity')
+    return 'activity-'+branch.rsplit('/',1)[1]
+
+
+class ActivityChatRegistry:
+    """Invocation-local view of exactly one durable Developer conversation."""
+    def __init__(self, registry, branch):
+        self.registry=registry
+        self.lane=activity_lane(branch)
+
+    def get(self,lane):
+        if lane!='developer':
+            raise ValueError('activity developer lane only')
+        return self.registry.get(self.lane)
+
+    def remember(self,lane,cid):
+        if lane!='developer':
+            raise ValueError('activity developer lane only')
+        self.registry.remember(self.lane,cid)
 
 
 def strict_object(text: str) -> dict[str, Any]:
