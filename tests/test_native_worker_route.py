@@ -105,13 +105,13 @@ class NativeDirectHostTests(TestCase):
         app._handle_explicit_action(8, msg, app.control.generation())
         app._run_github_work.assert_not_called()
 
-    def exercise_ci(self, status, *, enabled=True, malformed=False, stop=False, deferred=False, assess=False, repair=False):
+    def exercise_ci(self, status, *, enabled=True, malformed=False, stop=False, deferred=False, assess=False, repair=False, autonomous=False):
         import json
         from types import SimpleNamespace
 
         app = self.start(replace(self.cfg, native_ci_fallback=enabled,
                                  native_ci_wait=deferred, native_goal_assess=assess,
-                                 native_activity_contexts=repair,native_successor=repair,
+                                 native_activity_contexts=repair or autonomous,native_successor=repair,
                                  work_ci_wait_seconds=0))
         app._start_managed_thread = lambda thread: thread.run()
         workers = standalone_workers(app)
@@ -165,7 +165,7 @@ class NativeDirectHostTests(TestCase):
         msg = {'chat': {'id': -123, 'type': 'supergroup'}, 'message_id': 17,
                'from': {'id': 10, 'is_bot': False},
                'text': '/execute@RagnaBot start demo direct '+
-                       ('[repair-once] ' if repair else '')+'fix the fixture'}
+                       ('[native-autonomous] ' if autonomous else '[repair-once] ' if repair else '')+'fix the fixture'}
         with patch.object(BrowserlessHTTPClient, 'send', fake_send), \
              patch('agent_relay.verify_remote_branch', return_value=True), \
              patch('agent_relay.observe_ci', return_value=observation) as observe:
@@ -175,7 +175,7 @@ class NativeDirectHostTests(TestCase):
             observe.assert_called_once()
         self.assertEqual(app.work.feedback_snapshot(1)['id'], 1)
         from github_work import activity_lane
-        lane=activity_lane(app.work.feedback_snapshot(1)['branch']) if repair else 'developer'
+        lane=activity_lane(app.work.feedback_snapshot(1)['branch']) if repair or autonomous else 'developer'
         self.assertEqual(workers.registry.get(lane), 'native-developer-test')
         if deferred:
             return app.work.feedback_snapshot(1), calls, app
@@ -273,13 +273,13 @@ class NativeDirectHostTests(TestCase):
         with self.assertRaisesRegex(ValueError,'native_ci_wait_requires_standalone_workers'):
             self.start(replace(self.cfg,native_ci_wait=True),native=False)
 
-    def ready_assessment(self, *, repair=False):
+    def ready_assessment(self, *, repair=False, autonomous=False):
         import time
         from datetime import datetime, timezone, timedelta
         from contextlib import closing
         from work_ci_reobservation import bind_event
 
-        snap,calls,app=self.exercise_ci('pending',deferred=True,assess=True,repair=repair)
+        snap,calls,app=self.exercise_ci('pending',deferred=True,assess=True,repair=repair,autonomous=autonomous)
         self.assertEqual(len(calls),1)
         sha=snap['result']['commit_sha']
         with closing(app.events._connect()) as db:
@@ -287,7 +287,7 @@ class NativeDirectHostTests(TestCase):
         self.assertEqual(app._assessment_waits.assessment_result(binding)['phase'],'waiting')
         self.assertTrue(app.shutdown())
         app=self.start(replace(self.cfg,native_ci_wait=True,native_goal_assess=True,
-                               native_activity_contexts=repair,native_successor=repair,
+                               native_activity_contexts=repair or autonomous,native_successor=repair,
                                work_ci_wait_seconds=0))
         app._start_managed_thread=lambda thread:thread.run()
         terminal=dict(status='failed' if repair else 'passed',commit_sha=sha,run_ids=[42],run_count=1,
@@ -298,6 +298,114 @@ class NativeDirectHostTests(TestCase):
             observe.assert_called_once()
         self.assertEqual(app._assessment_waits.assessment_result(binding)['phase'],'ready')
         return app,binding,snap
+
+    def native_answer(self, app, binding, calls, decisions):
+        import json
+        from types import SimpleNamespace
+        def answer(client,prompt,**kw):
+            workers=standalone_workers(app)
+            self.assertIs(client,workers.developer)
+            self.assertIsNone(app._gateway_runtime)
+            self.assertEqual(kw['conversation'],'native-developer-test')
+            self.assertIn('Native autonomous activity',prompt)
+            self.assertIn('fix the fixture',prompt)
+            self.assertIn(binding['branch'],prompt)
+            self.assertIn('native tools',prompt)
+            self.assertNotIn('Do not call tools',prompt)
+            self.assertNotIn('ONE repair turn only',prompt)
+            self.assertTrue(kw['verify_final_text'])
+            n=len(calls)+1
+            parent='assistant' if n==1 else 'native-assistant-'+str(n-1)
+            uid='native-user-'+str(n)
+            kw['on_dispatch_identity'](dict(conversation_id=kw['conversation'],
+                parent_message_id=parent,user_message_id=uid,temporary=False))
+            calls.append(prompt)
+            decision=decisions[n-1]
+            if decision=='lost':
+                raise OSError('unknown after dispatch identity')
+            state='satisfied' if decision=='stop' else 'uncertain'
+            body=dict(schema='agentrelay.native-judgment.v2',goal_state=state,
+                decision=decision,reason='Observed useful evidence in the same conversation.',
+                description='' if decision=='stop' else 'Investigate remaining gap',
+                success_condition='' if decision=='stop' else 'Find relevant evidence',
+                evidence_refs=['conversation'],stop_reason='achieved' if decision=='stop' else '')
+            cid=kw['conversation']
+            return SimpleNamespace(text=json.dumps(body),submitted_user_message_id=uid,
+                request=SimpleNamespace(conversation_id=cid,parent_message_id=parent,
+                    requested_model='gpt-6-2-thinking',sent_model='gpt-6-2-thinking',
+                    observed_model='gpt-6-2-thinking',requested_reasoning_effort='high',
+                    sent_reasoning_effort='extended',observed_reasoning_effort='extended',
+                    temporary=False,is_continuation=True,has_media=False,handoff_recovery_mode=None),
+                conversation=SimpleNamespace(conversation_id=cid,message_id='native-assistant-'+str(n),
+                                             finish_reason='stop'))
+        return answer
+
+    def native_history(self,app,binding):
+        from native_judgment_history import JudgmentHistory
+        return JudgmentHistory(app._assessment_waits,app.control).read(
+            binding,app.control.generation(),allowed=app._native_goal_assessment_scope)
+
+    def test_native_autonomous_continues_with_green_ci_and_no_new_ci(self):
+        app,binding,snap=self.ready_assessment(autonomous=True)
+        calls=[]
+        with patch.object(BrowserlessHTTPClient,'send',
+                self.native_answer(app,binding,calls,['continue','continue','stop'])), \
+             patch('agent_relay.observe_ci') as observe:
+            for _ in range(5):
+                app._tick_native_goal_assessment()
+            observe.assert_not_called()
+        self.assertEqual(len(calls),3)
+        view=self.native_history(app,binding)
+        self.assertEqual(view['count'],3)
+        self.assertEqual(view['judgment']['decision'],'stop')
+        self.assertFalse(view['semantic_certification'])
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+        self.assertIsNone(app._assessment_waits.assessment_result(binding)['report'])
+        self.assertFalse(app._native_worker_lock.locked())
+
+    def test_native_autonomous_wait_does_not_spin_or_fallback(self):
+        app,binding,snap=self.ready_assessment(autonomous=True)
+        calls=[]
+        with patch.object(BrowserlessHTTPClient,'send',
+                self.native_answer(app,binding,calls,['wait'])):
+            for _ in range(3):
+                app._tick_native_goal_assessment()
+                app._tick_native_successor()
+        self.assertEqual(len(calls),1)
+        self.assertEqual(self.native_history(app,binding)['judgment']['decision'],'wait')
+
+    def test_native_autonomous_unknown_ack_not_replayed_after_restart(self):
+        app,binding,snap=self.ready_assessment(autonomous=True)
+        calls=[]
+        with patch.object(BrowserlessHTTPClient,'send',
+                self.native_answer(app,binding,calls,['lost'])):
+            app._tick_native_goal_assessment()
+            app._tick_native_goal_assessment()
+        self.assertEqual(len(calls),1)
+        self.assertTrue(app.shutdown())
+        app=self.start(replace(self.cfg,native_ci_wait=True,native_goal_assess=True,
+                               native_activity_contexts=True,work_ci_wait_seconds=0))
+        app._start_managed_thread=lambda thread:thread.run()
+        with patch.object(BrowserlessHTTPClient,'send') as send:
+            app._tick_native_goal_assessment()
+            send.assert_not_called()
+        from native_judgment_history import JudgmentHistory
+        pending=JudgmentHistory(app._assessment_waits,app.control).pending_wake(
+            binding,app.control.generation(),allowed=app._native_goal_assessment_scope)
+        self.assertEqual(pending['phase'],'acknowledged_unknown')
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+
+    def test_native_autonomous_stop_revokes_continuation(self):
+        app,binding,snap=self.ready_assessment(autonomous=True)
+        calls=[]
+        with patch.object(BrowserlessHTTPClient,'send',
+                self.native_answer(app,binding,calls,['continue'])):
+            app._tick_native_goal_assessment()
+        self.assertTrue(app.control.stop())
+        self.assertTrue(app.control.resume())
+        with patch.object(BrowserlessHTTPClient,'send') as send:
+            app._tick_native_goal_assessment()
+            send.assert_not_called()
 
     def test_goal_assessment_resumes_same_chat_after_restart_once(self):
         import json
