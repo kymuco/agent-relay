@@ -261,6 +261,48 @@ class AssessmentWaitTests(unittest.TestCase):
             w.arm(bindings[4],GEN,poll=self.poll(),max_pending=100)
 
 
+    def test_semantic_successor_local_cli_reads_without_network_or_journal_write(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from work_ci_reobservation import main
+        w=self.ready_context()
+        claim=w.reserve_assessment(GEN,lambda _:True)
+        report=dict(event_id=self.binding['event_id'],commit_sha=SHA,
+                    goal_state='not_satisfied',reason='Boundary criterion remains unmet.',
+                    provenance='developer_reported_only',
+                    next_step=dict(decision='continue',description='Inspect boundary case.',
+                                   success_condition='Determine cause of failure.'))
+        self.assertTrue(w.finish_assessment(claim,report))
+        root=Path(self.tmp.name).resolve()
+        profile=root/'native-test'
+        profile.mkdir()
+        # Copy a consistent SQLite snapshot; do not copy a live WAL file.
+        with closing(sqlite3.connect(self.path)) as src, \
+             closing(sqlite3.connect(profile/'work.json.events.sqlite3')) as dst:
+            src.backup(dst)
+        with closing(sqlite3.connect(root/'ownership.sqlite3')) as db,db:
+            db.execute('CREATE TABLE profiles(profile TEXT, bot_id INTEGER)')
+            db.execute('INSERT INTO profiles VALUES (?,?)',('native-test',5))
+        journal=profile/'work.json.events.sqlite3'
+        before=journal.read_bytes()
+        args=['tool','--profile','native-test','--work-id','1','--repository',REPO,
+              '--commit',SHA,'--goal-result']
+        out=io.StringIO()
+        with patch('agent_profile.profile_directory',return_value=profile), \
+             patch('sys.argv',args),patch('work_ci_reobservation.observe_ci') as observe, \
+             redirect_stdout(out):
+            self.assertEqual(main(),0)
+            observe.assert_not_called()
+        value=json.loads(out.getvalue())
+        self.assertEqual(value['phase'],'returned')
+        self.assertEqual(value['report'],report)
+        self.assertFalse(value['execution_authorized'])
+        self.assertFalse(value['task_status_changed'])
+        self.assertNotIn('conversation_id',value)
+        self.assertEqual(journal.read_bytes(),before)
+
+
 
 if __name__ == '__main__':
     unittest.main()
