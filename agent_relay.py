@@ -186,6 +186,7 @@ class Config:
     native_ci_fallback: bool = False
     native_ci_wait: bool = False
     native_goal_assess: bool = False
+    native_activity_contexts: bool = False
     work_ci_wait_seconds: int = 60
     work_workspace_root: str = ''
     work_local_tests: str = ''
@@ -545,6 +546,7 @@ class Config:
             native_ci_fallback=os.getenv('NATIVE_CI_FALLBACK_ACK', 'off').strip().lower() == 'on',
             native_ci_wait=os.getenv('NATIVE_CI_WAIT_ACK', 'off').strip().lower() == 'on',
             native_goal_assess=os.getenv('NATIVE_GOAL_ASSESS_ACK', 'off').strip().lower() == 'on',
+            native_activity_contexts=os.getenv('NATIVE_ACTIVITY_CONTEXTS_ACK', 'off').strip().lower() == 'on',
             work_ci_wait_seconds=work_ci_wait,
             work_workspace_root=os.getenv('WORK_WORKSPACE_ROOT', '').strip(),
             work_local_tests=os.getenv('WORK_LOCAL_TESTS', '').strip(),
@@ -959,6 +961,9 @@ class AgentRelay:
                 self._assessment_waits = AssessmentWaits(self.events)
             if getattr(config,'native_goal_assess',False) is True and self._assessment_waits is None:
                 raise ValueError('native_goal_assess_requires_native_ci_wait')
+            if getattr(config,'native_activity_contexts',False) is True and not (
+                    getattr(config,'native_goal_assess',False) is True and self._assessment_waits is not None):
+                raise ValueError('native_activity_contexts_requires_goal_assessment')
             self.telegram_inbox = None
             if config.telegram_durable_inbox_enabled:
                 from telegram_inbox import Inbox
@@ -7989,14 +7994,17 @@ class AgentRelay:
                 snapshot=self.work.feedback_snapshot(work_id)
                 if workers is not None and snapshot is not None and snapshot['pending_count']==0:
                     src=admission.source
-                    candidate=dict(conversation_id=workers.registry.get('developer'),
+                    from github_work import activity_lane
+                    lane=activity_lane(binding['branch']) if getattr(self.config,'native_activity_contexts',False) else 'developer'
+                    candidate=dict(conversation_id=workers.registry.get(lane),
                         request=admission.request,request_sha256=src.request_sha256,
                         snapshot_sha256=snapshot_digest(snapshot),
                         proposal_id=admission.decision.proposal_id,message_id=src.message_id,
                         update_id=src.update_id,github_login=self.config.work_github_login)
                     if context_valid(candidate):
                         context=candidate
-            armed = self.control.admit(generation,lambda: waits.arm(binding,generation,poll=poll,context=context)
+            capacity=4 if getattr(self.config,'native_activity_contexts',False) is True else 1
+            armed = self.control.admit(generation,lambda: waits.arm(binding,generation,poll=poll,context=context,max_pending=capacity)
                 if self._native_ci_poll_scope(dict(binding=binding,**poll)) else False)
             if armed:
                 LOG.info('Native CI wait armed · work #%s',work_id)
@@ -8065,10 +8073,13 @@ class AgentRelay:
             ctx=claim['context']
             binding=claim['binding']
             work_id=binding['work_id']
+            isolated=getattr(self.config,'native_activity_contexts',False) is True
+            from github_work import activity_lane
+            lane=activity_lane(binding['branch']) if isolated else 'developer'
             if (not context_valid(ctx) or ctx['github_login']!=self.config.work_github_login
-                    or workers.registry.get('developer')!=ctx['conversation_id']
-                    or workers.ids['developer']!=ctx['conversation_id']
-                    or self.work.admission_snapshot()['id']!=work_id):
+                    or workers.registry.get(lane)!=ctx['conversation_id']
+                    or (not isolated and (workers.ids['developer']!=ctx['conversation_id']
+                        or self.work.admission_snapshot()['id']!=work_id))):
                 return False
             snapshot=self.work.feedback_snapshot(work_id)
             if (snapshot is None or snapshot['status']!='needs_review'
@@ -8103,8 +8114,9 @@ class AgentRelay:
             work_id=self.work.admission_snapshot()['id']
             if not work_id:
                 return
+            selected=None if getattr(self.config,'native_activity_contexts',False) is True else work_id
             claim=self.control.admit(generation,lambda: waits.reserve_assessment(
-                generation,self._native_goal_assessment_scope,work_id=work_id))
+                generation,self._native_goal_assessment_scope,work_id=selected))
             if claim is None:
                 return
             from native_worker_route import standalone_workers
