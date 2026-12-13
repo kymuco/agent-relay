@@ -535,6 +535,100 @@ class NativeDirectHostTests(TestCase):
         self.assertEqual(app._assessment_waits.assessment_result(binding)
                          ['successor']['result']['ci'],ci)
 
+    def test_native_private_activity_opt_in_without_project_agency(self):
+        cfg=replace(self.cfg,native_ci_wait=True,native_goal_assess=True,
+                    native_activity_contexts=True,native_successor=True,
+                    project_private_activity_enabled=True)
+        try:
+            app=self.start(cfg)
+        except ValueError as exc:
+            self.fail('Native private read route unavailable: '+str(exc))
+        self.assertFalse(app.config.project_agency_enabled)
+        self.assertIsNotNone(standalone_workers(app))
+
+    def native_private_message(self,text='/activity demo',owner=10,chat=None,kind='private',**extra):
+        return dict(text=text,message_id=101,
+                    chat=dict(id=owner if chat is None else chat,type=kind),
+                    **{'from':dict(id=owner,is_bot=False)},**extra)
+
+    def native_private_read(self,app,message=None):
+        self.api.reset_mock()
+        with patch.object(BrowserlessHTTPClient,'send') as send, \
+             patch('agent_relay.observe_ci') as observe:
+            self.assertTrue(app._handle_project_command(message or self.native_private_message()))
+            send.assert_not_called()
+            observe.assert_not_called()
+        self.api.call.assert_called_once()
+        method,payload=self.api.call.call_args.args
+        self.assertEqual(method,'sendMessage')
+        self.assertEqual(payload['chat_id'],(message or self.native_private_message())['from']['id'])
+        self.assertTrue(payload['protect_content'])
+        self.assertTrue(payload['link_preview_options']['is_disabled'])
+        self.assertNotIn('parse_mode',payload)
+        return payload['text']
+
+    def test_native_private_pending_child_is_read_only_and_bounded(self):
+        from contextlib import closing
+        app,binding,snap,ci=self.saved_child_closure()
+        # Isolate the read contract from the startup validation contract.
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        with closing(app.events._connect()) as db:
+            before=tuple(db.iterdump())
+        reply=self.native_private_read(app)
+        self.assertIn('demo',reply)
+        self.assertIn('Ожидание проверки исправления',reply)
+        for secret in (binding['event_id'],binding['branch'],binding['commit_sha'],
+                       ci['commit_sha'],'native-developer-test','fix the fixture','CI failed.'):
+            self.assertNotIn(secret,reply)
+        with closing(app.events._connect()) as db:
+            self.assertEqual(tuple(db.iterdump()),before)
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+
+    def test_native_private_returned_assessment_is_not_acceptance(self):
+        app,binding,snap,ci=self.saved_child_closure('passed')
+        waits=app._assessment_waits
+        claim=waits.reserve_successor_assessment(app.control.generation(),lambda _:True)
+        report=dict(event_id=binding['event_id'],commit_sha=ci['commit_sha'],
+                    goal_state='satisfied',reason='PRIVATE_MODEL_REASON',
+                    provenance='developer_reported_only',
+                    next_step=dict(decision='finish',description='',success_condition=''))
+        self.assertTrue(waits.finish_successor_assessment(claim,report))
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        reply=self.native_private_read(app)
+        self.assertIn('Оценка модели: цель достигнута',reply)
+        self.assertIn('Результат не принят',reply)
+        self.assertIn('текущее состояние неизвестно',reply)
+        self.assertNotIn('PRIVATE_MODEL_REASON',reply)
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+
+    def test_native_private_stopped_history_never_claims_live_wait(self):
+        app,binding,snap,ci=self.saved_child_closure()
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        self.assertTrue(app.control.stop())
+        reply=self.native_private_read(app)
+        self.assertIn('Деятельность остановлена',reply)
+        self.assertNotIn('Ожидание проверки исправления',reply)
+        self.assertEqual(app.work.feedback_snapshot(1),snap)
+
+    def test_native_private_read_never_discloses_to_peer_or_group(self):
+        app,binding,snap,ci=self.saved_child_closure()
+        self.assertTrue(app.shutdown())
+        cfg=replace(self.cfg,native_ci_wait=True,native_goal_assess=True,
+                    native_activity_contexts=True,native_successor=True,
+                    allowed_user_ids=frozenset({10,11}),work_allowed_user_ids=frozenset({10,11}),
+                    mission_allowed_user_ids=frozenset({10,11}),work_ci_wait_seconds=0)
+        app=self.start(cfg)
+        app.config=replace(app.config,project_private_activity_enabled=True)
+        peer=self.native_private_read(app,self.native_private_message(owner=11))
+        self.assertIn('Нет доступных записей',peer)
+        self.assertNotIn('Ожидание проверки исправления',peer)
+        for msg in (self.native_private_message(chat=-123,kind='supergroup'),
+                    self.native_private_message(chat=11),
+                    self.native_private_message(forward_origin={'type':'user'})):
+            self.api.reset_mock()
+            self.assertTrue(app._handle_project_command(msg))
+            self.api.call.assert_not_called()
+
     def test_native_successor_requires_activity_context_opt_in(self):
         with self.assertRaisesRegex(ValueError,'native_successor_requires_activity_contexts'):
             self.start(replace(self.cfg,native_successor=True))
