@@ -440,6 +440,82 @@ class AssessmentWaitTests(unittest.TestCase):
         self.assertIsNone(w.reserve_successor(GEN,lambda _:True))
 
 
+    def other_wait_bindings(self, count):
+        bindings=[]
+        for n in range(2,2+count):
+            work=copy.deepcopy(self.original)
+            work.update(id=n,branch='agentrelay/bot-5/'+format(n,'032x'))
+            work['result']['branch']=work['branch']
+            event=transition_event(BOT,work)
+            event['occurred_at']='2026-12-13T06:20:21+00:00'
+            self.journal.append([event])
+            with closing(sqlite3.connect(self.path)) as db:
+                bindings.append(bind_event(db,BOT,n,REPO,SHA))
+        return bindings
+
+    def test_child_and_root_waits_share_capacity_and_release(self):
+        w,result=self.closure_ready()
+        bindings=self.other_wait_bindings(4)
+        for binding in bindings[:3]:
+            self.assertTrue(w.arm(binding,GEN,poll=self.poll(),max_pending=4))
+        self.assertFalse(w.arm(bindings[3],GEN,poll=self.poll(),max_pending=4))
+        self.assertIsNone(w.read(bindings[3]))
+        poll=w.reserve_successor_poll(GEN,1000,lambda _:True)
+        self.assertTrue(w.finish_successor_poll(poll,observation('passed',
+            sha=result['commit_sha'],stamp='2026-12-13T06:40:00+00:00'),1001))
+        self.assertTrue(w.arm(bindings[3],GEN,poll=self.poll(),max_pending=4))
+
+    def test_repair_not_reserved_while_all_four_observation_slots_occupied(self):
+        w=self.successor_ready()
+        bindings=self.other_wait_bindings(4)
+        for binding in bindings:
+            self.assertTrue(w.arm(binding,GEN,poll=self.poll(),max_pending=4))
+        self.assertIsNone(w.reserve_successor(GEN,lambda _:True))
+        self.assertNotIn('successor',w.assessment_result(self.binding))
+        self.assertTrue(w.offer(bindings[0],observation(),GEN))
+        self.assertIsNotNone(w.reserve_successor(GEN,lambda _:True))
+
+    def test_child_poll_rate_limit_and_stale_reservation(self):
+        w,result=self.closure_ready()
+        sha=result['commit_sha']
+        first=w.reserve_successor_poll(GEN,1000,lambda _:True)
+        limited=dict(observation('unavailable',sha=sha,
+            stamp='2026-12-13T06:40:00+00:00'),
+            unavailable_reason='rate_limit_exhausted',retry_not_before=5000)
+        self.assertTrue(w.finish_successor_poll(first,limited,1001))
+        w=self.waits()
+        self.assertIsNone(w.reserve_successor_poll(GEN,4999,lambda _:True))
+        second=w.reserve_successor_poll(GEN,5000,lambda _:True)
+        self.assertEqual(second['attempt'],2)
+        terminal=observation('passed',sha=sha,stamp='2026-12-13T06:41:00+00:00')
+        self.assertFalse(w.finish_successor_poll(first,terminal,5001))
+        self.assertFalse(w.finish_successor_poll(second,observation('passed',
+            sha=sha,stamp='2026-12-13T06:39:30+00:00'),5001))
+        self.assertTrue(w.finish_successor_poll(second,terminal,5001))
+        self.assertEqual(w.assessment_result(self.binding)['successor']['closure']['ci'],terminal)
+
+    def test_child_poll_budget_survives_restarts_without_repeating_attempt(self):
+        w,result=self.closure_ready()
+        for n in range(8):
+            w=self.waits()
+            poll=w.reserve_successor_poll(GEN,1000+60*n,lambda _:True)
+            self.assertIsNotNone(poll)
+            self.assertEqual(poll['attempt'],n+1)
+        self.assertIsNone(w.reserve_successor_poll(GEN,99999,lambda _:True))
+        self.assertIsNone(w.reserve_successor_assessment(GEN,lambda _:True))
+        closure=w.assessment_result(self.binding)['successor']['closure']
+        self.assertEqual(closure['attempts'],8)
+        self.assertEqual(closure['phase'],'exhausted')
+
+    def test_child_not_configured_does_not_poll_or_assess(self):
+        w,result=self.closure_ready('not_configured')
+        self.assertIsNone(w.reserve_successor_poll(GEN,1000,lambda _:True))
+        self.assertIsNone(w.reserve_successor_assessment(GEN,lambda _:True))
+        closure=w.assessment_result(self.binding)['successor']['closure']
+        self.assertEqual(closure['phase'],'exhausted')
+        self.assertEqual(closure['ci'],result['ci'])
+
+
 
 if __name__ == '__main__':
     unittest.main()
