@@ -56,3 +56,54 @@ def result_record(value,binding):
     else:
         return None
     return dict(value)
+
+
+def run_repair(binding,*,check_head,identity,observe,send,permitted):
+    """One effectful turn after a fresh failure and exact head check.
+
+    Inputs are Host acquisition callbacks, not model evidence. No retry,
+    rollback, merge, or assertion that provider permissions are sandboxed.
+    """
+    from github_ci import ci_record
+    base=binding['commit_sha']
+    def result(status,sha='',ci=None):
+        return dict(status=status,commit_sha=sha,ci=ci)
+    if not permitted():
+        return result('not_dispatched')
+    old=identity(base)
+    if (not old or old.get('sha')!=base
+            or not re.fullmatch('[0-9a-f]{40}',old.get('tree',''))
+            or not permitted()):
+        return result('not_dispatched')
+    fresh=observe(base)
+    if (fresh is None or ci_record(fresh,base)!=fresh or fresh['status']!='failed'
+            or not permitted() or not check_head(base) or not permitted()):
+        return result('not_dispatched')
+    report=send(fresh)
+    if not permitted():
+        return None
+    if report is None or report.repository!=binding['repository']:
+        return result('unverified')
+    if report.status in ('blocked','unchanged'):
+        return (result('no_change',base) if check_head(base) and permitted()
+                else result('unverified'))
+    sha=report.commit_sha
+    if (report.status!='ready' or report.branch!=binding['branch']
+            or not isinstance(sha,str) or not re.fullmatch('[0-9a-f]{40}',sha)
+            or sha==base):
+        return result('unverified')
+    if (not report.verification or report.verification.get('route')!='cloud'
+            or report.artifacts):
+        return result('unverified',sha)
+    child=identity(sha)
+    if (not permitted() or not child or child.get('sha')!=sha
+            or child.get('parents')!=[base]
+            or not re.fullmatch('[0-9a-f]{40}',child.get('tree',''))
+            or child['tree']==old['tree'] or not check_head(sha) or not permitted()):
+        return result('unverified',sha)
+    ci=observe(sha)
+    if not permitted():
+        return None
+    if ci is not None and ci_record(ci,sha)!=ci:
+        ci=None
+    return result('verified_commit',sha,ci)
