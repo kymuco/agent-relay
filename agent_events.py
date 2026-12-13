@@ -9,7 +9,7 @@ import json
 import re
 import sqlite3
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -113,3 +113,126 @@ class EventJournal:
             rows = db.execute("SELECT seq, body FROM events WHERE seq>? ORDER BY seq LIMIT ?",
                               (after, limit)).fetchall()
         return [{"seq": seq, **json.loads(body)} for seq, body in rows]
+
+
+class AssessmentWaits:
+    """One durable assessment wake-up per eligible historical Host event.
+
+    Reuse the event journal and its transaction/identity boundary. The first
+    condition is terminal CI for a verified isolated commit. Callers must
+    supply the current control generation and observations from their own
+    authorized acquisition route. Neither these inputs nor a claim grant
+    execution. No scheduler, model dispatch, or historical settlement here.
+    """
+
+    def __init__(self, journal: EventJournal):
+        if type(journal) is not EventJournal:
+            raise ValueError('assessment_journal_required')
+        self.journal = journal
+
+    @contextmanager
+    def _transaction(self, binding, generation=None, *, write=False):
+        from work_ci_reobservation import bind_event
+        if (type(binding) is not dict or binding.get('agent_id') != self.journal.agent_id
+                or (write and (type(generation) is not int or not 0 <= generation < 2**63))):
+            raise ValueError('assessment_wait_identity')
+        with closing(self.journal._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            self.journal._check_identity(db)
+            expected = bind_event(db, self.journal.agent_id, binding.get('work_id'),
+                                  binding.get('repository'), binding.get('commit_sha'))
+            if json.dumps(binding, sort_keys=True) != json.dumps(expected, sort_keys=True):
+                raise ValueError('assessment_wait_binding')
+            yield db
+
+    @staticmethod
+    def _row(db, binding):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assessment_waits'").fetchone():
+            return None
+        row = db.execute('SELECT binding, generation, phase, ci FROM assessment_waits WHERE event_id=?',
+                         (binding['event_id'],)).fetchone()
+        if row is None:
+            return None
+        raw, generation, phase, raw_ci = row
+        if raw != json.dumps(binding, sort_keys=True):
+            raise ValueError('assessment_wait_binding')
+        ci = json.loads(raw_ci) if raw_ci is not None else None
+        if ((phase == 'waiting' and ci is not None)
+                or (phase in ('ready', 'claimed') and ci is None)):
+            raise ValueError('assessment_wait_corrupt')
+        if ci is not None and not AssessmentWaits._matches(db, binding, ci):
+            raise ValueError('assessment_wait_corrupt')
+        return dict(schema='work.assessment-wait.v1', binding=dict(binding),
+                    generation=generation, phase=phase, ci=ci,
+                    condition='terminal_ci', observation_provenance='caller_supplied_not_reauthenticated',
+                    goal_state='not_assessed', execution_authorized=False,
+                    task_status_changed=False, semantic_certification=False)
+
+    @staticmethod
+    def _matches(db, binding, ci):
+        from github_ci import ci_record
+        if (type(ci) is not dict or ci.get('status') not in ('passed', 'failed', 'incomplete')
+                or ci_record(ci, binding['commit_sha']) != ci):
+            return False
+        raw = db.execute('SELECT body FROM events WHERE event_id=?',
+                         (binding['event_id'],)).fetchone()[0]
+        try:
+            origin = datetime.fromisoformat(json.loads(raw)['occurred_at'])
+            observed = datetime.fromisoformat(ci['observed_at'])
+            return (origin.utcoffset() is not None and observed.utcoffset() is not None
+                    and observed >= origin)
+        except (ValueError, TypeError, KeyError):
+            return False
+
+    def arm(self, binding, generation):
+        """Explicitly retain a waiting condition; duplicate registration is a no-op."""
+        with self._transaction(binding, generation, write=True) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS assessment_waits (
+                event_id TEXT PRIMARY KEY, binding TEXT NOT NULL,
+                generation INTEGER NOT NULL CHECK(generation >= 0),
+                phase TEXT NOT NULL CHECK(phase IN ('waiting','ready','claimed','revoked')),
+                ci TEXT)""")
+            existing = self._row(db, binding)
+            if existing is not None:
+                if existing['generation'] != generation:
+                    raise ValueError('assessment_wait_generation_conflict')
+                return False
+            db.execute('INSERT INTO assessment_waits VALUES (?, ?, ?, ?, NULL)',
+                       (binding['event_id'], json.dumps(binding, sort_keys=True), generation, 'waiting'))
+            return True
+
+    def offer(self, binding, ci, generation):
+        """Latch the first matching terminal observation; pending is not a wake-up."""
+        with self._transaction(binding, generation, write=True) as db:
+            row = self._row(db, binding)
+            if (row is None or row['phase'] != 'waiting' or row['generation'] != generation
+                    or not self._matches(db, binding, ci)):
+                return False
+            db.execute("UPDATE assessment_waits SET phase='ready', ci=? WHERE event_id=?",
+                       (json.dumps(ci, sort_keys=True), binding['event_id']))
+            return True
+
+    def claim(self, binding, generation):
+        """Consume a ready assessment once, durably, before returning its data."""
+        with self._transaction(binding, generation, write=True) as db:
+            row = self._row(db, binding)
+            if row is None or row['phase'] != 'ready' or row['generation'] != generation:
+                return None
+            db.execute("UPDATE assessment_waits SET phase='claimed' WHERE event_id=?",
+                       (binding['event_id'],))
+            return dict(row, phase='claimed')
+
+    def revoke(self, binding, generation):
+        """Cancel a not-yet-consumed wait; cannot undo a claim already returned."""
+        with self._transaction(binding, generation, write=True) as db:
+            row = self._row(db, binding)
+            if (row is None or row['phase'] not in ('waiting', 'ready')
+                    or generation < row['generation']):
+                return False
+            db.execute("UPDATE assessment_waits SET phase='revoked' WHERE event_id=?",
+                       (binding['event_id'],))
+            return True
+
+    def read(self, binding):
+        with self._transaction(binding) as db:
+            return self._row(db, binding)
