@@ -147,6 +147,40 @@ class ProfilesTests(unittest.TestCase):
         restored, *_ = self.app(self.config())
         self.assertEqual(restored._background.registry.get("coordinator"), "coord-r")
 
+    def test_activity_chats_keep_exclusive_ownership_after_registry_recovery(self):
+        from github_work import ActivityChatRegistry
+        r,*_=self.app(self.config())
+        y,*_=self.app(self.config("yuki","Yuki","main-y"),6,"YukiBot")
+        first="agentrelay/bot-5/"+"a"*32
+        second="agentrelay/bot-5/"+"b"*32
+        other="agentrelay/bot-6/"+"c"*32
+        one=ActivityChatRegistry(r._background.registry,first)
+        two=ActivityChatRegistry(r._background.registry,second)
+        peer=ActivityChatRegistry(y._background.registry,other)
+        one.remember("developer","activity-r-one")
+        self.assertIsNone(two.get("developer"))
+        with self.assertRaises(ValueError):
+            two.remember("developer","activity-r-one")
+        with self.assertRaises(ValueError):
+            peer.remember("developer","activity-r-one")
+        with self.assertRaises(ValueError):
+            peer.remember("developer","main-r")
+        with self.assertRaises(ValueError):
+            one.remember("developer","replacement")
+        with self.assertRaises(ValueError):
+            one.get("coordinator")
+        with self.assertRaises(ValueError):
+            ActivityChatRegistry(r._background.registry,"main")
+        two.remember("developer","activity-r-two")
+        self.assertIsNone(r._background.registry.get("developer"))
+        self.assertTrue(r.shutdown())
+        Path(r.config.work_chat_state_file).unlink()
+        restored,*_=self.app(self.config())
+        self.assertEqual(ActivityChatRegistry(restored._background.registry,first).get("developer"),
+                         "activity-r-one")
+        self.assertEqual(ActivityChatRegistry(restored._background.registry,second).get("developer"),
+                         "activity-r-two")
+
     def test_cwa_wrong_main_identity_is_rejected(self):
         app, _, main, _, _ = self.app(self.config())
         main.send.return_value.conversation.conversation_id = "some-other-chat"

@@ -188,6 +188,39 @@ an automatic retry. The local assessment projection records returned
 or unknown; the fixed outcome is logged. No automatic repair, Telegram
 delivery of private assessment text, or new activity dispatch is added.
 
+## NCD-03d: isolated Native activity conversations (candidate)
+
+With `NATIVE_ACTIVITY_CONTEXTS_ACK=on`, in addition to
+`NATIVE_CI_WAIT_ACK=on` and `NATIVE_GOAL_ASSESS_ACK=on`, newly admitted
+standalone direct tasks use an activity-specific Developer conversation.
+Its immutable lane name is derived from the Host-issued isolated branch
+UUID, not a reusable worker slot or user-provided conversation ID.
+The existing ChatRegistry and ProfileOwnership enforce unique conversation
+ownership across lanes and named profiles. The same authenticated client
+and verified response transport are reused, with one model turn at a
+time under the existing Native worker lock. No new account, bot or
+model service is required.
+
+At most four outstanding automatic CI waits with remaining poll budget
+may be armed in this mode, instead of one. Poll requests remain serialized
+and each wait retains its existing eight-attempt budget. When terminal
+evidence arrives, the scheduler can assess a retained earlier activity
+even after newer work, but only using its own saved conversation, original
+action claim, exact immutable result snapshot, active generation and
+current owner/project/group scope. The legacy shared Developer route
+retains the latest-work constraint. Enabling the mode does not upgrade
+older shared-chat waits or create a new authority grant. Disabling it
+does not silently route activity assessment into the shared conversation.
+
+This is logical separation of conversations and outstanding activity,
+not concurrent model execution, isolation of provider-level memory or
+connector permissions. Provider conversation edits outside Host remain
+unverified. Uncertain dispatch is not replayed. Retained work history
+limits assessment eligibility; evicted work stays historical and cannot
+wake a model. Conversation ownership is never recycled or automatically
+deleted by this slice. No automatic repair, cross-agent event delivery,
+shared memory implementation, new scheduler or user-facing activity list.
+
 ## Shared activity lifecycle
 
 Both modes should share existing activity identity, goal/context, admission,

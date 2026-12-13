@@ -355,6 +355,106 @@ class NativeDirectHostTests(TestCase):
         with self.assertRaisesRegex(ValueError,'native_goal_assess_requires_native_ci_wait'):
             self.start(replace(self.cfg,native_goal_assess=True))
 
+    def test_two_isolated_activities_resume_their_own_chats_after_restart(self):
+        import json
+        import time
+        from datetime import datetime, timezone, timedelta
+        from contextlib import closing
+        from types import SimpleNamespace
+        from work_ci_reobservation import bind_event
+
+        cfg=replace(self.cfg,native_ci_wait=True,native_goal_assess=True,
+                    native_activity_contexts=True,work_ci_wait_seconds=0)
+        app=self.start(cfg)
+        app._start_managed_thread=lambda thread:thread.run()
+        calls=[]
+        bindings={}
+        snapshots={}
+        def stamp():
+            return (datetime.now(timezone.utc)+timedelta(seconds=2)).isoformat(timespec='seconds')
+        def answer(client,prompt,**kw):
+            self.assertIs(client,standalone_workers(app).developer)
+            cid=kw['conversation']
+            assessment='assessment of existing result only' in prompt
+            if assessment:
+                self.assertIn(cid,('activity-chat-1','activity-chat-2'))
+                work_id=int(cid[-1])
+                binding=bindings[work_id]
+                self.assertIn(binding['branch'],prompt)
+                self.assertIn(binding['commit_sha'],prompt)
+                self.assertIn('fixture goal '+str(work_id),prompt)
+                self.assertIn('Do not call tools',prompt)
+                body=dict(event_id=binding['event_id'],commit_sha=binding['commit_sha'],
+                          goal_state='satisfied',reason='Observed checks support the goal.')
+                returned=cid
+            else:
+                work_id=app.work.admission_snapshot()['id']
+                self.assertIsNone(cid)
+                returned='activity-chat-'+str(work_id)
+                self.assertIn('fixture goal '+str(work_id),prompt)
+                body=dict(repository='owner/sandbox',branch=app.work.record['branch'],
+                          commit_sha=('a' if work_id==1 else 'b')*40,
+                          status='ready',summary='fixture changed',
+                          verification=dict(route='cloud',reason='CI required'))
+            calls.append((work_id,cid,returned,assessment))
+            kw['on_dispatch_identity'](dict(conversation_id=cid,
+                parent_message_id='parent',user_message_id='user',temporary=False))
+            return SimpleNamespace(text=json.dumps(body),submitted_user_message_id='user',
+                request=SimpleNamespace(conversation_id=cid,parent_message_id='parent',
+                    requested_model='gpt-6-2-thinking',sent_model='gpt-6-2-thinking',
+                    observed_model='gpt-6-2-thinking',requested_reasoning_effort='high',
+                    sent_reasoning_effort='extended',observed_reasoning_effort='extended',
+                    temporary=False,is_continuation=cid is not None,has_media=False,
+                    handoff_recovery_mode=None),
+                conversation=SimpleNamespace(conversation_id=returned,message_id='assistant',
+                                             finish_reason='stop'))
+
+        def pending(repo,branch,sha,**kw):
+            return dict(status='pending',commit_sha=sha,run_ids=[42],
+                        run_count=1,observed_at=stamp())
+        with patch.object(BrowserlessHTTPClient,'send',answer), \
+             patch('agent_relay.verify_remote_branch',return_value=True), \
+             patch('agent_relay.observe_ci',side_effect=pending):
+            for n in (1,2):
+                msg={'chat':{'id':-123,'type':'supergroup'},'message_id':17+n,
+                     'from':{'id':10,'is_bot':False},
+                     'text':'/execute@RagnaBot start demo direct fixture goal '+str(n)}
+                app._handle_explicit_action(7+n,msg,app.control.generation())
+                snapshots[n]=app.work.feedback_snapshot(n)
+                sha=snapshots[n]['result']['commit_sha']
+                with closing(app.events._connect()) as db:
+                    bindings[n]=bind_event(db,app.events.agent_id,n,'owner/sandbox',sha)
+                self.assertEqual(app._assessment_waits.assessment_result(bindings[n])['phase'],'waiting')
+                self.assertFalse(app._native_worker_lock.locked())
+        self.assertEqual(calls,[(1,None,'activity-chat-1',False),(2,None,'activity-chat-2',False)])
+        self.assertIsNone(standalone_workers(app).registry.get('developer'))
+        self.assertTrue(app.shutdown())
+        app=self.start(cfg)
+        app._start_managed_thread=lambda thread:thread.run()
+        def passed(repo,branch,sha,**kw):
+            return dict(status='passed',commit_sha=sha,run_ids=[42],
+                        run_count=1,observed_at=stamp())
+        with patch.object(BrowserlessHTTPClient,'send',answer), \
+             patch('agent_relay.observe_ci',side_effect=passed) as observe, \
+             patch('agent_relay.time.time',return_value=time.time()+120):
+            for _ in range(3):
+                app._tick_native_ci_wait()
+                app._tick_native_goal_assessment()
+            self.assertEqual(observe.call_count,2)
+        self.assertEqual(len(calls),4)
+        self.assertCountEqual(calls[2:],[(1,'activity-chat-1','activity-chat-1',True),
+                                        (2,'activity-chat-2','activity-chat-2',True)])
+        for n in (1,2):
+            result=app._assessment_waits.assessment_result(bindings[n])
+            self.assertEqual(result['phase'],'returned')
+            self.assertEqual(result['report']['goal_state'],'satisfied')
+            self.assertFalse(result['execution_authorized'])
+            self.assertEqual(app.work.feedback_snapshot(n),snapshots[n])
+
+    def test_activity_contexts_require_goal_assessment_opt_in(self):
+        with self.assertRaisesRegex(ValueError,'native_activity_contexts_requires_goal_assessment'):
+            self.start(replace(self.cfg,native_activity_contexts=True))
+
     def test_protected_history_and_mixed_runtime_still_block_startup(self):
         def gateway(host):
             bridge = Mock(store=host.missions)

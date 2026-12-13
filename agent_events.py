@@ -184,8 +184,10 @@ class AssessmentWaits:
         except (ValueError, TypeError, KeyError):
             return False
 
-    def arm(self, binding, generation, *, poll=None, context=None):
+    def arm(self, binding, generation, *, poll=None, context=None, max_pending=1):
         """Explicitly retain a waiting condition; duplicate registration is a no-op."""
+        if type(max_pending) is not int or max_pending not in (1,4):
+            raise ValueError('assessment_wait_capacity')
         with self._transaction(binding, generation, write=True) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS assessment_waits (
                 event_id TEXT PRIMARY KEY, binding TEXT NOT NULL,
@@ -217,12 +219,12 @@ class AssessmentWaits:
                     owner_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
                     next_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                     settled INTEGER NOT NULL DEFAULT 0)""")
-                # One live automatic observation per profile; ordinary work
-                # remains available and additional results remain reviewable.
-                if db.execute("""SELECT 1 FROM assessment_polls p
+                # Bound outstanding automatic observations, not the number of
+                # distinct historical conversations owned by this profile.
+                if db.execute("""SELECT COUNT(*) FROM assessment_polls p
                     JOIN assessment_waits w USING(event_id)
-                    WHERE w.phase='waiting' AND w.generation=? AND p.attempts<8 LIMIT 1""",
-                              (generation,)).fetchone():
+                    WHERE w.phase='waiting' AND w.generation=? AND p.attempts<8""",
+                              (generation,)).fetchone()[0]>=max_pending:
                     return False
                 db.execute('INSERT INTO assessment_polls VALUES (?,?,?,?,?,0,0)',
                            (binding['event_id'], poll['project'], poll['owner_id'],
@@ -400,7 +402,7 @@ class AssessmentWaits:
                 JOIN assessment_contexts c USING(event_id)
                 WHERE w.phase='ready' AND w.generation=? AND c.report IS NULL
                 AND (? IS NULL OR json_extract(w.binding,'$.work_id')=?)
-                ORDER BY w.event_id LIMIT 32""",(generation,work_id,work_id)).fetchall()
+                ORDER BY json_extract(w.binding,'$.work_id') DESC LIMIT 32""",(generation,work_id,work_id)).fetchall()
             for (raw,) in rows:
                 binding=json.loads(raw)
                 expected=bind_event(db,self.journal.agent_id,binding['work_id'],

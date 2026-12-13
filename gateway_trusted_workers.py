@@ -1617,11 +1617,28 @@ class TrustedNativeWorkers:
                 self._states[lane]=dict(old,project=project,repository=repo,work_id=work_id,
                                         observed_at=int(time()),**fields)
 
+        registry=self.registry
+        isolated_lane=None
+        from native_worker_route import standalone_workers
+        if (not autonomous and not admission.factory and delegation=='direct'
+                and standalone_workers(host) is self
+                and getattr(host.config,'native_activity_contexts',False) is True):
+            from github_work import ActivityChatRegistry
+            registry=ActivityChatRegistry(self.registry,branch)
+            isolated_lane=registry.lane
+            # A newly admitted branch must never adopt an existing chat.
+            require(self.registry.get(isolated_lane) is None
+                    and isolated_lane not in self._ids,'trusted_native_activity_reuse')
+            self._ids[isolated_lane]=None
+
         def send(prompt, *, purpose, client, **params):
             lane=purpose.removeprefix(f"work#{work_id}.")
             require(lane in self.clients and purpose==f"work#{work_id}.{lane}"
                     and client is self.clients[lane], "trusted_native_route")
             with self._chat_locks[lane]:
+                if isolated_lane is not None:
+                    require(lane=='developer' and live(),'trusted_native_activity_route')
+                    return self._send_locked(isolated_lane,prompt,client,params,live=live,state=state)
                 if contribution is not None:
                     assessment=contribution["assessment"]
                     prompt+=(
@@ -1657,7 +1674,7 @@ class TrustedNativeWorkers:
         if autonomous and getattr(host.config,"factory_resource_management",False):
             from factory_resource_management import autonomous_children,limits_for
             children=autonomous_children(children,limits_for(host.config))
-        return BackgroundDeveloper(self.coordinator,self.developer,self.registry,send,
+        return BackgroundDeveloper(self.coordinator,self.developer,registry,send,
             agent_name=host.agent_name,github_login=host.config.work_github_login,
             model="gpt-6-2-thinking",parallel_clients=children,
             on_chat_state=state,peer_context=peer_context if self.factory_enabled else None,
@@ -1758,9 +1775,15 @@ class TrustedNativeWorkers:
         from native_goal_assessment import prompt_for,parse_report,snapshot_digest
         context=claim['context']
         cid=context['conversation_id']
+        lane='developer'
+        if getattr(host.config,'native_activity_contexts',False) is True:
+            from github_work import activity_lane
+            lane=activity_lane(claim['binding']['branch'])
+            require(self.registry.get(lane)==cid,'trusted_native_assessment_scope')
+            self._ids.setdefault(lane,cid)
         def current():
             return (live() and standalone_workers(host) is self
-                    and self.ids['developer']==self.registry.get('developer')==cid)
+                    and self.ids[lane]==self.registry.get(lane)==cid)
         require(claim['phase']=='claimed' and context['snapshot_sha256']==snapshot_digest(snapshot)
                 and current(),'trusted_native_assessment_scope')
         def state(lane,**fields):
@@ -1770,7 +1793,7 @@ class TrustedNativeWorkers:
                     activity='goal_assessment',observed_at=int(time()),**fields)
         with self._chat_locks['developer']:
             require(current(),'trusted_native_stale')
-            result=self._send_locked('developer',prompt_for(claim,snapshot),self.developer,
+            result=self._send_locked(lane,prompt_for(claim,snapshot),self.developer,
                 dict(model='gpt-6-2-thinking',reasoning_effort='high',conversation=cid),
                 live=current,state=state)
             return parse_report(result.text,claim['binding'])
