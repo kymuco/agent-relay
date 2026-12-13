@@ -1765,6 +1765,77 @@ class TrustedNativeWorkers:
             raise ValueError("trusted_native_response_unavailable") from None
 
 
+    def continue_native_activity(self,host,history,binding,generation,candidate,*,live,allowed):
+        """Direct persistent Native tools; Host controls only turn admission.
+
+        A durable ACK is required by the existing transport callback before
+        dispatch. Neither a model report nor this route certifies tool effects.
+        """
+        from native_worker_route import standalone_workers
+        from native_judgment_history import native_task
+        from cognitive_response_contract import bind_dispatch, Observation, capture_receipt
+        from github_work import activity_lane
+        scope=candidate['scope']
+        prepared=candidate['prepared']
+        catalog,wake=candidate['catalog'],candidate['wake']
+        lane=activity_lane(binding['branch'])
+        cid=scope['context']['conversation_id']
+        require(standalone_workers(host) is self
+                and getattr(host.config,'native_activity_contexts',False) is True
+                and native_task(scope['context']['request'],scope['project']) is not None
+                and scope['binding']==binding and scope['generation']==generation
+                and self.registry.get(lane)==cid
+                and prepared.intent.bound_conversation_id==cid,
+                'trusted_native_activity_scope')
+        self._ids.setdefault(lane,cid)
+        def current():
+            return (live() and standalone_workers(host) is self
+                    and self.ids[lane]==self.registry.get(lane)==cid)
+        def allowed_wake(actual,event,facts):
+            return actual==scope and event==wake and facts==catalog
+        def state(lane,**fields):
+            with self._state_lock:
+                self._states[lane]=dict(project=scope['project'],
+                    repository=binding['repository'],work_id=binding['work_id'],
+                    activity='native_autonomous',observed_at=int(time()),**fields)
+        edge=None
+        def reserve(bound):
+            require(bound==cid and current(),'trusted_native_activity_scope')
+            result=history.reserve_wake(binding,generation,catalog,wake,
+                allowed=allowed,allowed_wake=allowed_wake)
+            require(result==prepared,'trusted_native_activity_reserve')
+            return candidate['ordinal']
+        def advance(sequence,phase,value=None):
+            nonlocal edge
+            require(sequence==candidate['ordinal'],'trusted_native_activity_sequence')
+            if phase=='acknowledged':
+                ack=bind_dispatch(prepared.intent,value)
+                expected=candidate['previous_assistant'] or ack.parent_message_id
+                if not history.acknowledge_wake(binding,generation,prepared.intent,ack,
+                        expected_parent=expected,allowed=allowed,allowed_wake=allowed_wake):
+                    return False
+                edge=ack
+                return True
+            # The exact returned text is captured below, not by this callback.
+            # Unknown state remains durably reserved; never retry it.
+            return phase=='unknown' or (phase=='returned' and edge is not None)
+        with self._chat_locks['developer']:
+            require(current(),'trusted_native_stale')
+            result=self._send_locked(lane,prepared.prompt,self.developer,
+                dict(model='gpt-6-2-thinking',reasoning_effort='high',conversation=cid),
+                live=current,state=state,reserve=reserve,advance=advance)
+            r,c=result.request,result.conversation
+            require(edge is not None and current(),'trusted_native_stale')
+            observation=Observation(c.conversation_id,result.submitted_user_message_id,
+                c.message_id,result.text,r.requested_model,r.sent_model,r.observed_model,
+                r.sent_reasoning_effort,r.observed_reasoning_effort,r.temporary,
+                r.is_continuation,c.finish_reason,'canonical-final')
+            receipt=capture_receipt(prepared.intent,edge,observation)
+            saved=history.settle_wake(binding,generation,prepared.intent,receipt,
+                allowed=allowed,allowed_wake=allowed_wake)
+            state(lane,state='response_received' if saved else 'unknown')
+            return saved
+
     def assess_saved_goal(self,host,claim,snapshot,*,live):
         """Resume a pinned standalone Developer conversation for assessment only.
 
