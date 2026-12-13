@@ -441,11 +441,83 @@ class AssessmentWaits:
         report=context[1]
         phase=('returned' if report is not None else 'unknown'
                if row['phase']=='claimed' else row['phase'])
-        return dict(schema='work.goal-assessment.v1',binding=dict(binding),
+        result=dict(schema='work.goal-assessment.v1',binding=dict(binding),
                     phase=phase,report=report,semantic_certification=False,
                     execution_authorized=False,task_status_changed=False)
+        successor=AssessmentWaits._successor_row(db,binding)
+        if successor is not None:
+            result['successor']=successor
+        return result
 
     def assessment_result(self,binding):
         """No raw request or conversation identifier in the result projection."""
         with self._transaction(binding) as db:
             return self.project_assessment(db,binding)
+
+
+    @staticmethod
+    def _successor_row(db,binding):
+        from native_successor import result_record
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_successors'").fetchone():
+            return None
+        row=db.execute('SELECT result FROM native_successors WHERE event_id=?',
+                       (binding['event_id'],)).fetchone()
+        if row is None:
+            return None
+        value=json.loads(row[0]) if row[0] is not None else None
+        if value is not None and result_record(value,binding)!=value:
+            raise ValueError('native_successor_corrupt')
+        return dict(phase='unknown' if value is None else 'returned',result=value,
+                    execution_authorized=False,semantic_certification=False)
+
+    def reserve_successor(self,generation,allowed):
+        """Consume the original one-repair grant before any network dispatch."""
+        from native_successor import eligible
+        from work_ci_reobservation import bind_event
+        if type(generation) is not int or not 0<=generation<2**63:
+            raise ValueError('native_successor_generation')
+        with closing(self.journal._connect()) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            self.journal._check_identity(db)
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assessment_contexts'").fetchone():
+                return None
+            db.execute("""CREATE TABLE IF NOT EXISTS native_successors (
+                event_id TEXT PRIMARY KEY, result TEXT)""")
+            rows=db.execute("""SELECT w.binding FROM assessment_waits w
+                JOIN assessment_contexts c USING(event_id)
+                LEFT JOIN native_successors s USING(event_id)
+                WHERE w.phase='claimed' AND w.generation=? AND c.report IS NOT NULL
+                AND s.event_id IS NULL AND json_extract(c.context,'$.repair_once')=1
+                ORDER BY json_extract(w.binding,'$.work_id') DESC LIMIT 32""",(generation,)).fetchall()
+            for (raw,) in rows:
+                binding=json.loads(raw)
+                expected=bind_event(db,self.journal.agent_id,binding['work_id'],
+                                    binding['repository'],binding['commit_sha'])
+                if raw!=json.dumps(expected,sort_keys=True):
+                    raise ValueError('assessment_wait_binding')
+                claim=self._assessment_claim(db,binding)
+                report=self._context_row(db,binding)[1]
+                if claim is None or not eligible(claim,report):
+                    continue
+                claim=dict(claim,proposal=report)
+                if not allowed(claim):
+                    continue
+                db.execute('INSERT INTO native_successors VALUES (?,NULL)',(binding['event_id'],))
+                return claim
+            return None
+
+    def finish_successor(self,claim,result):
+        from native_successor import eligible,result_record
+        binding=claim['binding']
+        with self._transaction(binding,claim['generation'],write=True) as db:
+            actual=self._assessment_claim(db,binding)
+            stored=self._context_row(db,binding)
+            row=self._successor_row(db,binding)
+            if (actual is None or stored is None or not eligible(actual,stored[1])
+                    or dict(actual,proposal=stored[1])!=claim
+                    or row is None or row['phase']!='unknown'
+                    or result_record(result,binding) is None):
+                return False
+            db.execute('UPDATE native_successors SET result=? WHERE event_id=?',
+                       (json.dumps(result,sort_keys=True),binding['event_id']))
+            return True
