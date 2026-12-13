@@ -356,6 +356,90 @@ class AssessmentWaitTests(unittest.TestCase):
         self.assertIsNone(w.reserve_successor(GEN,lambda _:True))
 
 
+    def closure_ready(self, status='pending'):
+        w=self.successor_ready()
+        claim=w.reserve_successor(GEN,lambda _:True)
+        result=dict(status='verified_commit',commit_sha='d'*40,
+                    ci=observation(status,sha='d'*40,stamp='2026-12-13T06:39:00+00:00'))
+        self.assertTrue(w.finish_successor(claim,result))
+        self.assertTrue(hasattr(w,'reserve_successor_poll'),
+                        'NCD-03e.3: durable successor observation API missing')
+        return w, result
+
+    def test_successor_child_wait_survives_restart_without_rewriting_root(self):
+        w,result=self.closure_ready()
+        root=w.assessment_result(self.binding)
+        history=self.journal.read()
+        w=self.waits()
+        self.assertIsNone(w.reserve_successor_poll(GEN+1,1000,lambda _:True))
+        poll=w.reserve_successor_poll(GEN,1000,lambda _:True)
+        self.assertEqual(poll['binding'],self.binding)
+        self.assertEqual(poll['commit_sha'],result['commit_sha'])
+        self.assertFalse(w.finish_successor_poll(poll,observation('passed',sha=SHA),1001))
+        self.assertFalse(w.finish_successor_poll(poll,observation('passed',sha='d'*40,
+            stamp='2026-12-13T06:38:06+00:00'),1001))
+        ci=observation('passed',sha='d'*40,stamp='2026-12-13T06:40:00+00:00')
+        self.assertTrue(w.finish_successor_poll(poll,ci,1001))
+        self.assertFalse(w.finish_successor_poll(poll,ci,1002))
+        w=self.waits()
+        projected=w.assessment_result(self.binding)
+        self.assertEqual(projected['report'],root['report'])
+        self.assertEqual(projected['successor']['result'],result)
+        self.assertEqual(projected['successor']['closure']['ci'],ci)
+        self.assertEqual(projected['successor']['closure']['phase'],'ready')
+        self.assertEqual(self.journal.read(),history)
+        self.assertIsNone(w.reserve_successor_poll(GEN,2000,lambda _:True))
+        self.assertIsNone(w.reserve_successor(GEN,lambda _:True))
+
+    def test_successor_initial_terminal_evidence_does_not_require_extra_poll(self):
+        w,result=self.closure_ready('failed')
+        self.assertIsNone(w.reserve_successor_poll(GEN,1000,lambda _:True))
+        closure=w.assessment_result(self.binding)['successor']['closure']
+        self.assertEqual(closure['phase'],'ready')
+        self.assertEqual(closure['ci'],result['ci'])
+        self.assertFalse(w.assessment_result(self.binding)['execution_authorized'])
+
+    def test_successor_closure_assessment_is_once_only_and_child_bound(self):
+        w,result=self.closure_ready('passed')
+        self.assertTrue(hasattr(w,'reserve_successor_assessment'),
+                        'NCD-03e.3: durable successor assessment API missing')
+        self.assertIsNone(w.reserve_successor_assessment(GEN+1,lambda _:True))
+        self.assertIsNone(w.reserve_successor_assessment(GEN,lambda _:False))
+        claim=w.reserve_successor_assessment(GEN,lambda _:True)
+        self.assertEqual(claim['binding'],self.binding)
+        self.assertEqual(claim['commit_sha'],result['commit_sha'])
+        self.assertEqual(claim['ci'],result['ci'])
+        w=self.waits()
+        self.assertIsNone(w.reserve_successor_assessment(GEN,lambda _:True))
+        self.assertEqual(w.assessment_result(self.binding)['successor']['closure']['phase'],'unknown')
+        report=dict(event_id=self.binding['event_id'],commit_sha='d'*40,
+            goal_state='satisfied',reason='Original goal supported by the evidence.',
+            provenance='developer_reported_only',
+            next_step=dict(decision='finish',description='',success_condition=''))
+        self.assertFalse(w.finish_successor_assessment(claim,dict(report,commit_sha=SHA)))
+        self.assertTrue(w.finish_successor_assessment(claim,report))
+        self.assertFalse(w.finish_successor_assessment(claim,report))
+        projected=w.assessment_result(self.binding)
+        self.assertEqual(projected['successor']['closure']['report'],report)
+        self.assertEqual(projected['successor']['closure']['phase'],'returned')
+        self.assertFalse(projected['execution_authorized'])
+        self.assertFalse(projected['semantic_certification'])
+        self.assertFalse(projected['task_status_changed'])
+        self.assertIsNone(w.reserve_successor(GEN,lambda _:True))
+
+    def test_successor_unknown_effect_never_opens_child_wait(self):
+        w=self.successor_ready()
+        claim=w.reserve_successor(GEN,lambda _:True)
+        self.assertTrue(hasattr(w,'reserve_successor_poll'),
+                        'NCD-03e.3: durable successor observation API missing')
+        self.assertIsNone(w.reserve_successor_poll(GEN,1000,lambda _:True))
+        self.assertTrue(w.finish_successor(claim,dict(status='unverified',
+                                                     commit_sha='d'*40,ci=None)))
+        self.assertIsNone(w.reserve_successor_poll(GEN,2000,lambda _:True))
+        self.assertIsNone(w.reserve_successor_assessment(GEN,lambda _:True))
+        self.assertIsNone(w.reserve_successor(GEN,lambda _:True))
+
+
 
 if __name__ == '__main__':
     unittest.main()
