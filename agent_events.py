@@ -385,10 +385,11 @@ class AssessmentWaits:
         return dict(row,project=poll[0],owner_id=poll[1],chat_id=poll[2],
                     context=context[0])
 
-    def reserve_assessment(self,generation,allowed):
+    def reserve_assessment(self,generation,allowed,*,work_id=None):
         """One durable reservation before a model call; no retry on ambiguity."""
         from work_ci_reobservation import bind_event
-        if type(generation) is not int or not 0<=generation<2**63:
+        if (type(generation) is not int or not 0<=generation<2**63
+                or (work_id is not None and (type(work_id) is not int or not 0<work_id<2**63))):
             raise ValueError('assessment_generation')
         with closing(self.journal._connect()) as db,db:
             db.execute('BEGIN IMMEDIATE')
@@ -398,7 +399,8 @@ class AssessmentWaits:
             rows=db.execute("""SELECT w.binding FROM assessment_waits w
                 JOIN assessment_contexts c USING(event_id)
                 WHERE w.phase='ready' AND w.generation=? AND c.report IS NULL
-                ORDER BY w.event_id LIMIT 32""",(generation,)).fetchall()
+                AND (? IS NULL OR json_extract(w.binding,'$.work_id')=?)
+                ORDER BY w.event_id LIMIT 32""",(generation,work_id,work_id)).fetchall()
             for (raw,) in rows:
                 binding=json.loads(raw)
                 expected=bind_event(db,self.journal.agent_id,binding['work_id'],
