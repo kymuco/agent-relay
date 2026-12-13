@@ -384,8 +384,13 @@ class NativeDirectHostTests(TestCase):
                 self.assertIn(binding['commit_sha'],prompt)
                 self.assertIn('fixture goal '+str(work_id),prompt)
                 self.assertIn('Do not call tools',prompt)
+                self.assertIn('next_step',prompt)
                 body=dict(event_id=binding['event_id'],commit_sha=binding['commit_sha'],
-                          goal_state='satisfied',reason='Observed checks support the goal.')
+                          goal_state='satisfied' if work_id==1 else 'not_satisfied',
+                          reason='Observed checks support the goal.' if work_id==1 else 'One acceptance criterion remains unverified.',
+                          next_step=dict(decision='finish',description='',success_condition='') if work_id==1
+                          else dict(decision='continue',description='Inspect the original acceptance criterion.',
+                                    success_condition='Determine if the criterion is met.'))
                 returned=cid
             else:
                 work_id=app.work.admission_snapshot()['id']
@@ -447,7 +452,8 @@ class NativeDirectHostTests(TestCase):
         for n in (1,2):
             result=app._assessment_waits.assessment_result(bindings[n])
             self.assertEqual(result['phase'],'returned')
-            self.assertEqual(result['report']['goal_state'],'satisfied')
+            self.assertEqual(result['report']['goal_state'],'satisfied' if n==1 else 'not_satisfied')
+            self.assertEqual(result['report']['next_step']['decision'],'finish' if n==1 else 'continue')
             self.assertFalse(result['execution_authorized'])
             self.assertEqual(app.work.feedback_snapshot(n),snapshots[n])
 
