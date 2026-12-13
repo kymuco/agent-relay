@@ -1748,6 +1748,33 @@ class TrustedNativeWorkers:
             raise ValueError("trusted_native_response_unavailable") from None
 
 
+    def assess_saved_goal(self,host,claim,snapshot,*,live):
+        """Resume a pinned standalone Developer conversation for assessment only.
+
+        The Host owns the durable reservation and current worker lock.
+        The instruction is not a technical sandbox for provider tools.
+        """
+        from native_worker_route import standalone_workers
+        from native_goal_assessment import prompt_for,parse_report,snapshot_digest
+        context=claim['context']
+        cid=context['conversation_id']
+        def current():
+            return (live() and standalone_workers(host) is self
+                    and self.ids['developer']==self.registry.get('developer')==cid)
+        require(claim['phase']=='claimed' and context['snapshot_sha256']==snapshot_digest(snapshot)
+                and current(),'trusted_native_assessment_scope')
+        def state(lane,**fields):
+            with self._state_lock:
+                self._states[lane]=dict(project=claim['project'],
+                    repository=claim['binding']['repository'],work_id=claim['binding']['work_id'],
+                    activity='goal_assessment',observed_at=int(time()),**fields)
+        with self._chat_locks['developer']:
+            require(current(),'trusted_native_stale')
+            result=self._send_locked('developer',prompt_for(claim,snapshot),self.developer,
+                dict(model='gpt-6-2-thinking',reasoning_effort='high',conversation=cid),
+                live=current,state=state)
+            return parse_report(result.text,claim['binding'])
+
     def attend(self,host,event,generation,*,project,repo,claim,idle,proactive_offer=False):
         """Idle observation in the same Coordinator lane, never a work grant."""
         store=getattr(host,"natural_collaboration",None)
